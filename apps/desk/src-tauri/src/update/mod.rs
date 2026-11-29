@@ -1,0 +1,1005 @@
+mod install;
+mod resolve;
+#[cfg(test)]
+mod tests;
+
+use futures_util::StreamExt;
+use reqwest::{Client, Url};
+use semver::Version;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex, watch},
+};
+
+use install::platform_install;
+use resolve::{
+    PlatformKind, build_http_client, current_platform, is_allowed_url, platform_signed,
+    resolve_candidate, safe_release_page,
+};
+
+pub(super) const REPO: &str = "Hxgh/fesen";
+pub(super) const PRIMARY_MANIFEST_URL: &str =
+    "https://github.com/Hxgh/fesen/releases/latest/download/latest.json";
+pub(super) const FALLBACK_API_URL: &str = "https://api.github.com/repos/Hxgh/fesen/releases/latest";
+pub(super) const FALLBACK_WEB_URL: &str = "https://github.com/Hxgh/fesen/releases/latest";
+pub(super) const FALLBACK_DOWNLOAD_BASE: &str = "https://github.com/Hxgh/fesen/releases/download";
+pub(super) const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+pub(super) const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        current: String,
+        checked_at: u64,
+    },
+    Available {
+        current: String,
+        version: String,
+        notes: String,
+        pub_date: Option<String>,
+        size: Option<u64>,
+        release_url: Option<String>,
+    },
+    Downloading {
+        current: String,
+        version: String,
+        notes: String,
+        pub_date: Option<String>,
+        downloaded: u64,
+        total: Option<u64>,
+        release_url: Option<String>,
+    },
+    Paused {
+        current: String,
+        version: String,
+        notes: String,
+        pub_date: Option<String>,
+        downloaded: u64,
+        total: Option<u64>,
+        release_url: Option<String>,
+    },
+    Ready {
+        current: String,
+        version: String,
+        notes: String,
+        pub_date: Option<String>,
+        size: u64,
+        release_url: Option<String>,
+    },
+    Installing {
+        current: String,
+        version: String,
+        notes: String,
+        pub_date: Option<String>,
+        release_url: Option<String>,
+    },
+    Error {
+        current: String,
+        stage: String,
+        message: String,
+        version: Option<String>,
+        notes: Option<String>,
+        pub_date: Option<String>,
+        size: Option<u64>,
+        release_url: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub version: String,
+    pub notes: String,
+    pub pub_date: Option<String>,
+    pub release_url: Option<String>,
+    pub asset_name: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub size: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedArtifact {
+    candidate: Candidate,
+    path: PathBuf,
+    size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EndpointConfig {
+    pub manifest_url: String,
+    pub api_url: String,
+    pub web_latest_url: String,
+    pub download_base_url: String,
+    pub test_origin: Option<(String, String, Option<u16>)>,
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        #[cfg(debug_assertions)]
+        if let Ok(custom) = std::env::var("FESEN_UPDATE_ENDPOINT") {
+            let trimmed = custom.trim();
+            if let Ok(parsed) = Url::parse(trimmed)
+                && parsed.scheme() == "http"
+                && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+            {
+                let test_origin = Some((
+                    parsed.scheme().to_owned(),
+                    parsed.host_str().unwrap_or_default().to_owned(),
+                    parsed.port_or_known_default(),
+                ));
+                let manifest_url = parsed.to_string();
+                let api_url = parsed
+                    .join("release.json")
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| manifest_url.clone());
+                let web_latest_url = parsed
+                    .join("releases/latest")
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| manifest_url.clone());
+                let download_base_url = parsed
+                    .join("releases/download")
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| manifest_url.clone());
+                return Self {
+                    manifest_url,
+                    api_url,
+                    web_latest_url,
+                    download_base_url,
+                    test_origin,
+                };
+            }
+        }
+        Self {
+            manifest_url: PRIMARY_MANIFEST_URL.to_owned(),
+            api_url: FALLBACK_API_URL.to_owned(),
+            web_latest_url: FALLBACK_WEB_URL.to_owned(),
+            download_base_url: FALLBACK_DOWNLOAD_BASE.to_owned(),
+            test_origin: None,
+        }
+    }
+}
+
+pub struct ManagerState {
+    inner: Mutex<Inner>,
+    op_lock: Mutex<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopMode {
+    Pause,
+    Cancel,
+}
+
+struct Inner {
+    state: UpdateState,
+    candidate: Option<Candidate>,
+    cached: Option<CachedArtifact>,
+    cancel_tx: Option<watch::Sender<bool>>,
+    stop_mode: Option<StopMode>,
+}
+
+impl Default for ManagerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManagerState {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                state: UpdateState::Idle,
+                candidate: None,
+                cached: None,
+                cancel_tx: None,
+                stop_mode: None,
+            }),
+            op_lock: Mutex::new(()),
+        }
+    }
+
+    pub async fn snapshot(&self) -> UpdateState {
+        self.inner.lock().await.state.clone()
+    }
+
+    pub async fn pause_download(&self) -> UpdateState {
+        let mut guard = self.inner.lock().await;
+        if matches!(guard.state, UpdateState::Downloading { .. }) {
+            guard.stop_mode = Some(StopMode::Pause);
+            if let Some(tx) = guard.cancel_tx.take() {
+                let _ = tx.send(true);
+            }
+            if let UpdateState::Downloading {
+                current,
+                version,
+                notes,
+                pub_date,
+                downloaded,
+                total,
+                release_url,
+            } = guard.state.clone()
+            {
+                guard.state = UpdateState::Paused {
+                    current,
+                    version,
+                    notes,
+                    pub_date,
+                    downloaded,
+                    total,
+                    release_url,
+                };
+            }
+        }
+        guard.state.clone()
+    }
+
+    pub async fn cancel_download(&self, cache_dir: Option<&Path>) -> UpdateState {
+        let candidate = {
+            let mut guard = self.inner.lock().await;
+            guard.stop_mode = Some(StopMode::Cancel);
+            if let Some(tx) = guard.cancel_tx.take() {
+                let _ = tx.send(true);
+            }
+            let c = guard.candidate.clone();
+            if matches!(
+                guard.state,
+                UpdateState::Downloading { .. } | UpdateState::Paused { .. }
+            ) && let Some(ref cand) = c
+            {
+                guard.state = available_state(cand);
+            }
+            c
+        };
+        if let (Some(dir), Some(cand)) = (cache_dir, candidate) {
+            let part = dir.join(format!("{}.part", cand.asset_name));
+            let _ = tokio::fs::remove_file(&part).await;
+        }
+        self.inner.lock().await.state.clone()
+    }
+}
+
+pub(super) fn current_version_str() -> &'static str {
+    option_env!("FESEN_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn current_version() -> Result<Version, String> {
+    Version::parse(current_version_str().trim_start_matches(['v', 'V']))
+        .map_err(|_| "internal".to_owned())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn available_state(c: &Candidate) -> UpdateState {
+    UpdateState::Available {
+        current: current_version_str().to_owned(),
+        version: c.version.clone(),
+        notes: c.notes.clone(),
+        pub_date: c.pub_date.clone(),
+        size: c.size,
+        release_url: c.release_url.clone(),
+    }
+}
+
+fn ready_state(c: &Candidate, size: u64) -> UpdateState {
+    UpdateState::Ready {
+        current: current_version_str().to_owned(),
+        version: c.version.clone(),
+        notes: c.notes.clone(),
+        pub_date: c.pub_date.clone(),
+        size,
+        release_url: c.release_url.clone(),
+    }
+}
+
+/// Stream-hash the installer in fixed 64 KiB chunks off the async executor so
+/// large packages never spike heap memory or stall Tokio workers.
+async fn file_sha256(path: &Path) -> std::io::Result<(String, u64)> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        Ok((hex_lower(hasher.finalize().as_slice()), total))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(super) fn updates_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|_| "internal".to_owned())?
+        .join("updates");
+    Ok(dir)
+}
+
+fn emit_state<R: tauri::Runtime>(app: &AppHandle<R>, state: &UpdateState) {
+    let _ = app.emit_to("main", "update://state", state);
+}
+
+pub async fn cleanup_stale_updates<R: tauri::Runtime>(app: AppHandle<R>) {
+    let Ok(dir) = updates_dir(&app) else { return };
+    let Ok(current) = current_version() else { return };
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".part") || name.starts_with(".stage-") {
+            if path.is_dir() {
+                let _ = tokio::fs::remove_dir_all(&path).await;
+            } else {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            continue;
+        }
+        if let Some(ver_str) = extract_version_from_filename(name)
+            && let Ok(ver) = Version::parse(ver_str)
+            && ver <= current
+        {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+fn extract_version_from_filename(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("fesen_")?;
+    let (ver, _) = rest.split_once('_')?;
+    Some(ver)
+}
+
+pub async fn check_for_update<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+    silent: bool,
+) -> UpdateState {
+    check_with_endpoints(app, mgr, &EndpointConfig::default(), silent).await
+}
+
+async fn check_with_endpoints<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+    endpoints: &EndpointConfig,
+    silent: bool,
+) -> UpdateState {
+    {
+        let mut guard = mgr.inner.lock().await;
+        match &guard.state {
+            UpdateState::Checking
+            | UpdateState::Downloading { .. }
+            | UpdateState::Paused { .. }
+            | UpdateState::Installing { .. }
+            | UpdateState::Ready { .. } => return guard.state.clone(),
+            _ => {}
+        }
+        if !silent {
+            guard.state = UpdateState::Checking;
+            emit_state(app, &guard.state);
+        }
+    }
+
+    let _op = mgr.op_lock.lock().await;
+    {
+        let guard = mgr.inner.lock().await;
+        if matches!(
+            guard.state,
+            UpdateState::Downloading { .. }
+                | UpdateState::Paused { .. }
+                | UpdateState::Ready { .. }
+                | UpdateState::Installing { .. }
+        ) {
+            return guard.state.clone();
+        }
+    }
+
+    let kind = current_platform();
+    let mac_signed = platform_signed();
+    let current = match current_version() {
+        Ok(v) => v,
+        Err(msg) => {
+            return set_check_error(app, mgr, silent, msg).await;
+        }
+    };
+    if matches!(kind, PlatformKind::Unsupported) {
+        let state = UpdateState::UpToDate {
+            current: current_version_str().to_owned(),
+            checked_at: now_unix_secs(),
+        };
+        let mut guard = mgr.inner.lock().await;
+        guard.state = state.clone();
+        emit_state(app, &state);
+        return state;
+    }
+
+    let client = match build_http_client(endpoints) {
+        Ok(c) => c,
+        Err(msg) => return set_check_error(app, mgr, silent, msg).await,
+    };
+
+    let candidate = match resolve_candidate(
+        &client,
+        endpoints,
+        &current,
+        kind,
+        mac_signed,
+        cfg!(debug_assertions),
+    )
+    .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            let state = UpdateState::UpToDate {
+                current: current_version_str().to_owned(),
+                checked_at: now_unix_secs(),
+            };
+            let mut guard = mgr.inner.lock().await;
+            guard.candidate = None;
+            guard.cached = None;
+            guard.state = state.clone();
+            if !silent {
+                emit_state(app, &state);
+            }
+            return state;
+        }
+        Err(msg) => return set_check_error(app, mgr, silent, msg).await,
+    };
+
+    if let Ok(dir) = updates_dir(app) {
+        let cached_path = dir.join(&candidate.asset_name);
+        if let Ok((actual_hash, actual_size)) = file_sha256(&cached_path).await
+            && actual_hash == candidate.sha256
+        {
+            let ready = ready_state(&candidate, actual_size);
+            let mut guard = mgr.inner.lock().await;
+            guard.candidate = Some(candidate.clone());
+            guard.cached = Some(CachedArtifact {
+                candidate,
+                path: cached_path,
+                size: actual_size,
+            });
+            guard.state = ready.clone();
+            emit_state(app, &ready);
+            return ready;
+        }
+    }
+
+    let avail = available_state(&candidate);
+    let mut guard = mgr.inner.lock().await;
+    guard.candidate = Some(candidate);
+    guard.cached = None;
+    guard.state = avail.clone();
+    emit_state(app, &avail);
+    avail
+}
+
+async fn set_check_error<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+    silent: bool,
+    message: String,
+) -> UpdateState {
+    let mut guard = mgr.inner.lock().await;
+    if silent {
+        if matches!(guard.state, UpdateState::Checking) {
+            guard.state = UpdateState::Idle;
+        }
+        return guard.state.clone();
+    }
+    let state = UpdateState::Error {
+        current: current_version_str().to_owned(),
+        stage: "check".to_owned(),
+        message,
+        version: None,
+        notes: None,
+        pub_date: None,
+        size: None,
+        release_url: None,
+    };
+    guard.state = state.clone();
+    emit_state(app, &state);
+    state
+}
+
+pub async fn pause_update_download<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+) -> UpdateState {
+    let next = mgr.pause_download().await;
+    emit_state(app, &next);
+    next
+}
+
+pub async fn cancel_update_download<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+) -> UpdateState {
+    let dir = updates_dir(app).ok();
+    let next = mgr.cancel_download(dir.as_deref()).await;
+    emit_state(app, &next);
+    next
+}
+
+pub async fn download_update<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    mgr: Arc<ManagerState>,
+) -> Result<UpdateState, String> {
+    download_with_endpoints(app, mgr, EndpointConfig::default()).await
+}
+
+async fn download_with_endpoints<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    mgr: Arc<ManagerState>,
+    endpoints: EndpointConfig,
+) -> Result<UpdateState, String> {
+    let dir = updates_dir(&app).ok();
+    let candidate = {
+        let mut guard = mgr.inner.lock().await;
+        match &guard.state {
+            UpdateState::Downloading { .. }
+            | UpdateState::Ready { .. }
+            | UpdateState::Installing { .. } => {
+                return Ok(guard.state.clone());
+            }
+            _ => {}
+        }
+        let Some(c) = guard.candidate.clone() else {
+            return Err("update_not_ready".to_owned());
+        };
+        let initial_downloaded = match &guard.state {
+            UpdateState::Paused { downloaded, .. } => *downloaded,
+            _ => dir
+                .as_ref()
+                .and_then(|d| std::fs::metadata(d.join(format!("{}.part", c.asset_name))).ok())
+                .map(|m| m.len())
+                .unwrap_or(0),
+        };
+        let (tx, _rx) = watch::channel(false);
+        guard.cancel_tx = Some(tx);
+        guard.stop_mode = None;
+        guard.state = UpdateState::Downloading {
+            current: current_version_str().to_owned(),
+            version: c.version.clone(),
+            notes: c.notes.clone(),
+            pub_date: c.pub_date.clone(),
+            downloaded: initial_downloaded,
+            total: c.size,
+            release_url: c.release_url.clone(),
+        };
+        emit_state(&app, &guard.state);
+        c
+    };
+
+    let rx = {
+        let guard = mgr.inner.lock().await;
+        match &guard.cancel_tx {
+            Some(tx) => tx.subscribe(),
+            None => return Ok(guard.state.clone()),
+        }
+    };
+
+    let dir = match dir {
+        Some(d) => d,
+        None => return fail_download(&app, &mgr, &candidate, "internal".to_owned()).await,
+    };
+    if tokio::fs::create_dir_all(&dir).await.is_err() {
+        return fail_download(&app, &mgr, &candidate, "update_failed".to_owned()).await;
+    }
+
+    let final_path = dir.join(&candidate.asset_name);
+    if let Ok((hash, size)) = file_sha256(&final_path).await
+        && hash == candidate.sha256
+    {
+        let ready = ready_state(&candidate, size);
+        let mut guard = mgr.inner.lock().await;
+        guard.cancel_tx = None;
+        guard.stop_mode = None;
+        guard.cached = Some(CachedArtifact {
+            candidate,
+            path: final_path,
+            size,
+        });
+        guard.state = ready.clone();
+        emit_state(&app, &ready);
+        return Ok(ready);
+    }
+
+    let part_path = dir.join(format!("{}.part", candidate.asset_name));
+
+    let dl_url = match Url::parse(&candidate.download_url) {
+        Ok(u) if is_allowed_url(&u, &endpoints) => u,
+        _ => return fail_download(&app, &mgr, &candidate, "update_verify_failed".to_owned()).await,
+    };
+
+    let client = match build_http_client(&endpoints) {
+        Ok(c) => c,
+        Err(e) => return fail_download(&app, &mgr, &candidate, e).await,
+    };
+
+    let result = stream_verified_download(
+        &app,
+        &mgr,
+        &client,
+        dl_url,
+        &part_path,
+        &final_path,
+        &candidate,
+        rx,
+    )
+    .await;
+
+    match result {
+        Ok(size) => {
+            let ready = ready_state(&candidate, size);
+            let mut guard = mgr.inner.lock().await;
+            guard.cancel_tx = None;
+            guard.stop_mode = None;
+            guard.cached = Some(CachedArtifact {
+                candidate,
+                path: final_path,
+                size,
+            });
+            guard.state = ready.clone();
+            emit_state(&app, &ready);
+            Ok(ready)
+        }
+        Err(code) if code == "cancelled" => {
+            let mut guard = mgr.inner.lock().await;
+            let mode = guard.stop_mode.take().unwrap_or(StopMode::Cancel);
+            guard.cancel_tx = None;
+            match mode {
+                StopMode::Pause => {
+                    let dl = tokio::fs::metadata(&part_path)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let paused = UpdateState::Paused {
+                        current: current_version_str().to_owned(),
+                        version: candidate.version.clone(),
+                        notes: candidate.notes.clone(),
+                        pub_date: candidate.pub_date.clone(),
+                        downloaded: dl,
+                        total: candidate.size,
+                        release_url: candidate.release_url.clone(),
+                    };
+                    guard.state = paused.clone();
+                    emit_state(&app, &paused);
+                    Ok(paused)
+                }
+                StopMode::Cancel => {
+                    drop(guard);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    let avail = available_state(&candidate);
+                    let mut guard = mgr.inner.lock().await;
+                    guard.state = avail.clone();
+                    emit_state(&app, &avail);
+                    Ok(avail)
+                }
+            }
+        }
+        Err(code) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            fail_download(&app, &mgr, &candidate, code).await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_verified_download<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+    client: &Client,
+    url: Url,
+    part_path: &Path,
+    final_path: &Path,
+    candidate: &Candidate,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<u64, String> {
+    let mut existing = tokio::fs::metadata(part_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if existing >= MAX_PACKAGE_BYTES || candidate.size.is_some_and(|s| existing > s) {
+        let _ = tokio::fs::remove_file(part_path).await;
+        existing = 0;
+    }
+
+    let mut req = client.get(url.clone());
+    if existing > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+    }
+    let mut resp = tokio::select! {
+        _ = cancel.changed() => return Err("cancelled".to_owned()),
+        res = tokio::time::timeout(Duration::from_secs(20), req.send()) => {
+            res.map_err(|_| "update_network".to_owned())?
+               .map_err(|_| "update_network".to_owned())?
+        }
+    };
+    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        if let Ok((hash, size)) = file_sha256(part_path).await
+            && hash == candidate.sha256
+            && candidate.size.is_none_or(|s| size == s)
+        {
+            if tokio::fs::try_exists(final_path).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(final_path).await;
+            }
+            tokio::fs::rename(part_path, final_path)
+                .await
+                .map_err(|_| "update_failed".to_owned())?;
+            return Ok(size);
+        }
+        let _ = tokio::fs::remove_file(part_path).await;
+        existing = 0;
+        resp = tokio::select! {
+            _ = cancel.changed() => return Err("cancelled".to_owned()),
+            res = tokio::time::timeout(Duration::from_secs(20), client.get(url).send()) => {
+                res.map_err(|_| "update_network".to_owned())?
+                   .map_err(|_| "update_network".to_owned())?
+            }
+        };
+    }
+
+    if !resp.status().is_success() {
+        return Err("update_network".to_owned());
+    }
+
+    let can_append = existing > 0
+        && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        && resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|cr| cr.starts_with(&format!("bytes {existing}-")));
+
+    let mut downloaded = if can_append { existing } else { 0 };
+    let total = if can_append {
+        resp.content_length()
+            .map(|rem| downloaded.saturating_add(rem))
+            .or(candidate.size)
+    } else {
+        resp.content_length().or(candidate.size)
+    };
+    if let Some(len) = total
+        && len > MAX_PACKAGE_BYTES
+    {
+        return Err("update_verify_failed".to_owned());
+    }
+
+    let mut file = if can_append {
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open(part_path)
+            .await
+            .map_err(|_| "update_failed".to_owned())?
+    } else {
+        tokio::fs::File::create(part_path)
+            .await
+            .map_err(|_| "update_failed".to_owned())?
+    };
+
+    let mut last_emit = Instant::now();
+    let mut last_bytes = downloaded;
+    let mut stream = resp.bytes_stream();
+
+    loop {
+        let next = tokio::select! {
+            _ = cancel.changed() => {
+                if *cancel.borrow() {
+                    let _ = file.flush().await;
+                    return Err("cancelled".to_owned());
+                }
+                continue;
+            }
+            item = tokio::time::timeout(Duration::from_secs(30), stream.next()) => item,
+        };
+        let Some(chunk_res) = next.map_err(|_| "update_network".to_owned())? else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|_| "update_network".to_owned())?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_PACKAGE_BYTES {
+            return Err("update_verify_failed".to_owned());
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|_| "update_failed".to_owned())?;
+
+        if last_emit.elapsed() >= Duration::from_millis(90)
+            || downloaded.saturating_sub(last_bytes) >= 128 * 1024
+        {
+            last_emit = Instant::now();
+            last_bytes = downloaded;
+            let snap = UpdateState::Downloading {
+                current: current_version_str().to_owned(),
+                version: candidate.version.clone(),
+                notes: candidate.notes.clone(),
+                pub_date: candidate.pub_date.clone(),
+                downloaded,
+                total,
+                release_url: candidate.release_url.clone(),
+            };
+            {
+                let mut guard = mgr.inner.lock().await;
+                if *cancel.borrow() {
+                    let _ = file.flush().await;
+                    return Err("cancelled".to_owned());
+                }
+                guard.state = snap.clone();
+            }
+            emit_state(app, &snap);
+        }
+    }
+
+    file.flush().await.map_err(|_| "update_failed".to_owned())?;
+    drop(file);
+
+    let (digest, actual_size) = file_sha256(part_path)
+        .await
+        .map_err(|_| "update_failed".to_owned())?;
+    if let Some(expected_size) = candidate.size
+        && actual_size != expected_size
+    {
+        return Err("update_verify_failed".to_owned());
+    }
+    if digest != candidate.sha256 {
+        return Err("update_verify_failed".to_owned());
+    }
+    if tokio::fs::try_exists(final_path).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(final_path).await;
+    }
+    tokio::fs::rename(part_path, final_path)
+        .await
+        .map_err(|_| "update_failed".to_owned())?;
+    Ok(actual_size)
+}
+
+async fn fail_download<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+    candidate: &Candidate,
+    message: String,
+) -> Result<UpdateState, String> {
+    let err_state = UpdateState::Error {
+        current: current_version_str().to_owned(),
+        stage: "download".to_owned(),
+        message: message.clone(),
+        version: Some(candidate.version.clone()),
+        notes: Some(candidate.notes.clone()),
+        pub_date: candidate.pub_date.clone(),
+        size: candidate.size,
+        release_url: candidate.release_url.clone(),
+    };
+    let mut guard = mgr.inner.lock().await;
+    guard.cancel_tx = None;
+    guard.state = err_state.clone();
+    emit_state(app, &err_state);
+    Err(message)
+}
+
+pub async fn install_update<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+) -> Result<(), String> {
+    let _op = mgr.op_lock.lock().await;
+    let artifact = {
+        let mut guard = mgr.inner.lock().await;
+        let Some(cached) = guard.cached.clone() else {
+            return Err("update_not_ready".to_owned());
+        };
+        guard.state = UpdateState::Installing {
+            current: current_version_str().to_owned(),
+            version: cached.candidate.version.clone(),
+            notes: cached.candidate.notes.clone(),
+            pub_date: cached.candidate.pub_date.clone(),
+            release_url: cached.candidate.release_url.clone(),
+        };
+        emit_state(app, &guard.state);
+        cached
+    };
+
+    let verified = matches!(
+        file_sha256(&artifact.path).await,
+        Ok((hash, size)) if hash == artifact.candidate.sha256 && size == artifact.size
+    );
+    if !verified {
+        let _ = tokio::fs::remove_file(&artifact.path).await;
+        return fail_install(app, mgr, &artifact, "update_verify_failed".to_owned()).await;
+    }
+
+    match platform_install(app, &artifact.path).await {
+        Ok(should_exit) => {
+            if should_exit {
+                let handle = app.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    handle.exit(0);
+                });
+            } else {
+                let ready = ready_state(&artifact.candidate, artifact.size);
+                let mut guard = mgr.inner.lock().await;
+                guard.state = ready.clone();
+                emit_state(app, &ready);
+            }
+            Ok(())
+        }
+        Err(code) => fail_install(app, mgr, &artifact, code).await,
+    }
+}
+
+async fn fail_install<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+    artifact: &CachedArtifact,
+    message: String,
+) -> Result<(), String> {
+    let err_state = UpdateState::Error {
+        current: current_version_str().to_owned(),
+        stage: "install".to_owned(),
+        message: message.clone(),
+        version: Some(artifact.candidate.version.clone()),
+        notes: Some(artifact.candidate.notes.clone()),
+        pub_date: artifact.candidate.pub_date.clone(),
+        size: Some(artifact.size),
+        release_url: artifact.candidate.release_url.clone(),
+    };
+    let mut guard = mgr.inner.lock().await;
+    if message == "update_verify_failed" {
+        guard.cached = None;
+    }
+    guard.state = err_state.clone();
+    emit_state(app, &err_state);
+    Err(message)
+}
+
+pub fn open_release_url<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    url: &str,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let allowed = safe_release_page(Some(url), &EndpointConfig::default())
+        .ok_or_else(|| "invalid".to_owned())?;
+    app.opener()
+        .open_url(&allowed, None::<&str>)
+        .map_err(|_| "external_browser_failed".to_owned())
+}

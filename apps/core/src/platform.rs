@@ -165,6 +165,9 @@ pub trait Platform: Send + Sync + 'static {
     fn keep_empty_tun(&self) -> bool {
         false
     }
+    fn tun_teardown_grace(&self) -> Duration {
+        Duration::from_secs(12)
+    }
     fn access_ready(&self) -> bool {
         true
     }

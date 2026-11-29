@@ -534,8 +534,6 @@ impl Drop for FlowGuard {
         self.tracker.active_count.fetch_sub(1, Ordering::AcqRel);
         if !self.reported {
             self.finish_ok();
-        } else {
-            self.tracker.flows.lock().unwrap().remove(&self.id);
         }
     }
 }

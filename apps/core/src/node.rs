@@ -644,6 +644,7 @@ impl Core {
         let mut applied = Tun::default();
         let mut failures: u8 = 0;
         let mut last_build_err: Option<Code> = None;
+        let mut empty_deadline: Option<Instant> = None;
         loop {
             let (network, view, labels, control, wanted, local_shares) = {
                 let s = self.state.lock().unwrap();
@@ -662,6 +663,28 @@ impl Core {
             if self.quit.is_cancelled() {
                 break;
             }
+            let keep_empty = if self.platform.keep_empty_tun() {
+                empty_deadline = None;
+                wanted
+            } else if wanted && view.is_empty() && applied.address.is_some() {
+                let grace = self.platform.tun_teardown_grace();
+                if grace.is_zero() {
+                    empty_deadline = None;
+                    false
+                } else {
+                    let now = Instant::now();
+                    let deadline = *empty_deadline.get_or_insert(now + grace);
+                    if now < deadline {
+                        true
+                    } else {
+                        empty_deadline = None;
+                        false
+                    }
+                }
+            } else {
+                empty_deadline = None;
+                false
+            };
             let result = {
                 let previous = self.routes.read().unwrap();
                 Routes::build(
@@ -670,7 +693,7 @@ impl Core {
                     view,
                     &labels,
                     control,
-                    wanted && self.platform.keep_empty_tun(),
+                    keep_empty,
                     &local_shares,
                 )
             };
@@ -784,11 +807,15 @@ impl Core {
                 }
                 None
             };
+            let wake_at = match (retry_at, empty_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             tokio::select! {
                 _ = self.quit.cancelled() => break,
                 _ = rx.changed() => {}
                 _ = async {
-                    if let Some(deadline) = retry_at {
+                    if let Some(deadline) = wake_at {
                         tokio::time::sleep_until(deadline).await;
                     } else {
                         std::future::pending::<()>().await;

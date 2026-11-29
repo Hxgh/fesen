@@ -231,7 +231,13 @@ impl Routes {
                 .flat_map(|m| m.values().copied()),
         );
         let mut free = available.iter().flat_map(|&(a, b)| a..=b);
-        let address = free.find(|n| used.insert(*n)).ok_or(Code::Conflict)?;
+        let address = previous
+            .tun
+            .address
+            .map(u32::from)
+            .filter(|&prev| intervals_contain(&available, prev) && used.insert(prev))
+            .or_else(|| free.find(|n| used.insert(*n)))
+            .ok_or(Code::Conflict)?;
         let dns_slot = free.find(|n| used.insert(*n)).ok_or(Code::Conflict)?;
         let active_labels: Vec<_> = labels
             .iter()

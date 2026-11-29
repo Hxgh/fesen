@@ -924,3 +924,169 @@ async fn route_worker_retries_transient_apply_failures_and_clears_conflict() {
     core.stop();
     core.wait_stopped().await;
 }
+
+#[tokio::test]
+async fn route_worker_holds_tun_briefly_during_reconnect_and_tears_down_on_stop_or_timeout() {
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingPlatform {
+        applied: StdMutex<Vec<Tun>>,
+        grace: Duration,
+    }
+    impl Platform for RecordingPlatform {
+        fn tun_teardown_grace(&self) -> Duration {
+            self.grace
+        }
+        fn network(&self) -> io::Result<Network> {
+            Ok(Network {
+                marker: "stable".into(),
+                addresses: vec![Ipv4Addr::new(192, 0, 2, 10)],
+                ..Network::default()
+            })
+        }
+        fn protect(&self, _: &socket2::Socket, _: Option<Ipv4Addr>) -> io::Result<()> {
+            Ok(())
+        }
+        fn apply(&self, tun: &Tun) -> io::Result<()> {
+            self.applied.lock().unwrap().push(tun.clone());
+            Ok(())
+        }
+        fn write_packet(&self, _: &[u8]) {}
+        fn set_input(&self, _: tokio::sync::mpsc::Sender<Vec<u8>>) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(RecordingPlatform {
+        applied: StdMutex::new(Vec::new()),
+        grace: Duration::from_millis(350),
+    });
+    let core = Core::new(dir.path().to_path_buf(), platform.clone(), false).unwrap();
+    let direct = direct::Direct::new(
+        Identity::new().unwrap(),
+        &*platform,
+        core.quit.child_token(),
+        false,
+    )
+    .unwrap();
+    let link = Link::isolated(direct);
+    {
+        let mut s = core.state.lock().unwrap();
+        s.wanted = true;
+        s.link = Some(link.clone());
+    }
+    let view = View {
+        peers: vec![],
+        services: vec![Offering {
+            owner: "peer".into(),
+            member: "member".into(),
+            device: None,
+            device_os: None,
+            service: Publication {
+                id: "0123456789abcdef0123456789abcdef".into(),
+                name: "Site".into(),
+                http: true,
+                kind: Some(ServiceKind::Http),
+                host_os: None,
+                rules: Rules::parse("198.51.100.30", "80").unwrap(),
+            },
+        }],
+    };
+    core.update_view(&link, view.clone());
+    async fn wait_until(cond: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !cond() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    wait_until(|| {
+        platform
+            .applied
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|t| t.address.is_some() && !t.routes.is_empty())
+    })
+    .await;
+    let tun_ip = platform.applied.lock().unwrap().last().unwrap().address;
+
+    // Transient reconnect drops routes immediately, while keeping the adapter IP alive during grace.
+    core.link_ended(&link, Some(Code::NotConnected));
+    wait_until(|| {
+        platform
+            .applied
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|t| t.address == tun_ip && t.routes.is_empty() && t.dns.is_none())
+    })
+    .await;
+
+    // Reconnecting within the grace window reuses the exact adapter IP with zero teardown.
+    {
+        let mut s = core.state.lock().unwrap();
+        s.link = Some(link.clone());
+    }
+    core.update_view(&link, view.clone());
+    wait_until(|| {
+        platform
+            .applied
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|t| t.address == tun_ip && !t.routes.is_empty())
+    })
+    .await;
+    assert!(
+        platform
+            .applied
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|t| t.address.is_some()),
+        "adapter should not have been torn down during brief reconnect"
+    );
+
+    // Staying empty past the grace window tears down the adapter cleanly.
+    core.link_ended(&link, Some(Code::NotConnected));
+    wait_until(|| {
+        platform
+            .applied
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|t| t.address.is_none() && t.routes.is_empty())
+    })
+    .await;
+
+    // Explicit Stop tears down the adapter immediately without waiting for grace.
+    {
+        let mut s = core.state.lock().unwrap();
+        s.link = Some(link.clone());
+    }
+    core.update_view(&link, view);
+    wait_until(|| {
+        platform
+            .applied
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|t| t.address == tun_ip && !t.routes.is_empty())
+    })
+    .await;
+    let started = tokio::time::Instant::now();
+    core.execute(Command::Stop).await.unwrap();
+    wait_until(|| {
+        platform
+            .applied
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|t| t.address.is_none())
+    })
+    .await;
+    assert!(started.elapsed() < Duration::from_millis(250));
+
+    core.stop();
+    core.wait_stopped().await;
+}

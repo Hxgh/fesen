@@ -397,18 +397,21 @@ pub struct Log {
 fn sanitize_log_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(LOG_MSG_MAX));
     let mut prev_space = false;
+    let mut count = 0usize;
     for ch in raw.trim().chars() {
         let mapped = if ch.is_control() { ' ' } else { ch };
         if mapped.is_whitespace() {
             if !prev_space && !out.is_empty() {
                 out.push(' ');
                 prev_space = true;
+                count += 1;
             }
         } else {
             out.push(mapped);
             prev_space = false;
+            count += 1;
         }
-        if out.chars().count() >= LOG_MSG_MAX {
+        if count >= LOG_MSG_MAX {
             break;
         }
     }
@@ -533,14 +536,35 @@ impl Log {
     }
 
     pub fn tail(&self, limit: usize) -> Vec<LogEntry> {
-        use io::{BufRead, BufReader};
+        use io::{BufRead, BufReader, Seek, SeekFrom};
         let cap = limit.clamp(1, 500);
         let _lock = self.lock.lock().unwrap();
-        let Ok(file) = private_file().read(true).open(&self.path).and_then(vetted) else {
+        let Ok(mut file) = private_file().read(true).open(&self.path).and_then(vetted) else {
             return Vec::new();
         };
+        let window = (cap as u64).saturating_mul(1024).clamp(32 * 1024, 512 * 1024);
+        let mut skipped_partial = false;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > window
+            && file.seek(SeekFrom::Start(meta.len() - window)).is_ok()
+        {
+            skipped_partial = true;
+        }
+        let mut reader = BufReader::new(file);
+        let mut raw_line = Vec::new();
+        if skipped_partial {
+            // Discard the first partial line when seeking into the middle of a large log file.
+            let _ = reader.read_until(b'\n', &mut raw_line);
+        }
         let mut ring = std::collections::VecDeque::with_capacity(cap);
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let line = String::from_utf8_lossy(&raw_line);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -630,5 +654,20 @@ mod tests {
 
         log.clear().unwrap();
         assert!(log.tail(10).is_empty());
+
+        // Large file tail seeks near EOF and returns exact latest entries without scanning from 0.
+        let mut big = String::new();
+        for i in 0..1200u64 {
+            big.push_str(&format!(
+                "{} WARN flow entry-{i} 中文填充内容用于验证多字节字符切分边界测试\n",
+                now + i
+            ));
+        }
+        assert!(big.len() > 64 * 1024);
+        save(&log.path, big.as_bytes()).unwrap();
+        let tail = log.tail(5);
+        assert_eq!(tail.len(), 5);
+        assert!(tail[0].message.starts_with("entry-1195 "));
+        assert!(tail[4].message.starts_with("entry-1199 "));
     }
 }
