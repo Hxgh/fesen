@@ -6,7 +6,7 @@ pub(crate) use membership::crypto_provider;
 pub use membership::{Allowed, Membership};
 
 use crate::{
-    local::Identity,
+    local::{Identity, Log},
     platform::{self, Platform},
     stun,
 };
@@ -16,21 +16,27 @@ use fesen_proto::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use quinn::{
-    Connection, Endpoint, RecvStream, Runtime, SendStream,
+    AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, SendStream, UdpPoller,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
+    udp::{RecvMeta, Transmit},
 };
 use rustls::{RootCertStore, pki_types::CertificateDer};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashMap,
-    io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    collections::{HashMap, HashSet, VecDeque},
+    io::{self, IoSliceMut},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -58,19 +64,184 @@ fn tune_quic_udp(raw: &UdpSocket) {
     }
 }
 
+fn is_transient_send_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(raw) = err.raw_os_error() {
+        return matches!(
+            raw,
+            libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EADDRNOTAVAIL
+                | libc::ENOBUFS
+                | libc::ECONNRESET
+                | libc::ECONNREFUSED
+        );
+    }
+    #[cfg(windows)]
+    if let Some(raw) = err.raw_os_error() {
+        return matches!(
+            raw,
+            10049 | 10050 | 10051 | 10052 | 10054 | 10055 | 10061 | 10064 | 10065
+        );
+    }
+    false
+}
+
+const PUNCH_MAGIC: &[u8] = b"fesen-hole/1";
+const PUNCH_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+struct PunchInbox {
+    recent: Mutex<VecDeque<(SocketAddr, Instant)>>,
+    changed: watch::Sender<u64>,
+    log: OnceLock<Arc<Log>>,
+}
+
+impl PunchInbox {
+    fn new() -> Self {
+        Self {
+            recent: Mutex::new(VecDeque::new()),
+            changed: watch::channel(0u64).0,
+            log: OnceLock::new(),
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn record(&self, addr: SocketAddr) {
+        let valid = match addr {
+            SocketAddr::V4(v4) => candidate(v4) || v4.ip().is_loopback() && v4.port() != 0,
+            SocketAddr::V6(v6) => candidate6(v6),
+        };
+        if !valid {
+            return;
+        }
+        if let Some(log) = self.log.get() {
+            log.record_info("direct", || format!("punch rx from={addr}"));
+        }
+        let now = Instant::now();
+        {
+            let mut list = self.recent.lock().unwrap();
+            while list
+                .front()
+                .is_some_and(|(_, ts)| now.duration_since(*ts) > PUNCH_TTL)
+            {
+                list.pop_front();
+            }
+            list.retain(|(existing, _)| *existing != addr);
+            if list.len() >= 16 {
+                list.pop_front();
+            }
+            list.push_back((addr, now));
+        }
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn snapshot(&self) -> Vec<SocketAddr> {
+        let now = Instant::now();
+        let mut list = self.recent.lock().unwrap();
+        list.retain(|(_, ts)| now.duration_since(*ts) <= PUNCH_TTL);
+        list.iter().rev().map(|(addr, _)| *addr).collect()
+    }
+}
+
+#[derive(Debug)]
+struct ResilientSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    punches: Arc<PunchInbox>,
+}
+
+impl AsyncUdpSocket for ResilientSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        match self.inner.try_send(transmit) {
+            Err(e) if is_transient_send_error(&e) => Ok(()),
+            other => other,
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let result = self.inner.poll_recv(cx, bufs, meta);
+        if let Poll::Ready(Ok(n)) = result {
+            for (buf, item) in bufs.iter().zip(&mut meta[..n]) {
+                if item.stride > 0
+                    && let Some(data) = buf.get(..item.len)
+                    && data.len() <= item.stride
+                    && data == PUNCH_MAGIC
+                {
+                    self.punches.record(item.addr);
+                    item.len = 0;
+                }
+            }
+        }
+        result
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+}
+
 struct Path {
     endpoint: Endpoint,
     raw: UdpSocket,
     address: SocketAddr,
     stun: Option<Arc<stun::Socket>>,
+    alive: AtomicBool,
 }
 
 impl Path {
-    fn new(raw: UdpSocket, config: quinn::ServerConfig, observe: bool) -> io::Result<Self> {
+    fn new(
+        raw: UdpSocket,
+        config: quinn::ServerConfig,
+        observe: bool,
+        punches: Arc<PunchInbox>,
+    ) -> io::Result<Self> {
         tune_quic_udp(&raw);
         let address = raw.local_addr()?;
         let runtime = Arc::new(quinn::TokioRuntime);
-        let socket = runtime.wrap_udp_socket(raw.try_clone()?)?;
+        let socket: Arc<dyn AsyncUdpSocket> = Arc::new(ResilientSocket {
+            inner: runtime.wrap_udp_socket(raw.try_clone()?)?,
+            punches,
+        });
         let stun = observe.then(|| stun::Socket::new(socket.clone()));
         let endpoint = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -83,6 +254,7 @@ impl Path {
             raw,
             address,
             stun,
+            alive: AtomicBool::new(true),
         })
     }
 
@@ -102,7 +274,8 @@ impl Path {
 pub struct Direct {
     primary: Path,
     alternate: Option<(Path, Vec<Ipv4Addr>)>,
-    ipv6: Option<(Path, Vec<SocketAddrV6>)>,
+    ipv6: Option<(Path, RwLock<Vec<SocketAddrV6>>)>,
+    punches: Arc<PunchInbox>,
     identity: Identity,
     pub membership: Arc<Membership>,
     pub cancel: CancellationToken,
@@ -158,31 +331,31 @@ impl Direct {
         let mut config =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
         config.transport = transport();
-        let primary = Path::new(platform::udp(platform, None)?, config.clone(), observe)?;
+        let punches = Arc::new(PunchInbox::new());
+        let primary = Path::new(
+            platform::udp(platform, None)?,
+            config.clone(),
+            observe,
+            punches.clone(),
+        )?;
         let alternate = platform.alternate_udp().and_then(|(raw, addresses)| {
-            Path::new(raw, config.clone(), observe)
+            Path::new(raw, config.clone(), observe, punches.clone())
                 .ok()
                 .map(|path| (path, addresses))
         });
         let ipv6 = platform.ipv6_udp().and_then(|(raw, addresses)| {
-            let port = raw.local_addr().ok()?.port();
-            let mut addresses: Vec<_> = addresses
-                .into_iter()
-                .map(|ip| SocketAddrV6::new(ip, port, 0, 0))
-                .filter(|&addr| candidate6(addr))
-                .collect();
-            addresses.sort_unstable();
-            addresses.dedup();
-            addresses.truncate(MAX_IPV6_CANDIDATES);
-            if addresses.is_empty() {
+            let path = Path::new(raw, config, false, punches.clone()).ok()?;
+            let bound = format_ipv6_candidates(addresses, path.port());
+            if bound.is_empty() {
                 return None;
             }
-            Some((Path::new(raw, config, false).ok()?, addresses))
+            Some((path, RwLock::new(bound)))
         });
         Ok(Arc::new(Self {
             primary,
             alternate,
             ipv6,
+            punches,
             identity,
             membership,
             cancel,
@@ -211,8 +384,28 @@ impl Direct {
             .collect()
     }
 
-    pub fn candidates6(&self) -> &[SocketAddrV6] {
-        self.ipv6.as_ref().map_or(&[], |(_, addresses)| addresses)
+    pub fn set_log(&self, log: Arc<Log>) {
+        let _ = self.punches.log.set(log);
+    }
+
+    pub fn has_ipv6(&self) -> bool {
+        self.ipv6.is_some()
+    }
+
+    pub fn candidates6(&self) -> Vec<SocketAddrV6> {
+        self.ipv6
+            .as_ref()
+            .map_or_else(Vec::new, |(_, addresses)| addresses.read().unwrap().clone())
+    }
+
+    pub fn refresh_ipv6(&self, ips: Vec<Ipv6Addr>) -> Vec<SocketAddrV6> {
+        let Some((path, addresses)) = &self.ipv6 else {
+            return Vec::new();
+        };
+        let next = format_ipv6_candidates(ips, path.port());
+        let mut guard = addresses.write().unwrap();
+        *guard = next.clone();
+        next
     }
 
     fn paths(&self) -> impl Iterator<Item = &Path> {
@@ -225,27 +418,36 @@ impl Direct {
         let Some((host, port)) = stun_endpoint(endpoint) else {
             return vec![];
         };
-        let Ok(Ok(mut hosts)) = timeout(
-            Duration::from_secs(1),
+        let Ok(Ok(hosts)) = timeout(
+            Duration::from_secs(2),
             tokio::net::lookup_host((host, port)),
         )
         .await
         else {
             return vec![];
         };
-        let Some(server) = hosts.find_map(|a| match a {
-            SocketAddr::V4(a)
-                if !a.ip().is_unspecified() && !a.ip().is_multicast() && !a.ip().is_broadcast() =>
-            {
-                Some(a)
+        let servers: Vec<SocketAddrV4> = hosts
+            .filter_map(|a| match a {
+                SocketAddr::V4(a)
+                    if !a.ip().is_unspecified()
+                        && !a.ip().is_multicast()
+                        && !a.ip().is_broadcast() =>
+                {
+                    Some(a)
+                }
+                _ => None,
+            })
+            .take(3)
+            .collect();
+        for server in servers {
+            let alternate = async { self.alternate.as_ref()?.0.observe(server).await };
+            let (primary, alternate) = tokio::join!(self.primary.observe(server), alternate);
+            let found: Vec<SocketAddrV4> = [primary, alternate].into_iter().flatten().collect();
+            if !found.is_empty() {
+                return found;
             }
-            _ => None,
-        }) else {
-            return vec![];
-        };
-        let alternate = async { self.alternate.as_ref()?.0.observe(server).await };
-        let (primary, alternate) = tokio::join!(self.primary.observe(server), alternate);
-        [primary, alternate].into_iter().flatten().collect()
+        }
+        vec![]
     }
 
     pub fn probe(&self, data: &[u8], to: SocketAddrV4) {
@@ -259,16 +461,19 @@ impl Direct {
         let candidates = candidates.to_vec();
         let this = self.clone();
         tokio::spawn(async move {
-            for _ in 0..5 {
+            const DELAYS_MS: &[u64] = &[80, 100, 140, 200, 280, 380, 520];
+            for step in 0..=DELAYS_MS.len() {
                 if this.cancel.is_cancelled() {
                     break;
                 }
                 for path in this.paths() {
                     for &a in candidates.iter().filter(|&&a| path.matches(a)) {
-                        let _ = path.raw.send_to(b"fesen-hole/1", a);
+                        let _ = path.raw.send_to(PUNCH_MAGIC, a);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(130)).await;
+                if let Some(&delay) = DELAYS_MS.get(step) {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
             }
         });
     }
@@ -300,15 +505,53 @@ impl Direct {
     pub async fn accept(&self) -> Option<quinn::Incoming> {
         async fn optional(path: Option<&Path>) -> Option<quinn::Incoming> {
             match path {
-                Some(path) => path.endpoint.accept().await,
-                None => std::future::pending().await,
+                Some(path) if path.alive.load(Ordering::Acquire) => {
+                    let next = path.endpoint.accept().await;
+                    if next.is_none() {
+                        path.alive.store(false, Ordering::Release);
+                    }
+                    next
+                }
+                _ => std::future::pending().await,
             }
         }
-        tokio::select! {
-            _ = self.cancel.cancelled() => None,
-            incoming = self.primary.endpoint.accept() => incoming,
-            incoming = optional(self.alternate.as_ref().map(|(path, _)| path)) => incoming,
-            incoming = optional(self.ipv6.as_ref().map(|(path, _)| path)) => incoming,
+        loop {
+            tokio::select! {
+                _ = self.cancel.cancelled() => return None,
+                incoming = self.primary.endpoint.accept() => return incoming,
+                incoming = optional(self.alternate.as_ref().map(|(path, _)| path)) => {
+                    if let Some(inc) = incoming {
+                        return Some(inc);
+                    }
+                }
+                incoming = optional(self.ipv6.as_ref().map(|(path, _)| path)) => {
+                    if let Some(inc) = incoming {
+                        return Some(inc);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn drop_connection(&self, peer: &str, dead: &Connection) {
+        let slot = self.connections.lock().unwrap().get(peer).cloned();
+        if let Some(slot) = slot
+            && let Ok(mut guard) = slot.try_lock()
+            && guard.as_ref().is_some_and(|c| c.stable_id() == dead.stable_id())
+        {
+            guard.take();
+        }
+    }
+
+    pub fn evict_stale_peer(&self, peer: &str, active_remote: SocketAddr) {
+        let slot = self.connections.lock().unwrap().get(peer).cloned();
+        if let Some(slot) = slot
+            && let Ok(mut guard) = slot.try_lock()
+            && guard
+                .as_ref()
+                .is_some_and(|c| c.remote_address() != active_remote)
+        {
+            guard.take();
         }
     }
 
@@ -353,9 +596,11 @@ impl Direct {
             result = async {
                 let addresses = candidates().await?;
                 let result = self.connect_candidates(&allowed.certificate, &addresses).await;
-                if self.primary.stun.is_some() && matches!(result, Err(Code::DirectFailed)) {
+                if matches!(result, Err(Code::DirectFailed))
+                    && (self.primary.stun.is_some() || !self.punches.snapshot().is_empty())
+                {
                     let updated = candidates().await?;
-                    if updated != addresses {
+                    if updated != addresses || self.punches.snapshot().iter().any(|p| !addresses.contains(p)) {
                         return self.connect_candidates(&allowed.certificate, &updated).await;
                     }
                 }
@@ -386,37 +631,82 @@ impl Direct {
             QuicClientConfig::try_from(tls).map_err(|_| Code::Internal)?,
         ));
         config.transport_config(transport());
+        let mut punch_rx = self.punches.subscribe();
         let mut racers = FuturesUnordered::new();
-        for path in self.paths() {
-            for &candidate in candidates.iter().filter(|&&a| path.matches(a)) {
-                if let Ok(race) = path
-                    .endpoint
-                    .connect_with(config.clone(), candidate, CERT_NAME)
+        let mut tried = HashSet::new();
+        let paths: Vec<&Path> = self.paths().collect();
+        let add_addr = |addr: SocketAddr,
+                        racers: &mut FuturesUnordered<_>,
+                        tried: &mut HashSet<SocketAddr>| {
+            if !tried.insert(addr) {
+                return;
+            }
+            for &path in &paths {
+                if path.matches(addr)
+                    && let Ok(race) = path.endpoint.connect_with(config.clone(), addr, CERT_NAME)
                 {
                     racers.push(race);
                 }
             }
+        };
+        for &candidate in candidates {
+            add_addr(candidate, &mut racers, &mut tried);
+        }
+        for punch_addr in self.punches.snapshot() {
+            add_addr(punch_addr, &mut racers, &mut tried);
         }
         timeout(Duration::from_secs(7), async {
-            while let Some(result) = racers.next().await {
-                if let Ok(conn) = result {
-                    let verified = conn
-                        .peer_identity()
-                        .and_then(|key| key.downcast::<Vec<CertificateDer<'static>>>().ok())
-                        .is_some_and(|chain| {
-                            chain.first().is_some_and(|leaf| leaf.as_ref() == cert)
-                        });
-                    if verified {
-                        return Ok(conn);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = racers.next(), if !racers.is_empty() => {
+                        let Some(result) = result else {
+                            continue;
+                        };
+                        if let Ok(conn) = result {
+                            let verified = conn
+                                .peer_identity()
+                                .and_then(|key| key.downcast::<Vec<CertificateDer<'static>>>().ok())
+                                .is_some_and(|chain| {
+                                    chain.first().is_some_and(|leaf| leaf.as_ref() == cert)
+                                });
+                            if verified {
+                                return Ok(conn);
+                            }
+                            conn.close(0u32.into(), b"invalid identity");
+                        }
                     }
-                    conn.close(0u32.into(), b"invalid identity");
+                    Ok(()) = punch_rx.changed() => {
+                        for punch_addr in self.punches.snapshot() {
+                            add_addr(punch_addr, &mut racers, &mut tried);
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(800)), if racers.is_empty() => {
+                        return Err(Code::DirectFailed);
+                    }
                 }
             }
-            Err(Code::DirectFailed)
         })
         .await
         .map_err(|_| Code::DirectFailed)?
     }
+}
+
+fn format_ipv6_candidates(addresses: Vec<Ipv6Addr>, port: u16) -> Vec<SocketAddrV6> {
+    if port == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ip in addresses {
+        let addr = SocketAddrV6::new(ip, port, 0, 0);
+        if candidate6(addr) && !out.contains(&addr) {
+            out.push(addr);
+            if out.len() == MAX_IPV6_CANDIDATES {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub async fn frame_in<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {

@@ -346,7 +346,7 @@
   flex: 0 1 auto;
   max-width: 46%;
 }
-.flat-row .probe-badge { min-width: 0; padding: 0 6px; }
+.flat-row .probe-badge.badge { min-width: 0; padding: 0 6px; }
 .flat-row .service-actions { gap: 4px; }
 .flat-row-wrap .probe-note { padding: 0 var(--pad-card-x) 6px; margin-top: 0; }
 .account-group { display: block; }

@@ -285,6 +285,7 @@ pub struct Windows {
     input: OnceLock<mpsc::Sender<Vec<u8>>>,
     dll: PathBuf,
     network: RwLock<Network>,
+    gateway_macs: Mutex<HashMap<(u32, Ipv4Addr), String>>,
     device: OnceLock<DeviceInfo>,
     nrpt_lock: Arc<Mutex<bool>>,
 }
@@ -308,6 +309,7 @@ impl Windows {
             input: OnceLock::new(),
             dll,
             network: RwLock::new(Network::default()),
+            gateway_macs: Mutex::new(HashMap::new()),
             device: OnceLock::new(),
             nrpt_lock,
         }
@@ -662,7 +664,8 @@ impl Platform for Windows {
                 std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
             {
                 let ip = ipv4(row.Address);
-                if active_if.contains(&row.InterfaceIndex)
+                if row.DadState == IpDadStatePreferred
+                    && active_if.contains(&row.InterfaceIndex)
                     && !ip.is_loopback()
                     && !ip.is_link_local()
                     && !VIRTUAL.contains(ip)
@@ -694,9 +697,28 @@ impl Platform for Windows {
                 FreeMibTable(table.cast());
             }
             gateways.sort_unstable();
-            macs.sort_unstable();
             ips.sort_unstable();
             ips.dedup();
+            {
+                let prev_ips = self.network.read().unwrap().addresses.clone();
+                let mut cache = self.gateway_macs.lock().unwrap();
+                if ips != prev_ips || gateways.is_empty() {
+                    cache.clear();
+                } else {
+                    cache.retain(|k, _| gateways.contains(k));
+                }
+                for (idx, gw_ip, mac) in &macs {
+                    cache.insert((*idx, *gw_ip), mac.clone());
+                }
+                for &(idx, gw_ip) in &gateways {
+                    if !macs.iter().any(|(i, ip, _)| *i == idx && *ip == gw_ip)
+                        && let Some(prev_mac) = cache.get(&(idx, gw_ip))
+                    {
+                        macs.push((idx, gw_ip, prev_mac.clone()));
+                    }
+                }
+            }
+            macs.sort_unstable();
             routes.sort_unstable_by_key(|r| (r.cidr.ip, r.cidr.prefix, r.metric, r.index));
             routes.dedup();
             let marker = if gateways.is_empty() {
@@ -737,10 +759,10 @@ impl Platform for Windows {
         }
     }
 
-    fn ipv6_udp(&self) -> Option<(UdpSocket, Vec<Ipv6Addr>)> {
+    fn ipv6_addresses(&self) -> Vec<Ipv6Addr> {
         let index = self.network.read().unwrap().bind_index(None);
         if index == 0 {
-            return None;
+            return Vec::new();
         }
         let mut addresses = Vec::new();
         unsafe {
@@ -753,11 +775,29 @@ impl Platform for Windows {
                     if row.InterfaceIndex != index || row.DadState != IpDadStatePreferred {
                         continue;
                     }
-                    addresses.push(Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte));
+                    let ip = Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte);
+                    if !ip.is_loopback()
+                        && !ip.is_unicast_link_local()
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                    {
+                        addresses.push(ip);
+                    }
                 }
                 FreeMibTable(table.cast());
             }
         }
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
+    }
+
+    fn ipv6_udp(&self) -> Option<(UdpSocket, Vec<Ipv6Addr>)> {
+        let index = self.network.read().unwrap().bind_index(None);
+        if index == 0 {
+            return None;
+        }
+        let addresses = self.ipv6_addresses();
         if addresses.is_empty() {
             return None;
         }

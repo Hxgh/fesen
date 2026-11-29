@@ -8,6 +8,8 @@ use tauri::Manager;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(windows, target_os = "macos"))]
+mod autostart;
 #[cfg(target_os = "macos")]
 mod macos;
 mod site;
@@ -124,6 +126,19 @@ async fn open_extension_settings(window: tauri::Webview) -> Result<(), String> {
     macos::open_settings()
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[tauri::command]
+async fn auto_start_setting(
+    window: tauri::Webview,
+    app: tauri::AppHandle,
+    enabled: Option<bool>,
+) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    autostart::setting(&app, enabled)
+}
+
 #[cfg(target_os = "macos")]
 #[tauri::command]
 async fn menu_bar_setting(
@@ -237,7 +252,9 @@ pub fn run() {
             use tauri::Emitter;
             let _ = app.emit_to("main", "deep-link://new-url", [url]);
         }
-        if let Some(window) = app.get_window("main") {
+        if (!_args.iter().any(|a| a == "--autostart") || _args.iter().any(|a| a == "--fesen-join"))
+            && let Some(window) = app.get_window("main")
+        {
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -267,7 +284,8 @@ pub fn run() {
         install_update,
         open_release_url,
         open_extension_settings,
-        menu_bar_setting
+        menu_bar_setting,
+        auto_start_setting
     ]);
     #[cfg(target_os = "android")]
     let app = app.invoke_handler(tauri::generate_handler![
@@ -297,7 +315,8 @@ pub fn run() {
         cancel_update_download,
         install_update,
         open_release_url,
-        sync_snap_button
+        sync_snap_button,
+        auto_start_setting
     ]);
     #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
     let app = app.invoke_handler(tauri::generate_handler![
@@ -319,15 +338,101 @@ pub fn run() {
         tauri::async_runtime::spawn(async move {
             update::cleanup_stale_updates(cleanup_handle).await;
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            if macos::menu_bar_setting(None).unwrap_or(true) {
-                macos::tray();
-            } else {
-                macos::close_tray();
+            autostart::init_default(app.handle());
+            #[cfg(target_os = "macos")]
+            {
+                if macos::menu_bar_setting(None).unwrap_or(true) {
+                    macos::tray();
+                } else {
+                    macos::close_tray();
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    macos::configure_window(&window);
+                }
             }
+            #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
-                macos::configure_window(&window);
+                windows::configure_webview(&window);
+            }
+            let autostart_launch = std::env::args_os().any(|a| a == "--autostart");
+            if !autostart_launch {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            } else {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let show_window = || {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    };
+                    let Ok(reply) = call(&handle, json!({"op": "attach"}), true).await else {
+                        show_window();
+                        return;
+                    };
+                    let Some(data) = reply.get("data").filter(|v| v.is_object()) else {
+                        show_window();
+                        return;
+                    };
+                    let signed_in = data.get("member").is_some_and(|v| v.is_string());
+                    let auto_connect = data.get("auto_connect").and_then(Value::as_bool) != Some(false);
+                    if !signed_in || !auto_connect {
+                        #[cfg(target_os = "macos")]
+                        if !auto_connect && macos::menu_bar_setting(None).unwrap_or(true) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                call(&handle, json!({"op": "detach"}), false),
+                            )
+                            .await;
+                            macos::tray();
+                            if !handle
+                                .get_webview_window("main")
+                                .is_some_and(|w| w.is_visible().unwrap_or(false))
+                            {
+                                handle.exit(0);
+                            }
+                            return;
+                        }
+                        show_window();
+                        return;
+                    }
+                    if call(&handle, json!({"op": "start"}), true)
+                        .await
+                        .ok()
+                        .and_then(|r| r.get("data").cloned())
+                        .is_none()
+                    {
+                        show_window();
+                        return;
+                    }
+                    if handle
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                    {
+                        return;
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        call(&handle, json!({"op": "detach"}), false),
+                    )
+                    .await;
+                    #[cfg(target_os = "macos")]
+                    if macos::menu_bar_setting(None).unwrap_or(true) {
+                        macos::tray();
+                    }
+                    if !handle
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                    {
+                        handle.exit(0);
+                    }
+                });
             }
         }
         Ok(())

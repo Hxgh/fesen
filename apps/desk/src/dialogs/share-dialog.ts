@@ -183,6 +183,8 @@ type DraftPort = {
 
 export function openAddShare(prefill?: { ip?: string; name?: string }) {
   state.message = "";
+  if (!prefill) editor.dataset.mode = "new_share";
+  else delete editor.dataset.mode;
   let ipVal = prefill?.ip ?? "";
   let portDraft = "";
   let nameVal = prefill?.name ?? "";
@@ -209,6 +211,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
 
   editor.addEventListener("close", () => {
     dialogOpen = false;
+    delete editor.dataset.mode;
     editor.classList.remove("dialog-wide");
     cancelHostProbe(false);
   }, { once: true });
@@ -389,13 +392,10 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
   }
 
   function itemMetaText(item: DraftPort): string {
-    if (item.probing) return t("port_checking");
-    if (item.saved && !item.checked) return t("will_remove");
-    const parts: string[] = [];
-    if (item.saved) parts.push(t(item.active ? "published" : "already_added"));
-    if (item.open === false) parts.push(t("port_offline"));
-    else if (item.detail && item.kind !== "ssh") parts.push(item.detail);
-    return parts.join(" · ");
+    if (item.probing || (item.saved && !item.checked)) return "";
+    if (item.open === false) return t("port_offline");
+    if (item.detail && item.kind !== "ssh") return item.detail;
+    return "";
   }
 
   function draw() {
@@ -480,10 +480,20 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       const rowCls = `host-service-item${item.checked ? " checked" : item.saved ? " removing" : ""}`;
       const row = el("div", rowCls);
       const detailEl = el("span", "host-service-detail", itemMetaText(item));
+      const savedDot = item.saved
+        ? el("span", item.active ? "host-port-dot is-active" : "host-port-dot")
+        : null;
+      if (savedDot) {
+        savedDot.hidden = !item.checked;
+        if (item.active) savedDot.title = t("published");
+      }
       cb.addEventListener("change", () => {
         item.checked = cb.checked;
+        if (item.saved) {
+          draw();
+          return;
+        }
         row.classList.toggle("checked", cb.checked);
-        row.classList.toggle("removing", item.saved && !cb.checked);
         detailEl.textContent = itemMetaText(item);
         syncHeaderMeta();
         updateSubmit();
@@ -515,13 +525,19 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
         ? el("span", item.httpStatus >= 400 ? "http-code bad" : "http-code", String(item.httpStatus))
         : null;
       if (httpCode) httpCode.title = `HTTP ${item.httpStatus}`;
+      const rttSlot = item.probing
+        ? el("span", "host-service-rtt", el("span", "host-port-spin"))
+        : item.rttMs !== undefined
+          ? el("span", "host-service-rtt", `${item.rttMs}ms`)
+          : null;
       row.append(
         cb,
         el("span", "host-service-port", `:${item.spec}`),
         kindSel,
+        ...(savedDot ? [savedDot] : []),
         ...(httpCode ? [httpCode] : []),
         detailEl,
-        ...(item.rttMs !== undefined ? [el("span", "host-service-rtt", `${item.rttMs}ms`)] : []),
+        ...(rttSlot ? [rttSlot] : []),
         removeBtn,
       );
       portsBox.append(row);
@@ -539,9 +555,15 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     portInput.addEventListener("input", () => {
       portDraft = portInput.value;
       if (localError) { localError = ""; alertBox.hidden = true; alertBox.textContent = ""; }
-      if (/[,，]$/.test(portDraft)) {
-        const trimmed = portDraft.replace(/[,，]+$/, "").trim();
-        if (trimmed) { portDraft = trimmed; commitPortInput(true); return; }
+      if (/[,，\s]$/.test(portDraft)) {
+        const trimmed = portDraft.replace(/[,，\s]+$/, "").trim();
+        if (trimmed) {
+          portDraft = trimmed;
+          commitPortInput(true);
+          return;
+        }
+        portDraft = "";
+        portInput.value = "";
       }
       updateSubmit();
     });
@@ -655,11 +677,14 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
 
 export function addShare(emptyState = false) {
   if (emptyState) return button(t("new_share"), () => openAddShare(), "button primary");
-  return createIconButton({
+  const btn = createIconButton({
     icon: "plus",
     title: t("new_share"),
     variant: "solid",
     size: "lg",
     onClick: () => openAddShare(),
   });
+  btn.setAttribute("data-add-btn", "1");
+  btn.setAttribute("aria-haspopup", "dialog");
+  return btn;
 }

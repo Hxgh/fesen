@@ -5,6 +5,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use tauri::{Emitter, Manager, WebviewWindow};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2Settings3, ICoreWebView2Settings6,
+};
+use windows_core::Interface;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{BeginPaint, EndPaint, GetStockObject, NULL_BRUSH, PAINTSTRUCT, PtInRect},
@@ -287,6 +291,22 @@ unsafe extern "system" fn snap_proc(
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+pub fn configure_webview(window: &WebviewWindow) {
+    let _ = window.with_webview(|webview| unsafe {
+        let controller = webview.controller();
+        if let Ok(core) = controller.CoreWebView2()
+            && let Ok(settings) = core.Settings()
+        {
+            if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = s6.SetIsSwipeNavigationEnabled(false);
+            }
+        }
+    });
 }
 
 pub fn sync_snap_button(window: &WebviewWindow, rect: SnapRect) -> Result<(), String> {

@@ -34,7 +34,7 @@
   --btn-sz: var(--btn-md);
 }
 
-/* Status & RTT indicator button (pure status + tabular RTT, right-aligned column) */
+/* Status & RTT indicator button (pure icon before test, tabular RTT / count after) */
 .probe-badge {
   display: inline-flex;
   align-items: center;
@@ -55,12 +55,32 @@
   color: var(--faint);
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
+.probe-badge:is(.is-idle, .is-pending, .is-ok) {
+  min-width: var(--btn-md);
+  width: var(--btn-md);
+  padding: 0;
+  justify-content: center;
+  border-radius: 7px;
+}
+.probe-badge:is(.is-idle, .is-pending, .is-ok) .icon {
+  width: var(--ico-sm);
+  height: var(--ico-sm);
+  display: block;
+  flex: none;
+}
+.probe-badge.is-idle { color: var(--faint); }
+.probe-badge.is-pending { color: var(--accent-ink); cursor: default; opacity: 0.92; }
+.probe-badge.is-ok { color: var(--muted); }
+.probe-badge.is-ok.good { color: var(--good-ink); }
+.probe-spinner { animation: fesen-spin 0.8s linear infinite; }
+.probe-spin-track { stroke: var(--line-strong); stroke-width: 2; }
+.probe-spin-arc { stroke: currentColor; stroke-width: 2; }
 .probe-badge:hover:not(:disabled) { background: var(--soft); color: var(--ink); }
-.probe-badge.good { background: transparent; color: var(--muted); }
+.probe-badge.is-ok.good:hover:not(:disabled) { color: var(--good-ink); }
+.probe-badge.good:not(.is-ok) { background: transparent; color: var(--muted); }
 .probe-badge.good::before { background: var(--good); }
 .probe-badge.warn { background: var(--warn-bg); color: var(--warn); }
 .probe-badge.bad { background: var(--bad-bg); color: var(--bad); }
-.probe-badge[data-pending="true"]::before { animation: fesen-dot-pulse 1s var(--ease) infinite; }
 
 .http-code {
   display: inline-flex;

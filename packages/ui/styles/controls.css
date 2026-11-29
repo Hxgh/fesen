@@ -78,20 +78,23 @@
 }
 .icon-btn.muted .icon { color: var(--muted); }
 .icon-btn.muted:hover:not(:disabled) .icon { color: var(--ink); }
-.icon-btn.accent .icon { color: var(--accent-ink); }
+.icon-btn.accent .icon,
+.icon-btn.accent:hover:not(:disabled) .icon,
+.icon-btn.solid.is-active .icon,
+.icon-btn.solid.is-active:hover:not(:disabled) .icon {
+  color: var(--accent-ink);
+}
 .icon-btn.ghost.is-active,
 .icon-btn.ghost[aria-expanded="true"] {
   background: var(--tint);
   border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
   color: var(--accent-ink);
 }
-.icon-btn.solid.is-active,
 .icon-btn.solid[aria-expanded="true"] {
   background: var(--tint);
   border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
   color: var(--accent-ink);
 }
-.icon-btn.solid.is-active .icon,
 .icon-btn.solid[aria-expanded="true"] .icon {
   color: var(--accent-ink);
 }

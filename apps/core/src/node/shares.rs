@@ -2,7 +2,7 @@ use super::{
     Core,
     types::{HostUpdate, Sharing},
 };
-use crate::{control::Link, probe, routing::Label};
+use crate::{control::Link, platform::Network, probe, routing::Label};
 use fesen_acl::Rules;
 use fesen_proto::{
     Call, Code, DeviceProfile, HostOs, MemberPref, Publication, ServiceKind, View, valid_id,
@@ -672,6 +672,19 @@ impl Core {
                 .into_iter()
                 .filter(|o| o.owner != link.id)
                 .collect::<Vec<_>>();
+            for o in &services {
+                let label = o
+                    .device
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(o.member.as_str());
+                if !label.is_empty() {
+                    if state.peer_names.len() >= 256 && !state.peer_names.contains_key(&o.owner) {
+                        state.peer_names.clear();
+                    }
+                    state.peer_names.insert(o.owner.clone(), label.to_owned());
+                }
+            }
             state.latest = services.iter().map(|o| o.service.id.clone()).collect();
             let changed = services != state.view;
             if changed {
@@ -685,7 +698,10 @@ impl Core {
                     let net_marker = state.network.marker.clone();
                     let (active, share_net) = state.local.active_shares();
                     if !active.is_empty() {
-                        if net_known && !share_net.is_empty() && net_marker == share_net {
+                        if net_known
+                            && !share_net.is_empty()
+                            && Network::same_marker(&net_marker, share_net)
+                        {
                             restore_ids = Some(active.to_vec());
                             state.auto_share_blocked = false;
                         } else {

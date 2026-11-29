@@ -220,3 +220,123 @@ async fn quic_bulk_stream_throughput_and_o1_membership_lookup() {
     sender.close();
     receiver.close();
 }
+
+#[tokio::test]
+async fn auxiliary_path_close_and_drop_connection_keep_primary_alive() {
+    struct PrimaryAndIpv6;
+    impl Platform for PrimaryAndIpv6 {
+        fn network(&self) -> io::Result<platform::Network> {
+            Ok(platform::Network::default())
+        }
+        fn protect(&self, _: &socket2::Socket, _: Option<Ipv4Addr>) -> io::Result<()> {
+            Ok(())
+        }
+        fn ipv6_udp(&self) -> Option<(UdpSocket, Vec<std::net::Ipv6Addr>)> {
+            Some((
+                platform::datagram6(|_| Ok(())).ok()?,
+                vec!["2001:db8::1".parse().unwrap()],
+            ))
+        }
+        fn apply(&self, _: &platform::Tun) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_packet(&self, _: &[u8]) {}
+        fn set_input(&self, _: tokio::sync::mpsc::Sender<Vec<u8>>) {}
+    }
+
+    let origin = Identity::new().unwrap();
+    let target = Identity::new().unwrap();
+    let sender =
+        Direct::new(origin.clone(), &PrimaryAndIpv6, CancellationToken::new(), false).unwrap();
+    let receiver =
+        Direct::new(target.clone(), &PrimaryAndIpv6, CancellationToken::new(), false).unwrap();
+    receiver.renew(vec![Peer {
+        id: "sender".into(),
+        certificate: origin.cert,
+    }]);
+    sender.renew(vec![Peer {
+        id: "receiver".into(),
+        certificate: target.cert,
+    }]);
+
+    let updated = receiver.refresh_ipv6(vec!["2001:db8::42".parse().unwrap()]);
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].ip().to_string(), "2001:db8::42");
+    assert_eq!(receiver.candidates6(), updated);
+
+    if let Some((v6_path, _)) = &receiver.ipv6 {
+        v6_path.endpoint.close(0u32.into(), b"v6 rotated");
+    }
+
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, receiver.local_port());
+    let ((conn1, _), inc1) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async {
+                sender
+                    .connect("receiver", || async { Ok(vec![address.into()]) })
+                    .await
+                    .unwrap()
+            },
+            async { receiver.accept().await.unwrap().await.unwrap() }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(receiver.identify(&inc1).is_some());
+
+    sender.drop_connection("receiver", &conn1);
+    let ((conn2, _), inc2) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async {
+                sender
+                    .connect("receiver", || async { Ok(vec![address.into()]) })
+                    .await
+                    .unwrap()
+            },
+            async { receiver.accept().await.unwrap().await.unwrap() }
+        )
+    })
+    .await
+    .unwrap();
+    assert_ne!(conn1.stable_id(), conn2.stable_id());
+    assert!(receiver.identify(&inc2).is_some());
+
+    // evict_stale_peer only evicts when the active remote address differs from the cached connection.
+    sender.evict_stale_peer("receiver", conn2.remote_address());
+    let (conn2_reused, _) = sender
+        .connect("receiver", || async { Ok(vec![address.into()]) })
+        .await
+        .unwrap();
+    assert_eq!(conn2.stable_id(), conn2_reused.stable_id());
+    sender.evict_stale_peer("receiver", "192.0.2.99:9999".parse().unwrap());
+
+    // Reflexive punch learning: even if advertised candidate is unroutable (192.0.2.1:9),
+    // receiving `fesen-hole/1` from receiver's real source address lets sender dial and verify cert.
+    let unroutable: SocketAddr = "192.0.2.1:9".parse().unwrap();
+    let sender_addr: SocketAddr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, sender.local_port()).into();
+    let ((conn3, _), inc3) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async {
+                sender
+                    .connect("receiver", || async {
+                        let r = receiver.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            r.punch(&[sender_addr]);
+                        });
+                        Ok(vec![unroutable])
+                    })
+                    .await
+                    .unwrap()
+            },
+            async { receiver.accept().await.unwrap().await.unwrap() }
+        )
+    })
+    .await
+    .unwrap();
+    assert_ne!(conn2.stable_id(), conn3.stable_id());
+    assert!(receiver.identify(&inc3).is_some());
+
+    sender.close();
+    receiver.close();
+}

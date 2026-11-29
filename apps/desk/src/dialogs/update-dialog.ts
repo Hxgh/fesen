@@ -1,4 +1,4 @@
-import { createIconButton, icon } from "../../../../packages/ui/icons.js";
+import { createIconButton } from "../../../../packages/ui/icons.js";
 import { t } from "../i18n";
 import {
   cancelUpdateDownload,
@@ -26,8 +26,13 @@ function isActionable(u: UpdateState): boolean {
     || (u.status === "error" && u.stage !== "check");
 }
 
-function formatBytes(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return "";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const RING_CIRCUMFERENCE = 2 * Math.PI * 9.75; // ~61.261
+
+function formatBytes(bytes?: number | null, zeroLabel = ""): string {
+  if (bytes === undefined || bytes === null || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes === 0) return zeroLabel;
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
@@ -102,18 +107,73 @@ function currentPercent(u: UpdateState): number | null {
 function progressSummary(u: UpdateState): string {
   if (u.status !== "downloading" && u.status !== "paused") return "";
   const pct = currentPercent(u);
-  const done = formatBytes(u.downloaded);
+  const done = formatBytes(u.downloaded, "0 B");
   const total = formatBytes(u.total);
   if (pct !== null && total) return `${pct}% · ${done} / ${total}`;
   return done || t(u.status === "paused" ? "update_paused_title" : "update_downloading_title").replace("{ver}", u.version);
 }
 
+function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>): SVGElementTagNameMap[K] {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+}
+
+function buildUpdateButtonGlyph() {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24",
+    fill: "none",
+    class: "icon update-glyph",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  });
+  const ringTrack = svgEl("circle", {
+    cx: "12",
+    cy: "12",
+    r: "9.75",
+    class: "upd-ring-track",
+  });
+  const ringProg = svgEl("circle", {
+    cx: "12",
+    cy: "12",
+    r: "9.75",
+    class: "upd-ring-prog",
+    "stroke-dasharray": RING_CIRCUMFERENCE.toFixed(2),
+    "stroke-dashoffset": RING_CIRCUMFERENCE.toFixed(2),
+    transform: "rotate(-90 12 12)",
+  });
+  const dlGroup = svgEl("g", { class: "upd-glyph-dl" });
+  const dlArrow = svgEl("path", {
+    d: "M12 6.8v7.4m0 0-3-3m3 3 3-3",
+    class: "upd-arrow",
+  });
+  const dlTray = svgEl("path", {
+    d: "M8.2 16.8h7.6",
+    class: "upd-tray",
+  });
+  dlGroup.append(dlArrow, dlTray);
+
+  const pauseGroup = svgEl("g", { class: "upd-glyph-pause" });
+  pauseGroup.append(svgEl("path", { d: "M10.1 8.8v6.4m3.8-6.4v6.4" }));
+
+  const checkGroup = svgEl("g", { class: "upd-glyph-check" });
+  checkGroup.append(
+    svgEl("path", { d: "M8.8 11.8l2.3 2.3 4.3-4.6", class: "upd-check" }),
+    svgEl("path", { d: "M8.2 16.8h7.6", class: "upd-tray" }),
+  );
+
+  svg.append(ringTrack, ringProg, dlGroup, pauseGroup, checkGroup);
+  return { svg, ringProg };
+}
+
+const triggerGlyph = buildUpdateButtonGlyph();
 export const updateTrigger = document.createElement("button");
 updateTrigger.type = "button";
 updateTrigger.id = "update-btn";
 updateTrigger.className = "icon-btn solid lg update-trigger";
 updateTrigger.hidden = true;
-updateTrigger.append(icon("arrowUp"));
+updateTrigger.append(triggerGlyph.svg);
 
 let popoverEl: HTMLDivElement | null = null;
 let hideTimer: number | undefined;
@@ -203,23 +263,25 @@ function renderPopoverContent(pop: HTMLDivElement) {
     foot.append(
       el("div", "update-progress-track", barFill),
       el("span", "update-pop-hint mono", progressSummary(u)),
-      el("span", "update-pop-hint is-accent", t(u.status === "paused" ? "update_click_resume" : "update_click_pause")),
     );
-  } else if (u.status === "ready") {
-    foot.append(el("span", "update-pop-hint is-good", t("update_click_install")));
   } else if (u.status === "error") {
     const errText = t(u.message as Parameters<typeof t>[0]);
     foot.append(el("span", "update-pop-hint is-bad", errText));
-  } else {
-    foot.append(el("span", "update-pop-hint is-accent", t("update_click_download")));
   }
 
-  pop.replaceChildren(head, notesWrap, foot);
+  if (foot.childElementCount > 0) {
+    pop.replaceChildren(head, notesWrap, foot);
+  } else {
+    pop.replaceChildren(head, notesWrap);
+  }
 }
 
 function openUpdatePopover() {
   const u = state.update;
-  if (!isActionable(u) || updateDialog.open) return;
+  if (!isActionable(u) || document.querySelector("dialog[open]")) {
+    closeUpdatePopover();
+    return;
+  }
   clearHideTimer();
   if (!popoverEl) {
     popoverEl = el("div", "update-popover");
@@ -270,9 +332,6 @@ function renderUpdateDialog() {
         ? formatBytes(u.total)
         : "";
     if (sizeText) metaRight.push(el("span", "confirm-port", sizeText));
-    if (u.status === "ready" || u.status === "installing") {
-      metaRight.push(el("span", "local-tag", t("update_verified")));
-    }
     const card = el(
       "div",
       "confirm-card",
@@ -403,26 +462,23 @@ export function syncUpdateUi() {
   }
 
   const ver = "version" in u && u.version ? u.version : "";
-  const iconSvg = updateTrigger.querySelector("svg");
-  const nextIconName = u.status === "downloading"
-    ? "pause"
-    : u.status === "paused"
-      ? "download"
-      : u.status === "installing"
-        ? "refresh"
-        : u.status === "ready"
-          ? "check"
-          : u.status === "error"
-            ? "alert"
-            : "arrowUp";
-  const freshSvg = icon(nextIconName);
-  if (iconSvg) iconSvg.replaceWith(freshSvg);
-  else updateTrigger.prepend(freshSvg);
+  const pct = currentPercent(u);
+  const indeterminate = u.status === "downloading" && pct === null;
+  let offset = RING_CIRCUMFERENCE;
+  if (u.status === "ready" || u.status === "installing") {
+    offset = 0;
+  } else if (u.status === "downloading" || u.status === "paused") {
+    const frac = pct !== null ? Math.max(0.03, pct / 100) : 0.28;
+    offset = RING_CIRCUMFERENCE * (1 - frac);
+  }
+  triggerGlyph.ringProg.setAttribute("stroke-dashoffset", offset.toFixed(2));
 
-  updateTrigger.classList.toggle("spinning", u.status === "installing");
+  updateTrigger.classList.toggle("is-available", u.status === "available");
   updateTrigger.classList.toggle("is-downloading", u.status === "downloading");
+  updateTrigger.classList.toggle("is-indeterminate", indeterminate);
   updateTrigger.classList.toggle("is-paused", u.status === "paused");
   updateTrigger.classList.toggle("is-ready", u.status === "ready");
+  updateTrigger.classList.toggle("is-installing", u.status === "installing");
   updateTrigger.classList.toggle("is-error", u.status === "error");
   updateTrigger.classList.toggle("accent", u.status !== "error");
 
@@ -430,9 +486,9 @@ export function syncUpdateUi() {
   if (u.status === "available") {
     ariaLabel = t("update_available_title").replace("{ver}", ver);
   } else if (u.status === "downloading") {
-    ariaLabel = t("update_click_pause");
+    ariaLabel = t("update_downloading_title").replace("{ver}", ver);
   } else if (u.status === "paused") {
-    ariaLabel = t("update_click_resume");
+    ariaLabel = t("update_paused_title").replace("{ver}", ver);
   } else if (u.status === "ready") {
     ariaLabel = t("update_ready_title").replace("{ver}", ver);
   } else if (u.status === "installing") {
@@ -450,9 +506,12 @@ export function syncUpdateUi() {
   if (updateDialog.open) renderUpdateDialog();
 }
 
-export function buildSettingsUpdateControl(redrawSettings: () => void): HTMLElement {
+export function buildSettingsUpdateControl(redrawSettings: () => void): {
+  sub: string;
+  badSub: boolean;
+  control: HTMLButtonElement;
+} {
   const u = state.update;
-  const wrap = el("div", "settings-update-row");
   let statusText = "";
   let btnText = t("check_updates");
   let btnCls = "button";
@@ -462,7 +521,6 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): HTMLElem
   };
 
   if (u.status === "checking") {
-    statusText = t("checking_updates");
     btnText = t("checking_updates");
     disabled = true;
   } else if (u.status === "up_to_date") {
@@ -483,7 +541,7 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): HTMLElem
       redrawSettings();
     };
   } else if (u.status === "paused") {
-    statusText = `${t("update_paused_title").replace("{ver}", u.version)} (${progressSummary(u)})`;
+    statusText = progressSummary(u);
     btnText = t("update_resume_download");
     btnCls = "button primary";
     onClick = () => {
@@ -499,7 +557,6 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): HTMLElem
       openUpdateDialog();
     };
   } else if (u.status === "installing") {
-    statusText = t("update_installing_title");
     btnText = t("update_installing_title");
     disabled = true;
   } else if (u.status === "error") {
@@ -513,15 +570,9 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): HTMLElem
     };
   }
 
-  if (statusText) {
-    const note = el("span", u.status === "error" ? "settings-update-note is-bad" : "settings-update-note", statusText);
-    note.title = statusText;
-    wrap.append(note);
-  }
-  const btn = button(btnText, onClick, btnCls);
-  btn.disabled = disabled;
-  wrap.append(btn);
-  return wrap;
+  const control = button(btnText, onClick, btnCls);
+  control.disabled = disabled;
+  return { sub: statusText, badSub: u.status === "error", control };
 }
 
 let updateUiInitialized = false;

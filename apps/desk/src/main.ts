@@ -84,13 +84,26 @@ function selectTab(next: "services" | "admin") {
 }
 
 window.addEventListener("keydown", (event) => {
-  if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "m") {
+  const mod = event.metaKey || event.ctrlKey;
+  const key = event.key.toLowerCase();
+  if (
+    event.key === "F5"
+    || event.key === "F3"
+    || (mod && ["r", "p", "s", "u", "g"].includes(key))
+    || (mod && ["=", "+", "-", "_", "0"].includes(event.key))
+    || (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight"))
+    || (event.metaKey && (event.key === "[" || event.key === "]"))
+  ) {
+    event.preventDefault();
+    return;
+  }
+  if (mod && event.shiftKey && key === "m") {
     if (!state.status?.member || !state.status.admin_ready) return;
     event.preventDefault();
     selectTab(state.tab === "admin" ? "services" : "admin");
     return;
   }
-  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "f") {
+  if (mod && !event.shiftKey && !event.altKey && key === "f") {
     if (!state.status?.member || state.tab !== "services" || editor.open || settingsDialog.open) return;
     if (!state.status.services.length && !state.status.shares.length) return;
     event.preventDefault();
@@ -107,6 +120,12 @@ window.addEventListener("keydown", (event) => {
     event.preventDefault();
     closeSearch();
   }
+}, { capture: true });
+
+window.addEventListener("contextmenu", (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (target?.closest("input, textarea")) return;
+  event.preventDefault();
 });
 
 function confirmDisconnect(data: Status) {
@@ -159,14 +178,28 @@ function buildConnectionControl(data: Status): HTMLElement {
   return b;
 }
 
-function buildTrafficControl(data: Status): HTMLElement {
-  const active = (data.active_flows ?? 0) > 0;
+const diagDialog = document.querySelector<HTMLDialogElement>("#diag-dialog")!;
+
+function syncTopbarDialogButtons() {
+  const addBtn = actions.querySelector<HTMLButtonElement>('[data-add-btn="1"]');
+  if (addBtn) addBtn.classList.toggle("accent", editor.open && editor.dataset.mode === "new_share");
+  const trafficBtn = actions.querySelector<HTMLButtonElement>('[data-traffic-btn="1"]');
+  if (trafficBtn) trafficBtn.classList.toggle("accent", diagDialog.open);
+  const settingsBtn = actions.querySelector<HTMLButtonElement>('[data-settings-btn="1"]');
+  if (settingsBtn) settingsBtn.classList.toggle("accent", settingsDialog.open);
+}
+
+const dialogActiveObserver = new MutationObserver(() => syncTopbarDialogButtons());
+for (const dlg of [editor, settingsDialog, diagDialog]) {
+  dialogActiveObserver.observe(dlg, { attributes: true, attributeFilter: ["open", "data-mode"] });
+}
+
+function buildTrafficControl(): HTMLElement {
   const b = createIconButton({
     icon: "activity",
     title: t("diag_live_traffic"),
     variant: "solid",
     size: "lg",
-    tone: active ? "accent" : "muted",
     onClick: () => openDiagnostics("traffic"),
   });
   b.setAttribute("data-traffic-btn", "1");
@@ -219,10 +252,6 @@ function renderApp(force = false) {
     host_probe: null,
     admin_data: null,
   }, state.tab, state.joining]);
-  const trafficBtn = actions.querySelector<HTMLButtonElement>('[data-traffic-btn="1"]');
-  if (trafficBtn && data) {
-    trafficBtn.classList.toggle("accent", (data.active_flows ?? 0) > 0);
-  }
   if (!force && state.applied === next) return;
   if (!force && !data?.member && content.contains(document.activeElement)) return;
   state.applied = next;
@@ -239,8 +268,10 @@ function renderApp(force = false) {
     size: "lg",
     onClick: () => openSettings(),
   });
+  settingsBtn.setAttribute("data-settings-btn", "1");
   settingsBtn.setAttribute("aria-haspopup", "dialog");
   actions.append(updateTrigger, settingsBtn);
+  syncTopbarDialogButtons();
 
   if (!data) {
     const attach = (caption: string) => button(caption, () => void act({ op: "attach" }), "button primary");
@@ -338,6 +369,7 @@ function renderApp(force = false) {
     title: state.tab === "admin" ? t("exit_admin") : t("admin_badge"),
     variant: "solid",
     size: "lg",
+    tone: state.tab === "admin" ? "accent" : "default",
     onClick: () => selectTab(state.tab === "admin" ? "services" : "admin"),
   }) : null;
   if (adminBtn) {
@@ -352,8 +384,9 @@ function renderApp(force = false) {
     ...(adminBtn && adminSep ? [adminBtn, adminSep] : []),
     ...(state.tab === "services" ? [addShare()] : []),
     buildConnectionControl(data),
-    buildTrafficControl(data),
+    buildTrafficControl(),
   );
+  syncTopbarDialogButtons();
   if (restoreAdminBtnFocus && adminBtn) {
     adminBtn.focus({ preventScroll: true });
   }

@@ -1,7 +1,7 @@
 import { createIconButton, createTrigram } from "./icons.js";
 import { createScale, createTheme } from "./theme.js";
 import { createI18n } from "./i18n.js";
-import { openSettingsModal } from "./settings.js";
+import { createGeneralSettingsItems, createSettingsItem, openSettingsModal } from "./settings.js";
 import { createAdminWorkspace } from "./admin-view.js";
 
 const byId = (id) => document.getElementById(id);
@@ -67,42 +67,57 @@ const admin = createAdminWorkspace({
 });
 
 function openSettings() {
+  const data = admin.getData();
+  const hasAccount = signedIn && !!data;
   openSettingsModal(settingsDialog, {
     t,
     theme,
     scale,
     i18n,
     onLocaleChange: () => { syncCopy(); render(); },
-    extraBody() {
-      const data = admin.getData();
-      if (!signedIn || !data) return [];
-      const divider = document.createElement("div");
-      divider.className = "settings-divider";
-      const row = document.createElement("div");
-      row.className = "settings-account";
-      const info = document.createElement("span");
-      info.className = "settings-account-info";
-      info.textContent = `${data.admin} · ${currentHost}`;
-      const out = document.createElement("button");
-      out.type = "button";
-      out.className = "button danger";
-      out.textContent = t("logout");
-      out.addEventListener("click", async () => {
-        out.disabled = true;
-        try {
-          await api("action", { op: "logout" });
-          settingsDialog.close();
-          signedIn = false;
-          currentHost = "";
-          admin.setData(null);
-          topMark.setState("idle");
-          render();
-        } finally {
-          out.disabled = false;
-        }
-      });
-      row.append(info, out);
-      return [divider, row];
+    sections(redraw) {
+      const list = [{
+        id: "general",
+        label: t("settings_tab_general"),
+        items: createGeneralSettingsItems({
+          t,
+          theme,
+          scale,
+          i18n,
+          onLocaleChange: () => { syncCopy(); render(); },
+        }, redraw),
+      }];
+      if (hasAccount) {
+        const out = document.createElement("button");
+        out.type = "button";
+        out.className = "button danger";
+        out.textContent = t("logout");
+        out.addEventListener("click", async () => {
+          out.disabled = true;
+          try {
+            await api("action", { op: "logout" });
+            settingsDialog.close();
+            signedIn = false;
+            currentHost = "";
+            admin.setData(null);
+            topMark.setState("idle");
+            render();
+          } finally {
+            out.disabled = false;
+          }
+        });
+        list.push({
+          id: "account",
+          label: t("account"),
+          items: [createSettingsItem({
+            title: t("account"),
+            sub: `${data.admin} · ${currentHost}`,
+            monoSub: true,
+            control: out,
+          })],
+        });
+      }
+      return list;
     },
   });
 }
@@ -116,6 +131,9 @@ const settingsBtn = createIconButton({
   onClick: openSettings,
 });
 settingsBtn.setAttribute("aria-haspopup", "dialog");
+new MutationObserver(() => {
+  settingsBtn.classList.toggle("accent", settingsDialog.open);
+}).observe(settingsDialog, { attributes: true, attributeFilter: ["open"] });
 actions.append(settingsBtn);
 
 function syncCopy() {

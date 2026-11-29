@@ -55,7 +55,6 @@
   --row-sub: 44px;
   --row-srv: 50px;
   --settings-w: 424px;
-  --settings-ctl: 224px;
   --gutter: max(24px, calc((100% - var(--wrap, 900px)) / 2));
 
   font: var(--fs-md)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -142,7 +141,6 @@
   --row-sub: 40px;
   --row-srv: 46px;
   --settings-w: 404px;
-  --settings-ctl: 208px;
 }
 
 :root[data-scale="lg"] {
@@ -176,7 +174,6 @@
   --row-sub: 50px;
   --row-srv: 56px;
   --settings-w: 464px;
-  --settings-ctl: 248px;
 }
 
 /* Dark theme (Pine-Soot Ink): automatic via OS preference (including JS-free /join) */

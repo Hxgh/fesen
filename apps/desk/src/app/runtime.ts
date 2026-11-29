@@ -35,8 +35,8 @@ brandMarkHost.replaceWith(topMark.el);
 
 void getVersion().then((v) => {
   state.appVersion = v;
-  const versionNode = settingsDialog.querySelector<HTMLSpanElement>(".settings-version");
-  if (versionNode) versionNode.textContent = `${t("brand")} v${v}`;
+  const versionTitle = settingsDialog.querySelector<HTMLElement>('[data-app-version="1"]');
+  if (versionTitle) versionTitle.textContent = `${t("brand")} v${v}`;
 }).catch(() => {});
 
 settingsDialog.addEventListener("click", (event) => {

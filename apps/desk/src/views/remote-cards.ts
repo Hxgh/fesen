@@ -45,7 +45,8 @@ function buildRemotePortRows(
     const portText = `:${ranges(service.rules.ports)}`;
     const svcAccess = accessIpFor(service.id, ip, data);
     const rowRawName = label?.remark || service.name;
-    const subName = rowRawName !== rawHostName ? meaningfulHostName(rowRawName, ip, hostOs) : "";
+    const rawSub = rowRawName !== rawHostName ? meaningfulHostName(rowRawName, ip, hostOs) : "";
+    const subName = rawSub.toUpperCase() === kindBadgeText(kind) ? "" : rawSub;
     const row = el(
       "div",
       "port-row",
@@ -104,9 +105,9 @@ function groupSubSingleRow(service: Offering, data: Status, routing: boolean, _d
   if (hostOsPill) tags.push(hostOsPill);
   if (kind !== "tcp") tags.push(el("span", "proto-tag", kindBadgeText(kind)));
   if (httpTag) tags.push(httpTag);
-  if (singleFwd) {
-    tags.push(singleFwd.error === "conflict" ? portConflictPill(singleFwd) : el("span", "proto-tag", t("mapped_local")));
-  } else if (overlapped) {
+  if (singleFwd?.error === "conflict") {
+    tags.push(portConflictPill(singleFwd));
+  } else if (!singleFwd && overlapped) {
     const ov = el("span", "badge warn", t("overlap"));
     ov.title = t("local_overlap");
     tags.push(ov);
@@ -239,7 +240,7 @@ export function renderDeviceBucket(
 ): HTMLElement {
   const key = `dev:${bucket.owner}`;
   const expanded = forceExpand || !isCollapsed(key);
-  const probeAll = hostProbeBadge(bucket.items, data, routing);
+  const probeAll = bucket.entries.length > 1 ? hostProbeBadge(bucket.items, data, routing) : null;
 
   const label = includeMember ? bucket.src.text : bucket.src.deviceLabel;
   const titleLine = el(

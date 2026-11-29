@@ -31,9 +31,6 @@
   .tabs button { min-height: calc(var(--ctl-input) - 2px); font-size: var(--fs-md); }
   .signin { padding: 20px 16px; }
   .field-pair { grid-template-columns: 1fr; }
-  .settings-row, .settings-account-top, .settings-account-btns { grid-template-columns: 1fr; gap: 6px; }
-  .settings-account-top .settings-account-info { text-align: start; }
-  .settings-btn-pair { grid-column: 1; }
   .entity-row { padding: var(--pad-card-y) var(--pad-card-x); }
   .service-row, .host-head { padding: var(--pad-card-y) var(--pad-card-x); gap: 6px 8px; }
   .port-row { padding: 3px var(--pad-card-x); gap: 6px; }
@@ -48,6 +45,10 @@
 }
 @media (max-width: 440px) {
   .toolbar { gap: 6px; }
+}
+@media (max-width: 390px) {
+  .settings-item { flex-wrap: wrap; gap: 8px; }
+  .settings-item-ctl { margin-left: auto; }
 }
 @media (max-height: 520px) { .signin { margin-top: 12px; } }
 @media (prefers-reduced-motion: reduce) {

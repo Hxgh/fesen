@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     net::TcpStream,
@@ -305,26 +305,44 @@ fn candidates(host: &[SocketAddrV4], observed: &[SocketAddrV4], ipv6: &[SocketAd
 
 impl Worker {
     async fn run(mut self, core: Arc<Core>, link: Arc<Link>) {
+        link.direct.set_log(core.log.clone());
         let mut pending: HashMap<u64, (Instant, Reply)> = HashMap::new();
         let mut seq = 1u64;
         let mut registered = interval(HEARTBEAT / 2);
         let mut last_ping = Instant::now() - HEARTBEAT;
         let mut expiry = Instant::now() + LEASE;
-        let host = link.direct.candidates(core.network().addresses);
-        let local_ipv6 = link.direct.candidates6();
+        let mut host = link.direct.candidates(core.network().addresses);
+        let mut local_ipv6 = link.direct.candidates6();
+        let mut last_wall = SystemTime::now();
+        let mut last_view_wall = SystemTime::now();
+        let mut candidate_ticks: u8 = 0;
         let (observed, mut observations) = mpsc::channel(1);
         if let Some(stun) = self.stun.take() {
             let direct = link.direct.clone();
             tokio::spawn(async move {
                 let mut tick = interval(HEARTBEAT);
+                let mut steady_ticks: u8 = 0;
+                let mut known = false;
                 loop {
+                    tokio::select! {
+                        _ = direct.cancel.cancelled() => break,
+                        _ = tick.tick() => {}
+                    }
+                    if known {
+                        steady_ticks = steady_ticks.wrapping_add(1);
+                        if steady_ticks < 2 {
+                            continue;
+                        }
+                        steady_ticks = 0;
+                    }
                     let result = tokio::select! {
                         _ = direct.cancel.cancelled() => break,
-                        _ = tick.tick() => tokio::select! {
-                            _ = direct.cancel.cancelled() => break,
-                            result = direct.discover(&stun) => result,
-                        },
+                        result = direct.discover(&stun) => result,
                     };
+                    if !result.is_empty() {
+                        known = true;
+                        steady_ticks = 0;
+                    }
                     if observed.send(result).await.is_err() {
                         break;
                     }
@@ -333,12 +351,14 @@ impl Worker {
         } else {
             drop(observed);
         }
-        let mut mapped = vec![];
+        let mut mapped: Vec<SocketAddrV4> = vec![];
         if let Some((server, probe)) = &self.probe {
             link.direct.probe(probe, *server);
         }
         let result = async {
-            let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &[], local_ipv6) }).await?;
+            let init = candidates(&host, &[], &local_ipv6);
+            core.log.record_info("ctl", || format!("candidates init host={host:?} v6={local_ipv6:?}"));
+            let n = send(&mut self.ws, &Request { seq: 0, call: init }).await?;
             core.traffic.add_control_tx(n);
             loop {
                 tokio::select! {
@@ -353,6 +373,7 @@ impl Worker {
                                 match serde_json::from_str::<Event>(&text).map_err(|_| Code::Invalid)? {
                                 Event::View { view } => {
                                     expiry = Instant::now() + LEASE;
+                                    last_view_wall = SystemTime::now();
                                     core.update_view(&link, view);
                                 }
                                 Event::Sync { prefs, profiles } => {
@@ -372,6 +393,9 @@ impl Worker {
                                             .map(SocketAddr::V4)
                                             .chain(ipv6.into_iter().filter(|&a| candidate6(a)).map(SocketAddr::V6))
                                             .collect();
+                                        core.log.record_info("direct", || {
+                                            format!("punch peer={} addrs={:?}", &peer[..peer.len().min(8)], addresses)
+                                        });
                                         link.direct.punch(&addresses);
                                         let _ = link.signals.send((peer, addresses));
                                     }
@@ -386,15 +410,44 @@ impl Worker {
                         }
                     }
                     Some(result) = observations.recv() => {
-                        if mapped != result {
+                        if !result.is_empty() && mapped != result {
                             mapped = result;
-                            let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, local_ipv6) }).await?;
+                            core.log.record_info("ctl", || format!("stun observed={mapped:?}"));
+                            let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, &local_ipv6) }).await?;
                             core.traffic.add_control_tx(n);
                         }
                     }
                     _ = registered.tick() => {
+                        let now_wall = SystemTime::now();
+                        let wall_jump = now_wall.duration_since(last_wall).unwrap_or_default();
+                        let view_stale = now_wall.duration_since(last_view_wall).unwrap_or_default();
+                        last_wall = now_wall;
+                        if wall_jump > Duration::from_secs(20) || view_stale > LEASE {
+                            core.log.record("WARN", "ctl", "system wake or control stall detected; reconnecting");
+                            return Err(Code::NotConnected);
+                        }
                         if let Some((server, probe)) = &self.probe {
                             link.direct.probe(probe, *server);
+                        }
+                        candidate_ticks = candidate_ticks.wrapping_add(1);
+                        if candidate_ticks >= 6 {
+                            candidate_ticks = 0;
+                            let next_host = link.direct.candidates(core.network().addresses);
+                            let platform_v6 = core.platform.ipv6_addresses();
+                            let next_v6 = if link.direct.has_ipv6() {
+                                link.direct.refresh_ipv6(platform_v6)
+                            } else if !platform_v6.is_empty() {
+                                core.log.record("INFO", "ctl", "ipv6 candidates appeared; reconnecting direct");
+                                return Err(Code::NotConnected);
+                            } else {
+                                Vec::new()
+                            };
+                            if next_host != host || next_v6 != local_ipv6 {
+                                host = next_host;
+                                local_ipv6 = next_v6;
+                                let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, &local_ipv6) }).await?;
+                                core.traffic.add_control_tx(n);
+                            }
                         }
                         if last_ping.elapsed() >= HEARTBEAT {
                             last_ping = Instant::now();

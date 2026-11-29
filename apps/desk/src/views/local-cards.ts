@@ -51,7 +51,8 @@ function buildLocalHostPorts(ip: string, items: Share[], data: Status, rawHostNa
       !data.online && !active ? () => confirmConnectAndShare(`${ip}${portText}`, { op: "share", id: s.id, enabled: true }) : null,
       () => void act({ op: "share", id: s.id, enabled: !active }),
     );
-    const subName = s.name !== rawHostName ? meaningfulHostName(s.name, ip, hostOs) : "";
+    const rawSub = s.name !== rawHostName ? meaningfulHostName(s.name, ip, hostOs) : "";
+    const subName = rawSub.toUpperCase() === kindBadgeText(kind) ? "" : rawSub;
     const row = el(
       "div",
       "port-row",

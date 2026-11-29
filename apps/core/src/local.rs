@@ -167,6 +167,18 @@ pub(crate) fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut f = private_file().create_new(true).write(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        #[cfg(windows)]
+        {
+            for attempt in 0..3 {
+                match fs::rename(&tmp, path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 2 => {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -375,6 +387,7 @@ pub struct LogEntry {
     pub message: String,
 }
 
+#[derive(Debug)]
 pub struct Log {
     path: PathBuf,
     lock: Mutex<()>,

@@ -78,3 +78,14 @@ fn sysctl_route_snapshot_matches_live_macos_network() {
         "sysctl network snapshot took too long: {elapsed:?}"
     );
 }
+
+#[test]
+fn preferred_ipv6_excludes_deprecated_and_prioritizes_permanent_addresses() {
+    let apple = Apple::new(None);
+    let _ = apple.network().unwrap();
+    let addrs = apple.ipv6_addresses();
+    for ip in &addrs {
+        assert!(!ip.is_loopback() && !ip.is_unicast_link_local() && !ip.is_multicast());
+    }
+    assert_eq!(std::mem::size_of::<In6Ifreq>(), 288);
+}

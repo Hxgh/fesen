@@ -68,8 +68,10 @@ dialog.onclose = () => {
 
 function setState(state: "loading" | "ok" | "problem", text: string) {
   dot.setAttribute("data-state", state);
+  dot.title = text;
+  dot.setAttribute("aria-label", text);
   note.className = state === "problem" ? "site-status problem" : "site-status";
-  note.textContent = text;
+  note.textContent = state === "loading" ? text : "";
 }
 
 export function checkSiteDialog() {

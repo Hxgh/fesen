@@ -48,8 +48,23 @@ impl Network {
         !self.marker.is_empty() && !self.addresses.is_empty()
     }
 
+    pub fn same_marker(a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        if let (Some((a_gw, a_mac)), Some((b_gw, b_mac))) = (a.split_once('/'), b.split_once('/'))
+            && a_gw == b_gw
+            && (a_mac == "[]" || b_mac == "[]")
+        {
+            return true;
+        }
+        false
+    }
+
     pub fn same_underlay(&self, other: &Self) -> bool {
-        if self.marker != other.marker || self.addresses != other.addresses || self.dns != other.dns
+        if !Self::same_marker(&self.marker, &other.marker)
+            || self.addresses != other.addresses
+            || self.dns != other.dns
         {
             return false;
         }
@@ -68,6 +83,32 @@ impl Network {
         b.sort_unstable();
         b.dedup();
         a == b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_underlay_tolerates_transient_empty_gateway_mac_but_detects_mac_change() {
+        let base = Network {
+            marker: "[(11, 192.168.31.1)]/[(11, 192.168.31.1, \"c8bf4c752aec\")]".into(),
+            addresses: vec![Ipv4Addr::new(192, 168, 31, 6)],
+            routes: vec![],
+            dns: vec![],
+        };
+        let arp_miss = Network {
+            marker: "[(11, 192.168.31.1)]/[]".into(),
+            ..base.clone()
+        };
+        let roamed_router = Network {
+            marker: "[(11, 192.168.31.1)]/[(11, 192.168.31.1, \"001122334455\")]".into(),
+            ..base.clone()
+        };
+        assert!(base.same_underlay(&arp_miss));
+        assert!(arp_miss.same_underlay(&base));
+        assert!(!base.same_underlay(&roamed_router));
     }
 }
 
@@ -177,6 +218,9 @@ pub trait Platform: Send + Sync + 'static {
     }
     fn alternate_udp(&self) -> Option<(UdpSocket, Vec<Ipv4Addr>)> {
         None
+    }
+    fn ipv6_addresses(&self) -> Vec<Ipv6Addr> {
+        Vec::new()
     }
     fn ipv6_udp(&self) -> Option<(UdpSocket, Vec<Ipv6Addr>)> {
         None

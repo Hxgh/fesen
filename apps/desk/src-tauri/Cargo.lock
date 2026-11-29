@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "fesen"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fesen-core",
  "futures-util",
@@ -1322,19 +1322,21 @@ dependencies = [
  "tokio",
  "url",
  "webpki-roots",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "fesen-acl"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "fesen-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "fesen-acl",
@@ -1368,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "fesen-proto"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fesen-acl",
  "serde",

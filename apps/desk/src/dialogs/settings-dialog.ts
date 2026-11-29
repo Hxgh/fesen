@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { failure, i18n, t } from "../i18n";
+import { failure, i18n, isZh, t } from "../i18n";
 import { osBadge } from "../../../../packages/ui/icons.js";
 import { groupByHost, singleIp } from "../../../../packages/ui/host-card.js";
-import { openSettingsModal } from "../../../../packages/ui/settings.js";
+import { createGeneralSettingsItems, createSettingsItem, openSettingsModal } from "../../../../packages/ui/settings.js";
 import { act, edit, editor, render, request, scale, serverHost, settingsDialog, showDialog, syncBrand, theme } from "../app/runtime";
 import { desktop, mac, state } from "../model/state";
 import { endpoint } from "../model/net";
@@ -10,8 +10,7 @@ import type { DeviceProfile, Share } from "../model/types";
 import { button, el, field, notify, str, submit, tool } from "../ui/dom";
 import { currentWinSize, getCloseBehavior, isWinSizeDefault, resetDesktopWindowSize, syncCloseBehavior } from "../ui/window";
 import { refreshSiteDialogI18n } from "./site-dialog";
-import { openDiagnostics } from "./diag-dialog";
-import { buildSettingsUpdateControl } from "./update-dialog";
+import { buildSettingsUpdateControl, closeUpdatePopover } from "./update-dialog";
 
 let redrawSettingsFooter: (() => void) | null = null;
 
@@ -122,214 +121,263 @@ function openRuleBackupsDialog() {
 }
 
 export function openSettings() {
+  closeUpdatePopover();
   let currentBehavior = getCloseBehavior();
   let saveError = false;
+  let prefAutoStart: boolean | null = null;
+  let autoStartError = false;
   let prefAutoConnect = state.status?.auto_connect ?? true;
   let prefAutoShare = state.status?.auto_share ?? true;
   let prefCloudBackup = state.status?.cloud_backup ?? true;
   const loggedIn = !!state.status?.member;
+
+  if (desktop) {
+    void invoke<boolean>("auto_start_setting", { enabled: null })
+      .then((val) => {
+        prefAutoStart = val;
+        if (settingsDialog.open) redrawSettingsFooter?.();
+      })
+      .catch(() => {
+        prefAutoStart = false;
+      });
+  }
 
   openSettingsModal(settingsDialog, {
     t: (k) => t(k as Parameters<typeof t>[0]),
     theme,
     scale,
     i18n,
-    tabs: loggedIn
-      ? [
-          { id: "general", label: t("settings_tab_general") },
-          { id: "connection", label: t("settings_tab_connection") },
-        ]
-      : undefined,
-    initialTab: "general",
-    showGeneral: (tabId) => tabId === "general",
     onLocaleChange: () => {
       refreshSiteDialogI18n();
       syncBrand();
       render(true);
     },
-    extraBody(redraw, tabId) {
-      const nodes: HTMLElement[] = [];
+    sections(redraw) {
+      redrawSettingsFooter = redraw;
+      const generalItems = createGeneralSettingsItems({
+        t: (k: string) => t(k as Parameters<typeof t>[0]),
+        theme,
+        scale,
+        i18n,
+        onLocaleChange: () => {
+          refreshSiteDialogI18n();
+          syncBrand();
+          render(true);
+        },
+      }, redraw);
 
-      if (tabId === "general") {
-        if (mac) {
-          const closeSeg = el("div", "segmented");
-          for (const [id, key] of [["tray", "close_to_tray"], ["quit", "close_quit"]] as const) {
-            const btn = button(t(key), () => {
-              if (currentBehavior === id) return;
-              currentBehavior = id;
-              saveError = false;
-              void syncCloseBehavior(id).then((ok) => {
-                saveError = !ok;
+      if (desktop) {
+        const autoStartSeg = el("div", "segmented");
+        const effectiveAutoStart = prefAutoStart ?? true;
+        for (const [val, key] of [[true, "backup_on"], [false, "backup_off"]] as const) {
+          const btn = button(t(key), () => {
+            if (effectiveAutoStart === val) return;
+            const prev = effectiveAutoStart;
+            prefAutoStart = val;
+            autoStartError = false;
+            redraw();
+            void invoke<boolean>("auto_start_setting", { enabled: val })
+              .then((saved) => {
+                prefAutoStart = saved;
+                if (settingsDialog.open) redraw();
+              })
+              .catch(() => {
+                prefAutoStart = prev;
+                autoStartError = true;
                 if (settingsDialog.open) redraw();
               });
-              redraw();
-            }, id === currentBehavior ? "active" : "");
-            btn.setAttribute("aria-pressed", String(id === currentBehavior));
-            closeSeg.append(btn);
-          }
-          nodes.push(el("div", "settings-row", el("span", "settings-label", t("on_window_close")), closeSeg));
-          if (saveError) {
-            const fb = el("p", "feedback error", t("menu_save_failed"));
-            fb.setAttribute("role", "alert");
-            nodes.push(fb);
-          }
+          }, val === effectiveAutoStart ? "active" : "");
+          btn.setAttribute("aria-pressed", String(val === effectiveAutoStart));
+          autoStartSeg.append(btn);
         }
-
-        if (!desktop) {
-          const tileBtn = button(t("quick_tile_add"), () => {
-            tileBtn.disabled = true;
-            void invoke<string>("add_quick_tile")
-              .then((res) => {
-                if (res === "added") notify(t("quick_tile_added"));
-                else if (res === "already_added") notify(t("quick_tile_already"));
-              })
-              .catch(() => notify(t("quick_tile_failed"), true))
-              .finally(() => { tileBtn.disabled = false; });
-          }, "button");
-          nodes.push(el(
-            "div",
-            "settings-row",
-            el("span", "settings-label", t("quick_tile")),
-            tileBtn,
-          ));
-        }
-
-        if (desktop) {
-          const sz = currentWinSize();
-          const sizeVal = el("span", "settings-window-val", `${sz.w} × ${sz.h}`);
-          sizeVal.setAttribute("data-win-size-val", "1");
-          const resetBtn = button(t("reset_window"), () => void resetDesktopWindowSize(settingsDialog), "button");
-          resetBtn.setAttribute("data-win-size-reset", "1");
-          resetBtn.disabled = isWinSizeDefault();
-          nodes.push(el(
-            "div",
-            "settings-row",
-            el("span", "settings-label", t("window_size")),
-            el("div", "settings-window", sizeVal, resetBtn),
-          ));
-        }
-        return nodes;
+        generalItems.push(createSettingsItem({
+          title: t("auto_start"),
+          sub: autoStartError ? t("auto_start_save_failed") : null,
+          badSub: autoStartError,
+          control: autoStartSeg,
+        }));
       }
 
-      if (!state.status) return nodes;
-
-      if (state.status.member && state.status.server) {
-        const acctInfo = el("span", "settings-account-info", `${state.status.member} · ${serverHost(state.status.server)}`);
-        const logoutBtn = button(t("logout"), () => {
-          settingsDialog.close();
-          state.tab = "services";
-          void act({ op: "logout" });
-        }, "button danger");
-        nodes.push(el(
-          "div",
-          "settings-account-block",
-          el("div", "settings-account-top", el("span", "settings-label", t("account")), acctInfo),
-          el("div", "settings-account-btns", el("div", "settings-btn-pair", logoutBtn)),
-        ));
+      if (mac) {
+        const closeSeg = el("div", "segmented");
+        for (const [id, key] of [["tray", "close_to_tray"], ["quit", "close_quit"]] as const) {
+          const btn = button(t(key), () => {
+            if (currentBehavior === id) return;
+            currentBehavior = id;
+            saveError = false;
+            void syncCloseBehavior(id).then((ok) => {
+              saveError = !ok;
+              if (settingsDialog.open) redraw();
+            });
+            redraw();
+          }, id === currentBehavior ? "active" : "");
+          btn.setAttribute("aria-pressed", String(id === currentBehavior));
+          closeSeg.append(btn);
+        }
+        generalItems.push(createSettingsItem({
+          title: t("on_window_close"),
+          sub: saveError ? t("menu_save_failed") : null,
+          badSub: saveError,
+          control: closeSeg,
+        }));
       }
 
-      if (state.status.device_name) {
-        const devOsEl = osBadge(state.status.device_os, { fallback: "device", local: true, prefix: t("badge_local") });
-        const shortId = state.status.machine_id ? `#${state.status.machine_id.slice(0, 6)}` : "";
-        const devVal = el(
-          "div",
-          "settings-window",
-          el(
+      if (!desktop) {
+        const tileBtn = button(t("quick_tile_add"), () => {
+          tileBtn.disabled = true;
+          void invoke<string>("add_quick_tile")
+            .then((res) => {
+              if (res === "added") notify(t("quick_tile_added"));
+              else if (res === "already_added") notify(t("quick_tile_already"));
+            })
+            .catch(() => notify(t("quick_tile_failed"), true))
+            .finally(() => { tileBtn.disabled = false; });
+        }, "button");
+        generalItems.push(createSettingsItem({
+          title: t("quick_tile"),
+          control: tileBtn,
+        }));
+      }
+
+      if (desktop) {
+        const sz = currentWinSize();
+        const resetBtn = button(t("reset_window"), () => void resetDesktopWindowSize(settingsDialog), "button");
+        resetBtn.setAttribute("data-win-size-reset", "1");
+        resetBtn.disabled = isWinSizeDefault();
+        generalItems.push(createSettingsItem({
+          title: t("window_size"),
+          sub: `${sz.w} × ${sz.h}`,
+          monoSub: true,
+          subAttrs: { "data-win-size-val": "1" },
+          control: resetBtn,
+        }));
+      }
+
+      const list = [{ id: "general", label: t("settings_tab_general"), items: generalItems }];
+
+      if (loggedIn && state.status) {
+        const connItems: HTMLElement[] = [];
+        if (state.status.member && state.status.server) {
+          const logoutBtn = button(t("logout"), () => {
+            settingsDialog.close();
+            state.tab = "services";
+            void act({ op: "logout" });
+          }, "button danger");
+          connItems.push(createSettingsItem({
+            title: t("account"),
+            sub: `${state.status.member} · ${serverHost(state.status.server)}`,
+            monoSub: true,
+            control: logoutBtn,
+          }));
+        }
+
+        if (state.status.device_name) {
+          const devOsEl = osBadge(state.status.device_os, { fallback: "device", local: true, prefix: t("badge_local") });
+          const shortId = state.status.machine_id ? `#${state.status.machine_id.slice(0, 6)}` : "";
+          const devSub = el(
             "span",
-            "settings-device-val",
+            "settings-device-sub",
             ...(devOsEl ? [devOsEl] : []),
             el("span", "settings-device-name", state.status.device_name),
             ...(shortId ? [el("span", "mono muted", shortId)] : []),
-          ),
-          button(t("rename_device"), () => openRenameDevice(state.status?.device_name ?? ""), "button"),
-        );
-        nodes.push(el("div", "settings-row", el("span", "settings-label", t("current_device")), devVal));
+          );
+          connItems.push(createSettingsItem({
+            title: t("current_device"),
+            sub: devSub,
+            control: button(t("rename_device"), () => openRenameDevice(state.status?.device_name ?? ""), "button"),
+          }));
+        }
+
+        const connSeg = el("div", "segmented");
+        for (const [val, key] of [[true, "connect_auto"], [false, "connect_manual"]] as const) {
+          const btn = button(t(key), () => {
+            if (prefAutoConnect === val) return;
+            const prev = prefAutoConnect;
+            prefAutoConnect = val;
+            redraw();
+            void request({ op: "set_preferences", auto_connect: val }, false)
+              .then((next) => { state.status = next; render(); })
+              .catch(() => {
+                prefAutoConnect = prev;
+                if (settingsDialog.open) redraw();
+              });
+          }, val === prefAutoConnect ? "active" : "");
+          btn.setAttribute("aria-pressed", String(val === prefAutoConnect));
+          connSeg.append(btn);
+        }
+        connItems.push(createSettingsItem({ title: t("on_launch_connect"), control: connSeg }));
+
+        const shareSeg = el("div", "segmented");
+        for (const [val, key] of [[true, "restore_same_net"], [false, "restore_off"]] as const) {
+          const btn = button(t(key), () => {
+            if (prefAutoShare === val) return;
+            const prev = prefAutoShare;
+            prefAutoShare = val;
+            redraw();
+            void request({ op: "set_preferences", auto_share: val }, false)
+              .then((next) => { state.status = next; render(); })
+              .catch(() => {
+                prefAutoShare = prev;
+                if (settingsDialog.open) redraw();
+              });
+          }, val === prefAutoShare ? "active" : "");
+          btn.setAttribute("aria-pressed", String(val === prefAutoShare));
+          shareSeg.append(btn);
+        }
+        connItems.push(createSettingsItem({ title: t("restore_shares"), control: shareSeg }));
+
+        const backupSeg = el("div", "segmented");
+        for (const [val, key] of [[true, "backup_on"], [false, "backup_off"]] as const) {
+          const btn = button(t(key), () => {
+            if (prefCloudBackup === val) return;
+            const prev = prefCloudBackup;
+            prefCloudBackup = val;
+            redraw();
+            void request({ op: "set_preferences", cloud_backup: val }, false)
+              .then((next) => { state.status = next; render(); })
+              .catch(() => {
+                prefCloudBackup = prev;
+                if (settingsDialog.open) redraw();
+              });
+          }, val === prefCloudBackup ? "active" : "");
+          btn.setAttribute("aria-pressed", String(val === prefCloudBackup));
+          backupSeg.append(btn);
+        }
+        connItems.push(createSettingsItem({ title: t("cloud_backup"), control: backupSeg }));
+
+        const profiles = visibleBackupProfiles();
+        if (state.status.member && profiles.length) {
+          const first = profiles[0]!;
+          const counts = isZh()
+            ? `${first.shares.length} 项共享 · ${first.forwards.length} 项本地转发`
+            : `${first.shares.length} shares · ${first.forwards.length} forwards`;
+          connItems.push(createSettingsItem({
+            title: t("rule_backups_title"),
+            sub: counts,
+            control: button(t("rule_backups_open"), () => openRuleBackupsDialog(), "button"),
+          }));
+        }
+
+        if (connItems.length) {
+          list.push({ id: "connection", label: t("settings_tab_connection"), items: connItems });
+        }
       }
 
-      nodes.push(el("div", "settings-divider"));
-
-      const connSeg = el("div", "segmented");
-      for (const [val, key] of [[true, "connect_auto"], [false, "connect_manual"]] as const) {
-        const btn = button(t(key), () => {
-          if (prefAutoConnect === val) return;
-          const prev = prefAutoConnect;
-          prefAutoConnect = val;
-          redraw();
-          void request({ op: "set_preferences", auto_connect: val }, false)
-            .then((next) => { state.status = next; render(); })
-            .catch(() => {
-              prefAutoConnect = prev;
-              if (settingsDialog.open) redraw();
-            });
-        }, val === prefAutoConnect ? "active" : "");
-        btn.setAttribute("aria-pressed", String(val === prefAutoConnect));
-        connSeg.append(btn);
-      }
-      nodes.push(el("div", "settings-row", el("span", "settings-label", t("on_launch_connect")), connSeg));
-
-      const shareSeg = el("div", "segmented");
-      for (const [val, key] of [[true, "restore_same_net"], [false, "restore_off"]] as const) {
-        const btn = button(t(key), () => {
-          if (prefAutoShare === val) return;
-          const prev = prefAutoShare;
-          prefAutoShare = val;
-          redraw();
-          void request({ op: "set_preferences", auto_share: val }, false)
-            .then((next) => { state.status = next; render(); })
-            .catch(() => {
-              prefAutoShare = prev;
-              if (settingsDialog.open) redraw();
-            });
-        }, val === prefAutoShare ? "active" : "");
-        btn.setAttribute("aria-pressed", String(val === prefAutoShare));
-        shareSeg.append(btn);
-      }
-      nodes.push(el("div", "settings-row", el("span", "settings-label", t("restore_shares")), shareSeg));
-
-      const backupSeg = el("div", "segmented");
-      for (const [val, key] of [[true, "backup_on"], [false, "backup_off"]] as const) {
-        const btn = button(t(key), () => {
-          if (prefCloudBackup === val) return;
-          const prev = prefCloudBackup;
-          prefCloudBackup = val;
-          redraw();
-          void request({ op: "set_preferences", cloud_backup: val }, false)
-            .then((next) => { state.status = next; render(); })
-            .catch(() => {
-              prefCloudBackup = prev;
-              if (settingsDialog.open) redraw();
-            });
-        }, val === prefCloudBackup ? "active" : "");
-        btn.setAttribute("aria-pressed", String(val === prefCloudBackup));
-        backupSeg.append(btn);
-      }
-      const profiles = visibleBackupProfiles();
-      if (state.status.member && profiles.length) {
-        const importBtn = button(t("rule_backups_open"), () => openRuleBackupsDialog(), "button ghost settings-foot-link");
-        nodes.push(el(
-          "div",
-          "settings-row",
-          el("span", "settings-label", t("cloud_backup"), " ", importBtn),
-          backupSeg,
-        ));
-      } else {
-        nodes.push(el("div", "settings-row", el("span", "settings-label", t("cloud_backup")), backupSeg));
-      }
-
-      return nodes;
-    },
-    footerLeft: () => {
       const ver = state.appVersion ? `${t("brand")} v${state.appVersion}` : t("brand");
-      if (!state.status) return el("span", "settings-version", ver);
-      const logLink = button(t("diag_view_logs"), () => {
-        settingsDialog.close();
-        openDiagnostics("logs");
-      }, "settings-foot-link");
-      return el("div", "settings-foot-left", el("span", "settings-version", ver), logLink);
-    },
-    footerRight: (redraw) => {
-      redrawSettingsFooter = redraw;
-      return buildSettingsUpdateControl(redraw);
+      const upd = buildSettingsUpdateControl(redraw);
+      list.push({
+        id: "about",
+        label: t("settings_tab_about"),
+        items: [createSettingsItem({
+          title: ver,
+          titleAttrs: { "data-app-version": "1" },
+          sub: upd.sub || null,
+          badSub: upd.badSub,
+          control: upd.control,
+        })],
+      });
+
+      return list;
     },
   });
 }

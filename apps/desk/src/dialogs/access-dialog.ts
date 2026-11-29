@@ -1,11 +1,17 @@
 import { failure, t } from "../i18n";
 import { createIconButton } from "../../../../packages/ui/icons.js";
-import { singleSpan } from "../../../../packages/ui/host-card.js";
+import { singleIp, singleSpan } from "../../../../packages/ui/host-card.js";
 import { editor, render, request, switchForwardPort } from "../app/runtime";
-import { toInt, toIp } from "../model/net";
+import { effectiveKind, endpoint, kindBadgeText, sourceText, toInt, toIp } from "../model/net";
 import { forwardsOfService, labelFor, state } from "../model/state";
 import type { Label, Offering } from "../model/types";
 import { button, dialogHeader, el } from "../ui/dom";
+
+function normalizeAliasPreview(raw: string): string {
+  const clean = raw.trim().replace(/\.+$/, "").toLowerCase();
+  if (!clean) return "";
+  return clean.endsWith(".fesen") ? clean : `${clean}.fesen`;
+}
 
 export function customize(
   service: Offering,
@@ -16,13 +22,14 @@ export function customize(
 ) {
   const existingFwds = forwardsOfService(service.id, state.status);
   const firstFwd = existingFwds[0];
-  const single = singleSpan(service.rules.ips) && singleSpan(service.rules.ports);
+  const fixedIp = singleIp(service);
+  const single = fixedIp !== null && singleSpan(service.rules.ports);
   let remarkVal = label?.remark ?? "";
   let targetIpVal = firstFwd?.target_ip ?? service.rules.ips[0]?.start ?? "";
   let targetPortVal = String(firstFwd?.target_port ?? service.rules.ports[0]?.start ?? "");
   let localPortVal = firstFwd ? String(firstFwd.local_port) : "";
   let aliasVal = label?.alias ?? "";
-  let aliasIpVal = label?.ip ?? service.rules.ips[0]?.start ?? "";
+  let aliasIpVal = fixedIp ?? label?.ip ?? service.rules.ips[0]?.start ?? "";
   let conflictPort: number | null = firstFwd?.error === "conflict" ? firstFwd.local_port : null;
   let suggestedPort: number | null = firstFwd?.suggested_port ?? null;
   let localError = "";
@@ -49,17 +56,58 @@ export function customize(
   function draw() {
     const header = dialogHeader(t("access_settings"), () => { if (!state.busy) editor.close(); });
     const body = el("div", "dialog-body");
-    if (focusPort && !routing) {
-      body.append(el("p", "muted", t("need_local_forward")));
-    }
+
+    const src = sourceText(service, state.status?.member ?? null, true);
+    const svcEndpoint = endpoint(service.rules.ips, service.rules.ports);
+    const kind = effectiveKind(service);
+    body.append(el(
+      "div",
+      "confirm-card",
+      el(
+        "div",
+        "confirm-head",
+        el("span", "confirm-addr", svcEndpoint),
+        el("span", "proto-tag", kindBadgeText(kind)),
+      ),
+      el("span", "confirm-name", [service.name, src.self ? src.deviceLabel : src.text].filter(Boolean).join(" · ")),
+    ));
 
     const remarkInput = el("input");
-    Object.assign(remarkInput, { name: "remark", value: remarkVal, maxLength: 64, spellcheck: false });
+    Object.assign(remarkInput, {
+      name: "remark",
+      value: remarkVal,
+      maxLength: 64,
+      placeholder: service.name,
+      spellcheck: false,
+    });
     remarkInput.addEventListener("input", () => { remarkVal = remarkInput.value; });
     body.append(el("label", "", t("remark"), remarkInput));
 
-    let targetIpInput: HTMLInputElement | null = null;
-    let targetPortInput: HTMLInputElement | null = null;
+    const forwardStatusEl = el("span", "access-card-status mono");
+    const syncForwardStatus = () => {
+      const p = Number(localPortVal.trim());
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+        const tIp = targetIpVal.trim() || service.rules.ips[0]?.start || "";
+        const tPort = targetPortVal.trim() || String(service.rules.ports[0]?.start ?? "");
+        forwardStatusEl.textContent = `127.0.0.1:${p} → ${tIp}:${tPort}`;
+        forwardStatusEl.classList.add("is-on");
+      } else {
+        forwardStatusEl.textContent = t("access_off");
+        forwardStatusEl.classList.remove("is-on");
+      }
+    };
+    syncForwardStatus();
+
+    const forwardChildren: HTMLElement[] = [
+      el(
+        "div",
+        "access-card-head",
+        el("span", "access-card-title", t("access_forward_title")),
+        forwardStatusEl,
+      ),
+      el("p", "access-card-desc", t(focusPort && !routing ? "need_local_forward" : "access_forward_desc")),
+    ];
+
     if (!single && existingFwds.length > 0) {
       const chipList = el("div", "fwd-chip-list", ...existingFwds.map((f) => {
         const rm = createIconButton({
@@ -79,21 +127,29 @@ export function customize(
         return el(
           "div",
           "fwd-chip",
-          el("span", "mono", `127.0.0.1:${f.local_port} ← ${f.target_ip}:${f.target_port}`),
+          el("span", "mono", `127.0.0.1:${f.local_port} → ${f.target_ip}:${f.target_port}`),
           rm,
         );
       }));
-      body.append(el("div", "field-group", el("span", "field-label", t("active_forwards")), chipList));
+      forwardChildren.push(chipList);
     }
 
     if (!single) {
-      targetIpInput = el("input");
+      const targetIpInput = el("input");
       Object.assign(targetIpInput, { name: "target_ip", value: targetIpVal, maxLength: 15, spellcheck: false });
-      targetIpInput.addEventListener("input", () => { targetIpVal = targetIpInput!.value; clearPortErr(); });
-      targetPortInput = el("input");
+      targetIpInput.addEventListener("input", () => {
+        targetIpVal = targetIpInput.value;
+        clearPortErr();
+        syncForwardStatus();
+      });
+      const targetPortInput = el("input");
       Object.assign(targetPortInput, { name: "target_port", value: targetPortVal, type: "number", min: "1", max: "65535" });
-      targetPortInput.addEventListener("input", () => { targetPortVal = targetPortInput!.value; clearPortErr(); });
-      body.append(el(
+      targetPortInput.addEventListener("input", () => {
+        targetPortVal = targetPortInput.value;
+        clearPortErr();
+        syncForwardStatus();
+      });
+      forwardChildren.push(el(
         "div",
         "field-pair",
         el("label", "", t("local_target_ip"), targetIpInput),
@@ -113,6 +169,7 @@ export function customize(
     localPortInput.addEventListener("input", () => {
       localPortVal = localPortInput.value;
       clearPortErr();
+      syncForwardStatus();
     });
     const suggestBtn = button(t("local_port_suggest"), () => {
       const p = Number(localPortVal) || Number(targetPortVal) || undefined;
@@ -120,28 +177,65 @@ export function customize(
     }, "button");
     const portRow = el("div", "host-ip-row", localPortInput, suggestBtn);
     if (firstFwd) {
-      const clearBtn = button(t("local_port_clear"), () => {
+      portRow.append(button(t("access_turn_off"), () => {
         localPortVal = "";
         clearPortErr();
         void saveAll(true);
-      }, "button");
-      portRow.append(clearBtn);
+      }, "button"));
     }
-    body.append(el("div", "field-group", el("span", "field-label", t("local_port_label")), portRow));
+    forwardChildren.push(portRow);
+    body.append(el("div", "access-card", ...forwardChildren));
 
-    let aliasInput: HTMLInputElement | null = null;
-    let aliasIpInput: HTMLInputElement | null = null;
     if (routing) {
-      aliasInput = el("input");
-      Object.assign(aliasInput, { name: "alias", value: aliasVal, placeholder: "app.fesen", maxLength: 72, spellcheck: false });
-      aliasInput.addEventListener("input", () => { aliasVal = aliasInput!.value; });
-      aliasIpInput = el("input");
-      Object.assign(aliasIpInput, { name: "ip", value: aliasIpVal, maxLength: 15, spellcheck: false });
-      aliasIpInput.addEventListener("input", () => { aliasIpVal = aliasIpInput!.value; });
-      body.append(
-        el("label", "", t("alias"), aliasInput),
-        el("label", "", t("alias_ip"), aliasIpInput),
-      );
+      const aliasStatusEl = el("span", "access-card-status mono");
+      const syncAliasStatus = () => {
+        const preview = normalizeAliasPreview(aliasVal);
+        const target = fixedIp ?? (aliasIpVal.trim() || service.rules.ips[0]?.start || "");
+        if (preview) {
+          aliasStatusEl.textContent = target ? `${preview} → ${target}` : preview;
+          aliasStatusEl.classList.add("is-on");
+        } else {
+          aliasStatusEl.textContent = t("access_off");
+          aliasStatusEl.classList.remove("is-on");
+        }
+      };
+      syncAliasStatus();
+
+      const aliasInput = el("input");
+      Object.assign(aliasInput, {
+        name: "alias",
+        value: aliasVal,
+        placeholder: t("alias_placeholder"),
+        maxLength: 72,
+        spellcheck: false,
+      });
+      aliasInput.addEventListener("input", () => {
+        aliasVal = aliasInput.value;
+        syncAliasStatus();
+      });
+
+      const aliasChildren: HTMLElement[] = [
+        el(
+          "div",
+          "access-card-head",
+          el("span", "access-card-title", t("access_alias_title")),
+          aliasStatusEl,
+        ),
+        el("p", "access-card-desc", t("access_alias_desc")),
+        aliasInput,
+      ];
+
+      if (fixedIp === null) {
+        const aliasIpInput = el("input");
+        Object.assign(aliasIpInput, { name: "ip", value: aliasIpVal, maxLength: 15, spellcheck: false });
+        aliasIpInput.addEventListener("input", () => {
+          aliasIpVal = aliasIpInput.value;
+          syncAliasStatus();
+        });
+        aliasChildren.push(el("label", "", t("alias_ip"), aliasIpInput));
+      }
+
+      body.append(el("div", "access-card", ...aliasChildren));
     }
 
     const errText = localError || (conflictPort ? t("local_port_occupied").replace("{port}", String(conflictPort)) : "");
@@ -149,12 +243,11 @@ export function customize(
       const box = el("div", "feedback error inline-port-alert", el("span", "", errText));
       box.setAttribute("role", "alert");
       if (suggestedPort && suggestedPort !== conflictPort) {
-        const useBtn = button(t("switch_to_port").replace("{port}", String(suggestedPort)), () => {
+        box.append(button(t("switch_to_port").replace("{port}", String(suggestedPort)), () => {
           localPortVal = String(suggestedPort);
           clearPortErr();
           void saveAll();
-        }, "button primary");
-        box.append(useBtn);
+        }, "button primary"));
       }
       body.append(box);
     }
@@ -247,7 +340,7 @@ export function customize(
       }
 
       const alias = routing ? aliasVal.trim() : (label?.alias ?? "");
-      const ip = routing ? aliasIpVal.trim() : (label?.ip ?? null);
+      const ip = routing ? (fixedIp ?? aliasIpVal.trim()) : (label?.ip ?? null);
       state.status = await request({
         op: "customize",
         id: service.id,

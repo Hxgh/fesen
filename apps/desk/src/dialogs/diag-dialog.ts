@@ -3,6 +3,7 @@ import { failure, isZh, t } from "../i18n";
 import { request } from "../app/runtime";
 import type { FlowKind, LogEntry, TrafficSnapshot } from "../model/types";
 import { button, el, notify } from "../ui/dom";
+import { closeUpdatePopover } from "./update-dialog";
 
 type DiagTab = "traffic" | "logs";
 type LogFilter = "all" | "issues";
@@ -320,29 +321,35 @@ function renderTrafficChart(snap: TrafficSnapshot): HTMLElement {
 
   svg.append(rxArea, txArea, rxPoly, txPoly);
 
-  const legend = el(
+  const anomalyCount = snap.flows.filter((f) => f.anomaly).length;
+  const totalBytes = snap.total_tx_bytes + snap.total_rx_bytes;
+  const summaryParts = [
+    `${isZh() ? "累计" : "Total"} ${formatBytes(totalBytes)}`,
+    isZh() ? `${snap.active_flows} 连接` : `${snap.active_flows} flows`,
+    `${isZh() ? "峰值" : "Peak"} ${formatRate(peak)}`,
+  ];
+
+  const metaRight = el(
     "div",
-    "diag-chart-legend",
+    "diag-hero-meta mono",
+    ...(anomalyCount > 0 ? [el("span", "diag-anomaly-pill", `${anomalyCount} ${t("diag_anomaly")}`)] : []),
+    el("span", "diag-hero-sub", summaryParts.join(" · ")),
+  );
+
+  const head = el(
+    "div",
+    "diag-hero-head",
     el(
       "div",
-      "diag-legend-keys",
-      el("span", "diag-legend-item is-tx", el("span", "diag-dot is-tx"), `↑ ${formatRate(snap.total_tx_bps)}`),
-      el("span", "diag-legend-item is-rx", el("span", "diag-dot is-rx"), `↓ ${formatRate(snap.total_rx_bps)}`),
+      "diag-hero-rates",
+      el("span", "diag-hero-rate is-tx mono", el("span", "diag-dot is-tx"), `↑ ${formatRate(snap.total_tx_bps)}`),
+      el("span", "diag-hero-rate is-rx mono", el("span", "diag-dot is-rx"), `↓ ${formatRate(snap.total_rx_bps)}`),
     ),
-    el("span", "diag-chart-peak mono", `${isZh() ? "峰值" : "Peak"} ${formatRate(peak)}`),
+    metaRight,
   );
 
-  wrap.append(legend, svg);
+  wrap.append(head, svg);
   return wrap;
-}
-
-function statPair(up: string, down: string): HTMLElement {
-  return el(
-    "div",
-    "diag-stat-pair mono",
-    el("span", "diag-stat-up", `↑ ${up}`),
-    el("span", "diag-stat-down", `↓ ${down}`),
-  );
 }
 
 function renderTrafficTab(body: HTMLElement) {
@@ -362,83 +369,91 @@ function renderTrafficTab(body: HTMLElement) {
     flows: [],
   };
 
-  const anomalyCount = snap.flows.filter((f) => f.anomaly).length;
-  const flowsLabel = anomalyCount > 0 && isZh()
-    ? `${snap.active_flows} 条 · ${anomalyCount} 高吞吐`
-    : `${snap.active_flows}`;
-
-  const stats = el(
-    "div",
-    "diag-stats-grid",
-    el(
-      "div",
-      "diag-stat-card",
-      el("span", "diag-stat-label", t("diag_rate_up_down")),
-      statPair(formatRate(snap.total_tx_bps), formatRate(snap.total_rx_bps)),
-    ),
-    el(
-      "div",
-      "diag-stat-card",
-      el("span", "diag-stat-label", t("diag_total_bytes")),
-      statPair(formatBytes(snap.total_tx_bytes), formatBytes(snap.total_rx_bytes)),
-    ),
-    el(
-      "div",
-      "diag-stat-card",
-      el("span", "diag-stat-label", t("diag_control_bytes")),
-      statPair(formatBytes(snap.control_tx_bytes), formatBytes(snap.control_rx_bytes)),
-    ),
-    el(
-      "div",
-      anomalyCount > 0 ? "diag-stat-card is-warn" : "diag-stat-card",
-      el("span", "diag-stat-label", t("diag_active_flows_count")),
-      el("div", "diag-stat-val mono", flowsLabel),
-    ),
-  );
-  body.append(stats, renderTrafficChart(snap));
+  body.append(renderTrafficChart(snap));
 
   if (!snap.flows.length) {
     body.append(el("div", "diag-empty muted", t("diag_no_flows")));
     return;
   }
 
+  const sorted = [...snap.flows].sort((a, b) => {
+    if (a.anomaly !== b.anomaly) return a.anomaly ? -1 : 1;
+    const rateDiff = (b.tx_bps + b.rx_bps) - (a.tx_bps + a.rx_bps);
+    if (rateDiff !== 0) return rateDiff;
+    return (b.tx_bytes + b.rx_bytes) - (a.tx_bytes + a.rx_bytes);
+  });
+
   const list = el("div", "diag-flow-list");
-  for (const f of snap.flows) {
-    const dirPill = el("span", `diag-dir-pill is-${f.kind}`, dirLabel(f.kind));
-    const targetText = f.local_port ? `127.0.0.1:${f.local_port} → ${f.target}` : f.target;
+  for (const f of sorted) {
+    const outbound = f.kind === "outbound_tun" || f.kind === "outbound_forward";
+    const active = f.tx_bps + f.rx_bps > 0;
+    const dirMark = el("span", `diag-dir-mark is-${f.kind}`, outbound ? "↗" : "↙");
+    dirMark.title = dirLabel(f.kind);
+    dirMark.setAttribute("aria-label", dirLabel(f.kind));
+
     const svcName = f.service_name && f.service_name !== f.target && !f.target.startsWith(`${f.service_name}:`)
       ? f.service_name
       : "";
-    const titleParts = [f.source, f.peer, svcName].filter(Boolean).join(" · ");
+    const subParts = [
+      f.source,
+      svcName,
+      f.local_port ? `127.0.0.1:${f.local_port}` : "",
+      formatDuration(f.duration_ms),
+    ].filter(Boolean);
 
-    const topLeft = el("div", "diag-flow-top-left", dirPill);
-    if (f.anomaly) {
-      topLeft.append(el("span", "diag-anomaly-pill", t("diag_anomaly")));
-    } else if (f.tx_bps + f.rx_bps > 0) {
-      topLeft.append(el("span", "diag-state-pill is-live", t("diag_flow_active")));
-    } else {
-      topLeft.append(el("span", "diag-state-pill", t("diag_flow_idle")));
-    }
-    topLeft.append(el("span", "diag-flow-title", titleParts || targetText));
-
-    const dropBtn = button(t("diag_drop_flow"), () => {
-      void request({ op: "drop_flow", id: f.id }, false)
-        .then((st) => {
-          if (st.traffic) trafficSnap = st.traffic;
-          renderDiag();
-        })
-        .catch(() => {});
-    }, "button ghost diag-drop-btn");
-
-    const topRow = el("div", "diag-flow-top", topLeft, dropBtn);
-    const botRow = el(
+    const primary = el(
       "div",
-      "diag-flow-bot mono",
-      el("span", "diag-flow-sub", `${targetText} · ${formatDuration(f.duration_ms)} · #${f.id}`),
-      el("span", "diag-flow-metrics", `↑ ${formatRate(f.tx_bps)}  ↓ ${formatRate(f.rx_bps)} · ${formatBytes(f.tx_bytes)} / ${formatBytes(f.rx_bytes)}`),
+      "diag-flow-primary",
+      dirMark,
+      f.anomaly
+        ? el("span", "diag-anomaly-pill", t("diag_anomaly"))
+        : el("span", active ? "diag-flow-dot is-live" : "diag-flow-dot"),
+      el("span", "diag-flow-target mono", f.target),
+      ...(f.peer ? [el("span", "diag-flow-peer", f.peer)] : []),
+    );
+    const main = el(
+      "div",
+      "diag-flow-main",
+      primary,
+      ...(subParts.length ? [el("div", "diag-flow-sub mono", subParts.join(" · "))] : []),
     );
 
-    list.append(el("div", f.anomaly ? "diag-flow-row is-anomaly" : "diag-flow-row", topRow, botRow));
+    const volumeText = `${formatBytes(f.tx_bytes)} / ${formatBytes(f.rx_bytes)}`;
+    const telemetry = active
+      ? el(
+        "div",
+        "diag-flow-telemetry mono",
+        el("span", "diag-flow-rate", `↑ ${formatRate(f.tx_bps)}  ↓ ${formatRate(f.rx_bps)}`),
+        el("span", "diag-flow-vol", volumeText),
+      )
+      : el(
+        "div",
+        "diag-flow-telemetry mono",
+        el("span", "diag-flow-vol", volumeText),
+      );
+
+    const dropBtn = createIconButton({
+      icon: "close",
+      title: t("diag_drop_flow"),
+      variant: "ghost",
+      size: "sm",
+      onClick: () => {
+        void request({ op: "drop_flow", id: f.id }, false)
+          .then((st) => {
+            if (st.traffic) trafficSnap = st.traffic;
+            renderDiag();
+          })
+          .catch(() => {});
+      },
+    });
+    dropBtn.classList.add("diag-drop-icon-btn");
+
+    const rowCls = [
+      "diag-flow-row",
+      active ? "is-live" : "",
+      f.anomaly ? "is-anomaly" : "",
+    ].filter(Boolean).join(" ");
+    list.append(el("div", rowCls, main, el("div", "diag-flow-side", telemetry, dropBtn)));
   }
   body.append(list);
 }
@@ -587,6 +602,7 @@ function renderDiag() {
 }
 
 export function openDiagnostics(tab: DiagTab = "logs") {
+  closeUpdatePopover();
   if (!initialized) {
     initialized = true;
     diagDialog.addEventListener("click", (event) => {

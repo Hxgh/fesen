@@ -38,6 +38,10 @@ impl Core {
                     conn.close(0u32.into(), b"unauthorized");
                     return;
                 };
+                if let Some(peer_id) = link.direct.membership.id_for(&allowed.certificate) {
+                    link.direct
+                        .evict_stale_peer(&peer_id, conn.remote_address());
+                }
                 loop {
                     let (tx, rx) = tokio::select! {
                         biased;
@@ -54,6 +58,11 @@ impl Core {
                 }
                 conn.close(0u32.into(), b"closed");
             });
+        }
+        if !link.direct.cancel.is_cancelled() && !self.quit.is_cancelled() {
+            self.log
+                .record("ERR", "direct", "accept ended unexpectedly; reconnecting");
+            link.direct.close();
         }
     }
 
@@ -420,16 +429,53 @@ impl Core {
             .direct
             .connect(owner, || link.candidates(owner))
             .await?;
-        tokio::select! {
+        let opened = tokio::select! {
             biased;
             _ = peer.cancel.cancelled() => Err(Code::Offline),
             _ = link.direct.cancel.cancelled() => Err(Code::NotConnected),
             result = async {
                 let open_started = Instant::now();
-                let (tx, rx) = direct::open(&conn, request).await?;
+                let (tx, rx) = direct::open(
+                    &conn,
+                    Open {
+                        service: request.service.clone(),
+                        target: request.target,
+                    },
+                )
+                .await?;
                 let open_rtt_ms = open_started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
-                on_open(tx, rx, open_rtt_ms).await
+                Ok((tx, rx, open_rtt_ms))
             } => result,
+        };
+        let (tx, rx, open_rtt_ms) = match opened {
+            Ok(v) => v,
+            Err(Code::DirectFailed) => {
+                // Evict stale cached QUIC connection and re-dial once cleanly.
+                link.direct.drop_connection(owner, &conn);
+                let (conn, peer) = link
+                    .direct
+                    .connect(owner, || link.candidates(owner))
+                    .await?;
+                tokio::select! {
+                    biased;
+                    _ = peer.cancel.cancelled() => return Err(Code::Offline),
+                    _ = link.direct.cancel.cancelled() => return Err(Code::NotConnected),
+                    result = async {
+                        let open_started = Instant::now();
+                        let (tx, rx) = direct::open(&conn, request).await?;
+                        let open_rtt_ms = open_started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+                        Ok((tx, rx, open_rtt_ms))
+                    } => result?,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        self.clear_flow_error();
+        tokio::select! {
+            biased;
+            _ = peer.cancel.cancelled() => Err(Code::Offline),
+            _ = link.direct.cancel.cancelled() => Err(Code::NotConnected),
+            result = on_open(tx, rx, open_rtt_ms) => result,
         }
     }
 }

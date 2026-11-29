@@ -44,10 +44,57 @@ async fn closing_old_flows_does_not_hide_the_sharing_pause() {
     core.report(Code::NetworkChanged);
     core.report(Code::Offline);
     core.report(Code::NotConnected);
+    core.report(Code::TargetTimeout);
+    core.report(Code::DirectFailed);
+    assert_eq!(core.status().error, Some(Code::NetworkChanged));
+    core.clear_flow_error();
     assert_eq!(core.status().error, Some(Code::NetworkChanged));
     core.execute(Command::Stop).await.unwrap();
     core.report(Code::Offline);
     assert_eq!(core.status().error, Some(Code::Offline));
+    core.clear_flow_error();
+    assert_eq!(core.status().error, None);
+    core.stop();
+    core.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn transient_platform_network_error_preserves_underlay() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlakyPlatform(AtomicBool);
+    impl Platform for FlakyPlatform {
+        fn network(&self) -> io::Result<Network> {
+            if self.0.load(Ordering::Acquire) {
+                return Err(io::Error::other("transient route table glitch"));
+            }
+            Ok(Network {
+                marker: "stable".into(),
+                addresses: vec![Ipv4Addr::new(10, 0, 0, 1)],
+                ..Network::default()
+            })
+        }
+        fn protect(&self, _: &socket2::Socket, _: Option<Ipv4Addr>) -> io::Result<()> {
+            Ok(())
+        }
+        fn apply(&self, _: &Tun) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_packet(&self, _: &[u8]) {}
+        fn set_input(&self, _: tokio::sync::mpsc::Sender<Vec<u8>>) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(FlakyPlatform(AtomicBool::new(false)));
+    let core = Core::new(dir.path().to_path_buf(), platform.clone(), false).unwrap();
+    assert_eq!(core.network().marker, "stable");
+
+    platform.0.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!core.refresh_network().await);
+    assert_eq!(core.network().marker, "stable");
+    assert_ne!(core.status().error, Some(Code::NetworkChanged));
+
     core.stop();
     core.wait_stopped().await;
 }

@@ -1,4 +1,18 @@
 fn main() {
+    println!("cargo:rerun-if-changed=../tauri.conf.json");
+    if let Ok(raw) = std::fs::read_to_string("../tauri.conf.json")
+        && let Some(ver) = raw.lines().find_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed.strip_prefix("\"version\"")?;
+            let after_colon = rest.trim_start().strip_prefix(':')?;
+            let after_quote = after_colon.trim_start().strip_prefix('"')?;
+            let end = after_quote.find('"')?;
+            Some(&after_quote[..end])
+        })
+        && !ver.is_empty()
+    {
+        println!("cargo:rustc-env=FESEN_APP_VERSION={ver}");
+    }
     #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let host = "../native/macos/Host.swift";

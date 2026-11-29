@@ -33,6 +33,74 @@ const RTF_IFSCOPE: libc::c_int = 0x1000000;
 const RTA_DST: libc::c_int = 0x1;
 const RTA_GATEWAY: libc::c_int = 0x2;
 const RTA_NETMASK: libc::c_int = 0x4;
+const SIOCGIFAFLAG_IN6: libc::c_ulong = 0xc120_6949;
+const IN6_IFF_UNUSABLE: i32 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10;
+const IN6_IFF_TEMPORARY: i32 = 0x80;
+
+#[repr(C)]
+struct In6Ifreq {
+    ifr_name: [u8; libc::IFNAMSIZ],
+    ifr_addr: libc::sockaddr_in6,
+    _pad: [u8; 288 - libc::IFNAMSIZ - std::mem::size_of::<libc::sockaddr_in6>()],
+}
+
+fn ipv6_flags(sock: libc::c_int, if_name: &str, ip: Ipv6Addr) -> Option<i32> {
+    let name = if_name.as_bytes();
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ {
+        return None;
+    }
+    let mut req = unsafe { std::mem::zeroed::<In6Ifreq>() };
+    req.ifr_name[..name.len()].copy_from_slice(name);
+    req.ifr_addr.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+    req.ifr_addr.sin6_family = libc::AF_INET6 as u8;
+    req.ifr_addr.sin6_addr.s6_addr = ip.octets();
+    let rc = unsafe { libc::ioctl(sock, SIOCGIFAFLAG_IN6, &mut req) };
+    if rc != 0 {
+        return None;
+    }
+    let ptr = (&raw const req.ifr_addr).cast::<i32>();
+    Some(unsafe { ptr.read_unaligned() })
+}
+
+fn preferred_ipv6(index: u32) -> Vec<Ipv6Addr> {
+    if index == 0 {
+        return Vec::new();
+    }
+    let Ok(ifaces) = interfaces() else {
+        return Vec::new();
+    };
+    let sock = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    let mut ranked: Vec<(u8, Ipv6Addr)> = Vec::new();
+    for (name, ip, i) in ifaces {
+        if i != index || is_virtual_tunnel(&name) {
+            continue;
+        }
+        let IpAddr::V6(ip) = ip else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified() || ip.is_multicast()
+        {
+            continue;
+        }
+        if sock >= 0
+            && let Some(flags) = ipv6_flags(sock, &name, ip)
+        {
+            if (flags & IN6_IFF_UNUSABLE) != 0 {
+                continue;
+            }
+            let tier = if (flags & IN6_IFF_TEMPORARY) == 0 { 0 } else { 1 };
+            ranked.push((tier, ip));
+        } else {
+            ranked.push((0, ip));
+        }
+    }
+    if sock >= 0 {
+        unsafe { libc::close(sock) };
+    }
+    ranked.sort_unstable();
+    ranked.dedup();
+    ranked.into_iter().map(|(_, ip)| ip).collect()
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -498,16 +566,14 @@ impl Platform for Apple {
         bind_interface(socket, index, libc::IPPROTO_IP, libc::IP_BOUND_IF)
     }
 
+    fn ipv6_addresses(&self) -> Vec<Ipv6Addr> {
+        let index = self.state.read().unwrap().bind_index(None);
+        preferred_ipv6(index)
+    }
+
     fn ipv6_udp(&self) -> Option<(UdpSocket, Vec<Ipv6Addr>)> {
         let index = self.state.read().unwrap().bind_index(None);
-        let addresses: Vec<_> = interfaces()
-            .ok()?
-            .into_iter()
-            .filter_map(|(name, ip, i)| match ip {
-                IpAddr::V6(ip) if i == index && !name.starts_with("utun") => Some(ip),
-                _ => None,
-            })
-            .collect();
+        let addresses = preferred_ipv6(index);
         if addresses.is_empty() {
             return None;
         }

@@ -42,7 +42,7 @@ pub struct Core {
     device_info: DeviceInfo,
     state: Mutex<State>,
     pub(crate) platform: Arc<dyn Platform>,
-    log: Arc<Log>,
+    pub(crate) log: Arc<Log>,
     operations: tokio::sync::Mutex<()>,
     forwards_lock: tokio::sync::Mutex<HashMap<ForwardKey, ForwardHandle>>,
     host_probe_lock: tokio::sync::Mutex<()>,
@@ -81,6 +81,7 @@ impl Core {
                 network,
                 link: None,
                 view: vec![],
+                peer_names: HashMap::new(),
                 latest: HashSet::new(),
                 sharing: HashMap::new(),
                 forward_states: HashMap::new(),
@@ -309,7 +310,18 @@ impl Core {
             let mut state = self.state.lock().unwrap();
             // A flow cancelled by the network change must not hide why sharing stopped.
             if state.error == Some(Code::NetworkChanged)
-                && matches!(error, Code::Offline | Code::NotConnected)
+                && matches!(
+                    error,
+                    Code::Offline
+                        | Code::NotConnected
+                        | Code::DirectFailed
+                        | Code::TargetTimeout
+                        | Code::TargetUnavailable
+                        | Code::Busy
+                        | Code::HttpInvalid
+                        | Code::ProtocolMismatch
+                        | Code::Unauthorized
+                )
             {
                 return;
             }
@@ -320,6 +332,32 @@ impl Core {
         if new {
             self.bump_status();
             self.log.event(error);
+        }
+    }
+
+    pub(super) fn clear_flow_error(&self) {
+        let cleared = {
+            let mut state = self.state.lock().unwrap();
+            if matches!(
+                state.error,
+                Some(
+                    Code::Offline
+                        | Code::DirectFailed
+                        | Code::TargetTimeout
+                        | Code::TargetUnavailable
+                        | Code::Busy
+                        | Code::HttpInvalid
+                        | Code::ProtocolMismatch
+                )
+            ) {
+                state.error = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.bump_status();
         }
     }
 
@@ -468,6 +506,9 @@ impl Core {
                 .unwrap_or(o.member.as_str())
                 .to_owned();
         }
+        if let Some(cached) = state.peer_names.get(peer_id) {
+            return cached.clone();
+        }
         peer_id.chars().take(8).collect()
     }
 
@@ -495,7 +536,7 @@ impl Core {
         src_port: Option<u16>,
     ) -> crate::traffic::ResolvedFlowInfo {
         let (service_name, svc_peer) = self.service_meta(service_id);
-        let peer = if svc_peer.is_empty() && !peer_id.is_empty() {
+        let peer = if !peer_id.is_empty() {
             self.peer_label(peer_id)
         } else {
             svc_peer
@@ -546,11 +587,9 @@ impl Core {
             return false;
         }
         let p = self.platform.clone();
-        let network = tokio::task::spawn_blocking(move || p.network())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let Ok(Ok(network)) = tokio::task::spawn_blocking(move || p.network()).await else {
+            return false;
+        };
         *sampled = Instant::now();
         let (link, was_sharing, prev_marker, next_marker, prev_addrs, next_addrs) = {
             let mut state = self.state.lock().unwrap();
@@ -813,7 +852,7 @@ impl Core {
                                 let (active, share_net) = s.local.active_shares();
                                 if !active.is_empty()
                                     && !share_net.is_empty()
-                                    && s.network.marker == share_net
+                                    && Network::same_marker(&s.network.marker, share_net)
                                 {
                                     s.restore_pending = true;
                                 }

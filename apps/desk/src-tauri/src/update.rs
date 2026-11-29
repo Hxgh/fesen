@@ -308,7 +308,7 @@ struct GitHubAsset {
 }
 
 fn current_version_str() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    option_env!("FESEN_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 fn current_version() -> Result<Version, String> {
@@ -525,41 +525,125 @@ fn select_github_asset(
     None
 }
 
+fn is_notes_heading(trimmed: &str) -> bool {
+    let bare = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+    matches!(
+        bare.as_str(),
+        "what's changed" | "whats changed" | "更新内容" | "更新摘要"
+    )
+}
+
+fn is_boilerplate_section(trimmed: &str) -> bool {
+    let bare = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+    bare.starts_with("server (docker") || bare == "downloads"
+}
+
 pub fn clean_release_notes(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
-    let slice = if let Some(idx) = normalized.find("## What's Changed") {
-        &normalized[idx..]
-    } else if let Some(idx) = normalized.find("### Server (Docker") {
-        if let Some(marker) = normalized[idx..].find("Verify checksums against `SHA256SUMS.txt`.") {
-            normalized[idx + marker + "Verify checksums against `SHA256SUMS.txt`.".len()..].trim()
-        } else {
-            normalized.trim()
-        }
-    } else {
-        normalized.trim()
-    };
+    let mut lines: Vec<&str> = normalized.lines().collect();
+    if let Some(idx) = lines.iter().position(|l| is_notes_heading(l.trim())) {
+        lines.drain(..=idx);
+    } else if let Some(idx) = lines
+        .iter()
+        .position(|l| l.trim().contains("Verify checksums against"))
+    {
+        lines.drain(..=idx);
+    }
 
-    let mut out = Vec::new();
-    for line in slice.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("**Full Changelog**:") {
+    let mut out: Vec<String> = Vec::new();
+    let mut skip_section = false;
+    let mut in_fence = false;
+    for raw_line in lines {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            if skip_section {
+                continue;
+            }
             continue;
         }
-        if out.is_empty()
-            && matches!(
-                trimmed.to_ascii_lowercase().as_str(),
-                "## what's changed" | "### what's changed" | "## 更新内容" | "## 更新摘要"
-            )
+        if is_boilerplate_section(trimmed) {
+            skip_section = true;
+            continue;
+        }
+        if skip_section {
+            if trimmed.starts_with('#') || is_notes_heading(trimmed) {
+                skip_section = false;
+            } else {
+                continue;
+            }
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        if trimmed.starts_with("**Full Changelog**:")
+            || trimmed.starts_with("Full Changelog:")
+            || trimmed.contains("Verify checksums against")
+            || is_notes_heading(trimmed)
         {
             continue;
         }
-        out.push(line.trim_end());
+        if trimmed.starts_with("export FESEN_")
+            || trimmed.starts_with("docker compose ")
+            || trimmed.starts_with("New Contributors")
+        {
+            if trimmed.starts_with("New Contributors") {
+                break;
+            }
+            continue;
+        }
+        out.push(raw_line.trim_end().to_owned());
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
     }
     let text = out.join("\n").trim().to_owned();
     if text.chars().count() > 6000 {
         text.chars().take(6000).collect()
     } else {
         text
+    }
+}
+
+fn merge_multi_version_notes(releases: &[(Version, String)]) -> String {
+    if releases.is_empty() {
+        return String::new();
+    }
+    if releases.len() == 1 {
+        return releases[0].1.clone();
+    }
+    let mut seen_bullets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sections = Vec::new();
+    for (ver, notes) in releases.iter().take(6) {
+        let mut kept = Vec::new();
+        for line in notes.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                let norm = trimmed[2..].trim().to_owned();
+                if !seen_bullets.insert(norm) {
+                    continue;
+                }
+            }
+            kept.push(line.trim_end());
+        }
+        if !kept.is_empty() {
+            sections.push(format!("### v{ver}\n{}", kept.join("\n")));
+        }
+    }
+    let merged = sections.join("\n\n");
+    if merged.chars().count() > 6000 {
+        merged.chars().take(6000).collect()
+    } else {
+        merged
     }
 }
 
@@ -923,6 +1007,7 @@ fn extract_notes_from_release_html(html: &str) -> String {
     let body_html = &after[..i];
     let mut text = String::new();
     let mut in_tag = false;
+    let mut skip_tag: Option<&'static str> = None;
     let mut tag_buf = String::new();
     for ch in body_html.chars() {
         if ch == '<' {
@@ -931,24 +1016,52 @@ fn extract_notes_from_release_html(html: &str) -> String {
         } else if ch == '>' && in_tag {
             in_tag = false;
             let t = tag_buf.trim().to_ascii_lowercase();
-            if t.starts_with("li") {
+            let name = t
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            let is_close = t.starts_with('/');
+            if let Some(skip) = skip_tag {
+                if is_close && name == skip {
+                    skip_tag = None;
+                }
+                continue;
+            }
+            if !is_close && matches!(name, "pre" | "svg" | "button" | "clipboard-copy") {
+                if !t.ends_with('/') {
+                    skip_tag = Some(match name {
+                        "pre" => "pre",
+                        "svg" => "svg",
+                        "button" => "button",
+                        _ => "clipboard-copy",
+                    });
+                }
+                continue;
+            }
+            if !is_close && matches!(name, "h1" | "h2" | "h3" | "h4") {
+                if !text.ends_with('\n') && !text.is_empty() {
+                    text.push('\n');
+                }
+                let level = name.as_bytes()[1] - b'0';
+                for _ in 0..level {
+                    text.push('#');
+                }
+                text.push(' ');
+            } else if !is_close && name == "li" {
                 if !text.ends_with('\n') && !text.is_empty() {
                     text.push('\n');
                 }
                 text.push_str("- ");
-            } else if t.starts_with("/p")
-                || t.starts_with("/li")
-                || t.starts_with("/h")
-                || t.starts_with("/pre")
-                || t.starts_with("br")
+            } else if (is_close && matches!(name, "p" | "li" | "h1" | "h2" | "h3" | "h4"))
+                || name == "br"
             {
                 text.push('\n');
             }
         } else if in_tag {
-            if tag_buf.len() < 32 {
+            if tag_buf.len() < 48 {
                 tag_buf.push(ch);
             }
-        } else {
+        } else if skip_tag.is_none() {
             text.push(ch);
         }
     }
@@ -961,11 +1074,79 @@ fn extract_notes_from_release_html(html: &str) -> String {
     clean_release_notes(&decoded)
 }
 
+async fn fetch_multi_version_notes(
+    client: &Client,
+    endpoints: &EndpointConfig,
+    current: &Version,
+    target_version: &str,
+) -> Option<String> {
+    let target = Version::parse(target_version.trim_start_matches(['v', 'V'])).ok()?;
+    let base = endpoints.api_url.strip_suffix("/latest")?;
+    let list_url = Url::parse(&format!("{base}?per_page=10")).ok()?;
+    if !is_allowed_url(&list_url, endpoints) {
+        return None;
+    }
+    let resp = tokio::time::timeout(
+        Duration::from_secs(4),
+        client
+            .get(list_url)
+            .header("Accept", "application/vnd.github+json")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = read_bounded_bytes(resp, MAX_MANIFEST_BYTES).await.ok()?;
+    let list: Vec<GitHubRelease> = serde_json::from_slice(&bytes).ok()?;
+    let mut matched: Vec<(Version, String)> = Vec::new();
+    for rel in list {
+        if rel.draft || (rel.prerelease && current.pre.is_empty()) {
+            continue;
+        }
+        let Some(ver) = parse_version_allowed(&rel.tag_name, current) else {
+            continue;
+        };
+        if ver > target {
+            continue;
+        }
+        let cleaned = clean_release_notes(rel.body.as_deref().unwrap_or_default());
+        if !cleaned.is_empty() {
+            matched.push((ver, cleaned));
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let merged = merge_multi_version_notes(&matched);
+    (!merged.is_empty()).then_some(merged)
+}
+
+fn is_multi_version_jump(current: &Version, target_version: &str) -> bool {
+    let Ok(target) = Version::parse(target_version.trim_start_matches(['v', 'V'])) else {
+        return false;
+    };
+    target.major > current.major
+        || target.minor > current.minor
+        || target.patch > current.patch.saturating_add(1)
+}
+
 async fn sync_live_github_notes(
     client: &Client,
     endpoints: &EndpointConfig,
+    current: &Version,
     cand: &mut Candidate,
 ) {
+    if is_multi_version_jump(current, &cand.version)
+        && let Some(multi) =
+            fetch_multi_version_notes(client, endpoints, current, &cand.version).await
+    {
+        cand.notes = multi;
+        return;
+    }
     let Some(page_url_str) = cand.release_url.as_deref() else {
         return;
     };
@@ -1009,13 +1190,23 @@ async fn resolve_candidate(
 ) -> Result<Option<Candidate>, String> {
     match resolve_from_manifest(client, endpoints, current, kind, mac_signed, debug).await {
         Ok(Some(mut cand)) => {
-            sync_live_github_notes(client, endpoints, &mut cand).await;
+            sync_live_github_notes(client, endpoints, current, &mut cand).await;
             Ok(Some(cand))
         }
         Ok(None) => Ok(None),
         Err(err) if err == "manifest_missing" || err == "manifest_invalid" || err == "update_network" => {
             match resolve_from_github_api(client, endpoints, current, kind, mac_signed, debug).await {
-                Ok(res) => Ok(res),
+                Ok(Some(mut cand)) => {
+                    if is_multi_version_jump(current, &cand.version)
+                        && let Some(multi) =
+                            fetch_multi_version_notes(client, endpoints, current, &cand.version)
+                                .await
+                    {
+                        cand.notes = multi;
+                    }
+                    Ok(Some(cand))
+                }
+                Ok(None) => Ok(None),
                 Err(_) => {
                     resolve_from_web_fallback(client, endpoints, current, kind, mac_signed, debug)
                         .await
@@ -2464,14 +2655,21 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let html = "<html><body><div class=\"markdown-body\"><h2>What's Changed</h2><ul><li>feat: synced from GitHub release page</li></ul></div></body></html>";
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let res = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    html.len(),
-                    html
-                );
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let res = if req.contains("GET /Hxgh/fesen/releases/tag/v9.9.9") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
                 let _ = sock.write_all(res.as_bytes()).await;
             }
         });
@@ -2481,8 +2679,25 @@ mod tests {
             release_url: Some(format!("http://{addr}/Hxgh/fesen/releases/tag/v9.9.9")),
             ..cand
         };
-        sync_live_github_notes(&client, &endpoints, &mut live_cand).await;
+        let cur_v = Version::new(0, 1, 5);
+        sync_live_github_notes(&client, &endpoints, &cur_v, &mut live_cand).await;
         assert!(live_cand.notes.contains("synced from GitHub release page"));
+
+        // GitHub HTML with Docker Server & Downloads sections must strip server deployment boilerplate.
+        let docker_html = r#"<div class="markdown-body"><div class="markdown-heading"><h3>Server (Docker, linux/amd64 &amp; linux/arm64)</h3></div><pre>export FESEN_IMAGE=ghcr.io/hxgh/fesen-server:v0.1.6</pre><div class="markdown-heading"><h3>Downloads</h3></div><ul><li>Windows</li></ul><p>Verify checksums against <code>SHA256SUMS.txt</code>.</p><div class="markdown-heading"><h2>What's Changed</h2></div><ul><li>fix: clean release notes</li></ul></div>"#;
+        assert_eq!(
+            extract_notes_from_release_html(docker_html),
+            "- fix: clean release notes"
+        );
+
+        // Multi-version aggregation merges intermediate releases (current, target] without duplicates.
+        let merged = merge_multi_version_notes(&[
+            (Version::new(0, 1, 6), "- fix: c\n- fix: b".into()),
+            (Version::new(0, 1, 5), "- fix: b\n- fix: a".into()),
+        ]);
+        assert!(merged.contains("### v0.1.6\n- fix: c\n- fix: b"));
+        assert!(merged.contains("### v0.1.5\n- fix: a"));
+        assert!(!merged.contains("### v0.1.5\n- fix: b"));
     }
 
     #[ignore = "requires live HTTPS access to github.com / api.github.com"]

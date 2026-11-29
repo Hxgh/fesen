@@ -266,6 +266,7 @@ pub(super) struct State {
     pub(super) link: Option<Arc<Link>>,
     pub(super) network: Network,
     pub(super) view: Vec<Offering>,
+    pub(super) peer_names: HashMap<String, String>,
     pub(super) latest: HashSet<String>,
     pub(super) sharing: HashMap<String, Sharing>,
     pub(super) forward_states: HashMap<ForwardKey, LocalForwardStatus>,
