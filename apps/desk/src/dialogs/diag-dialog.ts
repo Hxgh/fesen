@@ -3,7 +3,6 @@ import { failure, isZh, t } from "../i18n";
 import { request } from "../app/runtime";
 import type { FlowKind, LogEntry, TrafficSnapshot } from "../model/types";
 import { button, el, notify } from "../ui/dom";
-import { closeUpdatePopover } from "./update-dialog";
 
 type DiagTab = "traffic" | "logs";
 type LogFilter = "all" | "issues";
@@ -602,7 +601,6 @@ function renderDiag() {
 }
 
 export function openDiagnostics(tab: DiagTab = "logs") {
-  closeUpdatePopover();
   if (!initialized) {
     initialized = true;
     diagDialog.addEventListener("click", (event) => {

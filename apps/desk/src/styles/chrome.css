@@ -188,42 +188,19 @@ body {
 
 .update-trigger {
   position: relative;
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
-  background: var(--tint);
-  color: var(--accent-ink);
 }
-.update-trigger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 62%, var(--line));
-}
-.update-trigger.is-ready {
-  background: var(--tint);
-  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
-  color: var(--accent-ink);
-}
-.update-trigger.is-ready:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 68%, var(--line));
-}
-.update-trigger.is-paused {
-  border-color: color-mix(in srgb, var(--warn) 46%, var(--line));
-  color: var(--warn);
-}
-.update-trigger.is-error {
-  border-color: color-mix(in srgb, var(--bad) 42%, var(--line));
-  background: var(--bad-bg);
-  color: var(--bad);
-}
+.update-trigger.is-paused { color: var(--warn); }
 .update-trigger.is-error .icon { color: var(--bad); }
 .update-trigger.is-available::after {
   content: "";
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 5px;
+  right: 5px;
   width: 5px;
   height: 5px;
   border-radius: 50%;
   background: var(--accent);
+  pointer-events: none;
 }
 .update-trigger .icon.update-glyph {
   width: calc(var(--ico-lg) + 2px);
@@ -260,85 +237,17 @@ body {
 }
 .upd-arrow,
 .upd-tray,
-.upd-check,
-.upd-glyph-pause path {
+.upd-check {
   stroke: currentColor;
   stroke-width: 1.8;
 }
 .upd-tray { opacity: 0.92; }
-.upd-glyph-pause,
 .upd-glyph-check { opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
 .upd-glyph-dl { opacity: 1; transition: opacity var(--dur-fast) var(--ease); }
-.update-trigger.is-downloading:not(:hover):not(:focus-visible) .upd-arrow {
-  animation: fesen-dl-arrow 1.2s var(--ease) infinite;
-}
-.update-trigger.is-downloading:hover .upd-glyph-dl,
-.update-trigger.is-downloading:focus-visible .upd-glyph-dl { opacity: 0; }
-.update-trigger.is-downloading:hover .upd-glyph-pause,
-.update-trigger.is-downloading:focus-visible .upd-glyph-pause { opacity: 1; }
 .update-trigger.is-ready .upd-glyph-dl,
 .update-trigger.is-installing .upd-glyph-dl { opacity: 0; }
 .update-trigger.is-ready .upd-glyph-check,
 .update-trigger.is-installing .upd-glyph-check { opacity: 1; }
-@keyframes fesen-dl-arrow {
-  0%, 100% { transform: translateY(-0.8px); opacity: 0.72; }
-  50% { transform: translateY(1px); opacity: 1; }
-}
-
-.update-popover {
-  position: fixed;
-  z-index: 45;
-  width: min(320px, calc(100vw - 24px));
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-  display: grid;
-  gap: 10px;
-  transform-origin: top right;
-  animation: fesen-menu-in 120ms var(--ease) both;
-}
-.update-pop-head {
-  display: grid;
-  gap: 3px;
-}
-.update-pop-title {
-  font-size: var(--fs-base);
-  font-weight: 640;
-  color: var(--ink);
-  line-height: 1.3;
-}
-.update-pop-meta {
-  font-size: var(--fs-xs);
-  color: var(--muted);
-}
-.update-pop-notes {
-  display: grid;
-  gap: 6px;
-  padding: 9px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--track);
-  max-height: 220px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-.update-pop-section {
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  color: var(--muted);
-}
-.update-pop-foot {
-  display: grid;
-  gap: 6px;
-}
-.update-pop-hint {
-  font-size: var(--fs-xs);
-  font-weight: 540;
-  color: var(--muted);
-}
-.update-pop-hint.is-bad { color: var(--bad); }
 
 #error {
   flex: none;

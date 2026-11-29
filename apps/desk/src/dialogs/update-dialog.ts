@@ -15,8 +15,6 @@ import { button, el, notify } from "../ui/dom";
 
 const updateDialog = document.querySelector<HTMLDialogElement>("#update-dialog")!;
 
-const canHover = () => window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches ?? desktop;
-
 function isActionable(u: UpdateState): boolean {
   return u.status === "available"
     || u.status === "downloading"
@@ -154,16 +152,13 @@ function buildUpdateButtonGlyph() {
   });
   dlGroup.append(dlArrow, dlTray);
 
-  const pauseGroup = svgEl("g", { class: "upd-glyph-pause" });
-  pauseGroup.append(svgEl("path", { d: "M10.1 8.8v6.4m3.8-6.4v6.4" }));
-
   const checkGroup = svgEl("g", { class: "upd-glyph-check" });
   checkGroup.append(
     svgEl("path", { d: "M8.8 11.8l2.3 2.3 4.3-4.6", class: "upd-check" }),
     svgEl("path", { d: "M8.2 16.8h7.6", class: "upd-tray" }),
   );
 
-  svg.append(ringTrack, ringProg, dlGroup, pauseGroup, checkGroup);
+  svg.append(ringTrack, ringProg, dlGroup, checkGroup);
   return { svg, ringProg };
 }
 
@@ -172,132 +167,39 @@ export const updateTrigger = document.createElement("button");
 updateTrigger.type = "button";
 updateTrigger.id = "update-btn";
 updateTrigger.className = "icon-btn solid lg update-trigger";
+updateTrigger.setAttribute("aria-haspopup", "dialog");
 updateTrigger.hidden = true;
 updateTrigger.append(triggerGlyph.svg);
 
-let popoverEl: HTMLDivElement | null = null;
-let hideTimer: number | undefined;
+let renderedDialogKey = "";
 
-function clearHideTimer() {
-  if (hideTimer !== undefined) {
-    window.clearTimeout(hideTimer);
-    hideTimer = undefined;
-  }
-}
-
-export function closeUpdatePopover() {
-  clearHideTimer();
-  if (!popoverEl) return;
-  popoverEl.remove();
-  popoverEl = null;
-}
-
-function scheduleClosePopover() {
-  clearHideTimer();
-  hideTimer = window.setTimeout(() => {
-    closeUpdatePopover();
-  }, 160);
-}
-
-function positionPopover(pop: HTMLDivElement) {
-  const rect = updateTrigger.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) {
-    closeUpdatePopover();
-    return;
-  }
-  const pw = pop.offsetWidth;
-  const left = Math.max(12, Math.min(rect.right - pw, window.innerWidth - pw - 12));
-  const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - pop.offsetHeight - 12));
-  pop.style.left = `${Math.round(left)}px`;
-  pop.style.top = `${Math.round(top)}px`;
-}
-
-function renderPopoverContent(pop: HTMLDivElement) {
-  const u = state.update;
-  if (!isActionable(u) || updateDialog.open) {
-    closeUpdatePopover();
-    return;
-  }
-  const ver = "version" in u && u.version ? u.version : "";
-  const headingText = u.status === "ready"
-    ? t("update_ready_title").replace("{ver}", ver)
-    : u.status === "downloading"
-      ? t("update_downloading_title").replace("{ver}", ver)
-      : u.status === "paused"
-        ? t("update_paused_title").replace("{ver}", ver)
-        : u.status === "installing"
-          ? t("update_installing_title")
-          : ver
-            ? t("update_available_title").replace("{ver}", ver)
-            : t("update_confirm_title");
-
-  const metaParts: string[] = [];
-  if ("current" in u && u.current && ver) metaParts.push(`v${u.current} → v${ver}`);
-  if ("size" in u && u.size) metaParts.push(formatBytes(u.size));
-  else if ((u.status === "downloading" || u.status === "paused") && u.total) metaParts.push(formatBytes(u.total));
-  if ("pub_date" in u && u.pub_date) {
-    const dt = formatDate(u.pub_date);
-    if (dt) metaParts.push(dt);
-  }
-
-  const head = el(
-    "div",
-    "update-pop-head",
-    el("div", "update-pop-title", headingText),
-    ...(metaParts.length ? [el("div", "update-pop-meta mono", metaParts.join(" · "))] : []),
-  );
-
-  const notesWrap = el(
-    "div",
-    "update-pop-notes",
-    el("div", "update-pop-section", t("update_notes")),
-    renderReleaseNotes("notes" in u ? u.notes : ""),
-  );
-
-  const foot = el("div", "update-pop-foot");
-  if (u.status === "downloading" || u.status === "paused") {
-    const pct = currentPercent(u);
-    const barFill = el("div", "update-progress-fill");
-    if (pct !== null) barFill.style.width = `${pct}%`;
-    else if (u.status === "downloading") barFill.classList.add("indeterminate");
-    foot.append(
-      el("div", "update-progress-track", barFill),
-      el("span", "update-pop-hint mono", progressSummary(u)),
-    );
-  } else if (u.status === "error") {
-    const errText = t(u.message as Parameters<typeof t>[0]);
-    foot.append(el("span", "update-pop-hint is-bad", errText));
-  }
-
-  if (foot.childElementCount > 0) {
-    pop.replaceChildren(head, notesWrap, foot);
+function updateDialogProgressInPlace(u: UpdateState): boolean {
+  if (u.status !== "downloading" && u.status !== "paused") return false;
+  const fill = updateDialog.querySelector<HTMLElement>('[data-upd-fill="1"]');
+  const text = updateDialog.querySelector<HTMLElement>('[data-upd-text="1"]');
+  if (!fill || !text) return false;
+  const pct = currentPercent(u);
+  if (pct !== null) {
+    fill.classList.remove("indeterminate");
+    fill.style.width = `${pct}%`;
   } else {
-    pop.replaceChildren(head, notesWrap);
+    fill.style.width = "";
+    fill.classList.toggle("indeterminate", u.status === "downloading");
   }
+  text.textContent = progressSummary(u);
+  return true;
 }
 
-function openUpdatePopover() {
-  const u = state.update;
-  if (!isActionable(u) || document.querySelector("dialog[open]")) {
-    closeUpdatePopover();
-    return;
-  }
-  clearHideTimer();
-  if (!popoverEl) {
-    popoverEl = el("div", "update-popover");
-    popoverEl.setAttribute("role", "tooltip");
-    popoverEl.addEventListener("pointerenter", () => clearHideTimer());
-    popoverEl.addEventListener("pointerleave", () => scheduleClosePopover());
-    document.body.append(popoverEl);
-  }
-  renderPopoverContent(popoverEl);
-  if (popoverEl) positionPopover(popoverEl);
-}
-
-function renderUpdateDialog() {
+function renderUpdateDialog(forceRebuild = false) {
   if (!updateDialog.open) return;
   const u = state.update;
   const ver = "version" in u && u.version ? u.version : "";
+  const stage = u.status === "error" ? u.stage : "";
+  const key = `${u.status}:${ver}:${stage}:${"notes" in u ? (u.notes ?? "").length : 0}`;
+  if (!forceRebuild && key === renderedDialogKey && updateDialogProgressInPlace(u)) {
+    return;
+  }
+  renderedDialogKey = key;
   const cur = "current" in u && u.current ? u.current : state.appVersion;
   const busyInstalling = u.status === "installing";
 
@@ -351,13 +253,16 @@ function renderUpdateDialog() {
   if (u.status === "downloading" || u.status === "paused") {
     const pct = currentPercent(u);
     const barFill = el("div", "update-progress-fill");
+    barFill.setAttribute("data-upd-fill", "1");
     if (pct !== null) barFill.style.width = `${pct}%`;
     else if (u.status === "downloading") barFill.classList.add("indeterminate");
+    const progText = el("span", "muted mono", progressSummary(u));
+    progText.setAttribute("data-upd-text", "1");
     body.append(el(
       "div",
       "update-progress-box",
       el("div", "update-progress-track", barFill),
-      el("span", "muted mono", progressSummary(u)),
+      progText,
     ));
   }
 
@@ -440,14 +345,13 @@ function renderUpdateDialog() {
 }
 
 export function openUpdateDialog() {
-  closeUpdatePopover();
   updateDialog.tabIndex = -1;
   if (!updateDialog.open) {
     updateDialog.showModal();
-    renderUpdateDialog();
+    renderUpdateDialog(true);
     updateDialog.focus();
   } else {
-    renderUpdateDialog();
+    renderUpdateDialog(true);
   }
 }
 
@@ -456,7 +360,6 @@ export function syncUpdateUi() {
   const visible = isActionable(u);
   updateTrigger.hidden = !visible;
   if (!visible) {
-    closeUpdatePopover();
     if (updateDialog.open && u.status === "up_to_date") updateDialog.close();
     return;
   }
@@ -480,7 +383,7 @@ export function syncUpdateUi() {
   updateTrigger.classList.toggle("is-ready", u.status === "ready");
   updateTrigger.classList.toggle("is-installing", u.status === "installing");
   updateTrigger.classList.toggle("is-error", u.status === "error");
-  updateTrigger.classList.toggle("accent", u.status !== "error");
+  updateTrigger.classList.toggle("accent", u.status !== "error" && u.status !== "paused");
 
   let ariaLabel = "";
   if (u.status === "available") {
@@ -497,12 +400,8 @@ export function syncUpdateUi() {
     ariaLabel = t(u.message as Parameters<typeof t>[0]);
   }
   updateTrigger.setAttribute("aria-label", ariaLabel);
-  updateTrigger.removeAttribute("title");
+  updateTrigger.title = ariaLabel;
 
-  if (popoverEl) {
-    renderPopoverContent(popoverEl);
-    if (popoverEl) positionPopover(popoverEl);
-  }
   if (updateDialog.open) renderUpdateDialog();
 }
 
@@ -590,39 +489,7 @@ export function initUpdateUi(onSettingsRedraw: () => void) {
     if (state.update.status === "installing") event.preventDefault();
   });
 
-  updateTrigger.addEventListener("pointerenter", (event) => {
-    if (event.pointerType === "touch") return;
-    openUpdatePopover();
-  });
-  updateTrigger.addEventListener("pointerleave", (event) => {
-    if (event.pointerType === "touch") return;
-    scheduleClosePopover();
-  });
-  updateTrigger.addEventListener("focus", () => {
-    try {
-      if (updateTrigger.matches(":focus-visible") && canHover()) openUpdatePopover();
-    } catch {}
-  });
-  updateTrigger.addEventListener("blur", () => {
-    scheduleClosePopover();
-  });
-  window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && popoverEl) closeUpdatePopover();
-  });
-  window.addEventListener("resize", () => {
-    if (popoverEl) positionPopover(popoverEl);
-  });
-
   updateTrigger.addEventListener("click", () => {
-    const u = state.update;
-    if (u.status === "available" || u.status === "paused") {
-      void startUpdateDownload();
-      return;
-    }
-    if (u.status === "downloading") {
-      void pauseUpdateDownload();
-      return;
-    }
     openUpdateDialog();
   });
 

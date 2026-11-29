@@ -10,7 +10,7 @@ import type { DeviceProfile, Share } from "../model/types";
 import { button, el, field, notify, str, submit, tool } from "../ui/dom";
 import { currentWinSize, getCloseBehavior, isWinSizeDefault, resetDesktopWindowSize, syncCloseBehavior } from "../ui/window";
 import { refreshSiteDialogI18n } from "./site-dialog";
-import { buildSettingsUpdateControl, closeUpdatePopover } from "./update-dialog";
+import { buildSettingsUpdateControl } from "./update-dialog";
 
 let redrawSettingsFooter: (() => void) | null = null;
 
@@ -121,7 +121,6 @@ function openRuleBackupsDialog() {
 }
 
 export function openSettings() {
-  closeUpdatePopover();
   let currentBehavior = getCloseBehavior();
   let saveError = false;
   let prefAutoStart: boolean | null = null;
