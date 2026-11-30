@@ -212,14 +212,13 @@
 /* Compact web preview dialog: single 42px bar + 100% content area + expand toggle */
 #site-dialog {
   width: min(560px, calc(100% - 24px));
-  height: min(440px, calc(100dvh - 48px));
-  max-height: calc(100dvh - 32px);
+  height: min(440px, calc(100dvh - var(--dialog-top) - var(--dialog-bottom)));
   overflow: hidden;
   transition: width 180ms var(--ease), height 180ms var(--ease);
 }
 #site-dialog.expanded {
   width: min(1040px, calc(100% - 20px));
-  height: min(740px, calc(100dvh - 24px));
+  height: min(740px, calc(100dvh - var(--dialog-top) - var(--dialog-bottom)));
 }
 #site-dialog[open] { display: grid; grid-template-rows: 42px minmax(0, 1fr); }
 .site-bar {
@@ -716,7 +715,7 @@
   .port-row-wrap .probe-note { padding: 0 var(--pad-card-x) 6px; }
   .host-card.collapsible > .host-ports .port-row-wrap .probe-note,
   .host-sub-ports .port-row-wrap .probe-note { padding-left: var(--sub-indent); }
-  #site-dialog { width: calc(100% - 16px); height: min(560px, calc(100dvh - 28px)); }
+  #site-dialog { width: calc(100% - 16px); height: min(560px, calc(100dvh - var(--dialog-top) - var(--dialog-bottom))); }
   .site-expand-btn { display: none; }
 }
 @media (pointer: coarse) {

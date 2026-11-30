@@ -95,6 +95,8 @@ export function createGeneralSettingsItems(opts, redraw) {
   return items;
 }
 
+const activeCleanups = new WeakMap();
+
 /**
  * Shared Settings modal: sticky underline .tabs + continuous scroll-spy sections of .settings-item rows.
  * @param {HTMLDialogElement} dialog
@@ -108,14 +110,41 @@ export function createGeneralSettingsItems(opts, redraw) {
  * }} opts
  */
 export function openSettingsModal(dialog, opts) {
+  activeCleanups.get(dialog)?.();
   const { t } = opts;
   let activeId = "general";
+  let headerEl = null;
+  let tabbarEl = null;
   let bodyEl = null;
   let currentSections = [];
   let navButtons = new Map();
   let sectionEls = new Map();
   let lockUntil = 0;
   let scrollRaf = 0;
+  let layoutRaf = 0;
+
+  function syncAdaptiveTabs() {
+    if (!dialog.open || !headerEl || !bodyEl) return;
+    if (!tabbarEl) {
+      headerEl.classList.remove("settings-header");
+      return;
+    }
+    const maxH = Number.parseFloat(getComputedStyle(dialog).maxHeight) || (window.innerHeight - 32);
+    const headerDelta = headerEl.classList.contains("settings-header") ? 10 : 2;
+    const naturalWithoutTabs = headerEl.offsetHeight + bodyEl.scrollHeight + headerDelta;
+    const needsTabs = naturalWithoutTabs > maxH;
+    tabbarEl.hidden = !needsTabs;
+    headerEl.classList.toggle("settings-header", needsTabs);
+    if (needsTabs) syncTabFromScroll();
+  }
+
+  function scheduleAdaptiveTabs() {
+    if (layoutRaf) window.cancelAnimationFrame(layoutRaf);
+    layoutRaf = window.requestAnimationFrame(() => {
+      layoutRaf = 0;
+      syncAdaptiveTabs();
+    });
+  }
 
   function setActiveTab(id) {
     activeId = id;
@@ -182,9 +211,12 @@ export function openSettingsModal(dialog, opts) {
       onClick: () => dialog.close(),
     });
     const showTabs = currentSections.length > 1;
-    dialog.append(el("div", showTabs ? "dialog-header settings-header" : "dialog-header", title, closeBtn));
+    dialog.dataset.wide = currentSections.length >= 3 ? "1" : "0";
+    headerEl = el("div", "dialog-header", title, closeBtn);
+    dialog.append(headerEl);
 
     navButtons = new Map();
+    tabbarEl = null;
     if (showTabs) {
       const nav = el("nav", "tabs");
       nav.setAttribute("role", "tablist");
@@ -208,7 +240,9 @@ export function openSettingsModal(dialog, opts) {
         return btn;
       });
       nav.append(...tabBtns);
-      dialog.append(el("div", "panel-bar settings-tabbar", nav));
+      tabbarEl = el("div", "panel-bar settings-tabbar", nav);
+      tabbarEl.hidden = true;
+      dialog.append(tabbarEl);
     }
 
     sectionEls = new Map();
@@ -241,6 +275,7 @@ export function openSettingsModal(dialog, opts) {
       body.scrollTop = prevScroll;
       syncTabFromScroll();
     }
+    scheduleAdaptiveTabs();
   }
 
   dialog.tabIndex = -1;
@@ -249,4 +284,16 @@ export function openSettingsModal(dialog, opts) {
     dialog.showModal();
     dialog.focus();
   }
+  scheduleAdaptiveTabs();
+  const cleanup = () => {
+    window.removeEventListener("resize", scheduleAdaptiveTabs);
+    if (layoutRaf) {
+      window.cancelAnimationFrame(layoutRaf);
+      layoutRaf = 0;
+    }
+    if (activeCleanups.get(dialog) === cleanup) activeCleanups.delete(dialog);
+  };
+  activeCleanups.set(dialog, cleanup);
+  window.addEventListener("resize", scheduleAdaptiveTabs);
+  dialog.addEventListener("close", cleanup, { once: true });
 }

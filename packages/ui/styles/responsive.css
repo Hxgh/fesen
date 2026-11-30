@@ -39,7 +39,7 @@
 }
 @media (pointer: coarse) {
   .port-row { min-height: max(var(--row-port), 44px); padding-block: 6px; }
-  .service-row { min-height: max(var(--row-srv), 50px); }
+  .service-row, .settings-item { min-height: max(var(--row-srv), 50px); }
   .icon-btn.sm { --btn-sz: max(var(--btn-sm), 34px); }
   .icon-btn.md { --btn-sz: max(var(--btn-md), 38px); }
   .icon-btn.lg { --btn-sz: max(var(--btn-lg), 40px); }

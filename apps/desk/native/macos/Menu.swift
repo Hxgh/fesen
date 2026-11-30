@@ -198,6 +198,7 @@ private let trigramPaths: [[UInt8]] = [
     }
 
     // Bitmask-driven Bagua @2x CGImage template (36x36px -> 18x18pt).
+    // Optical glyph: 32x27px (16x13.5pt), 5px bars, 6px gaps, 13+6+13 yin segments.
     // Bit 2 = top yao, Bit 1 = mid yao, Bit 0 = bot yao.
     // hotBit highlights only the actively changing yao during connecting (0 = uniform alpha).
     private func trigramImage(_ mask: UInt8, alpha: CGFloat, hotBit: UInt8 = 0) -> NSImage {
@@ -215,15 +216,15 @@ private let trigramPaths: [[UInt8]] = [
         ) else {
             return NSImage(size: NSSize(width: 18, height: 18))
         }
-        let rows: [(bit: UInt8, y: CGFloat)] = [(1, 6), (2, 16), (4, 26)]
+        let rows: [(bit: UInt8, y: CGFloat)] = [(1, 5), (2, 16), (4, 27)]
         for row in rows {
             let rowAlpha: CGFloat = hotBit == 0 ? alpha : ((hotBit & row.bit) != 0 ? 1.0 : 0.36)
             ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: rowAlpha)
             if (mask & row.bit) != 0 {
-                ctx.fill(CGRect(x: 5, y: row.y, width: 26, height: 4))
+                ctx.fill(CGRect(x: 2, y: row.y, width: 32, height: 5))
             } else {
-                ctx.fill(CGRect(x: 5, y: row.y, width: 10, height: 4))
-                ctx.fill(CGRect(x: 21, y: row.y, width: 10, height: 4))
+                ctx.fill(CGRect(x: 2, y: row.y, width: 13, height: 5))
+                ctx.fill(CGRect(x: 21, y: row.y, width: 13, height: 5))
             }
         }
         guard let cg = ctx.makeImage() else {

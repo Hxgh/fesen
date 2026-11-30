@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         DeleteObject, GetDC, ReleaseDC,
     },
     System::{
-        LibraryLoader::GetModuleHandleW,
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         SystemInformation::GetWindowsDirectoryW,
         Threading::{
@@ -57,9 +57,63 @@ unsafe fn light_taskbar() -> bool {
     err == 0 && data != 0
 }
 
-// Bagua 32x32 monochrome tray icon:
+unsafe fn enable_per_monitor_dpi() -> bool {
+    type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
+    let module = wide("user32.dll");
+    let user32 = unsafe { GetModuleHandleW(module.as_ptr()) };
+    if user32.is_null() {
+        return false;
+    }
+    let Some(proc_fn) =
+        (unsafe { GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast()) })
+    else {
+        return false;
+    };
+    let set_ctx: SetDpiCtxFn = unsafe { std::mem::transmute(proc_fn) };
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    unsafe { set_ctx(-4) != 0 }
+}
+
+unsafe fn tray_icon_size(dpi_aware: bool) -> usize {
+    if !dpi_aware {
+        return 32;
+    }
+    let raw = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    if raw <= 0 {
+        32
+    } else {
+        (raw as usize).clamp(16, 64)
+    }
+}
+
+// Integer-pixel Bagua geometry tuned for Windows taskbar tray optical weight across DPI scales.
+fn tray_geometry(sz: usize) -> (usize, usize, usize, [usize; 3], usize) {
+    match sz {
+        16 => (1, 14, 6, [2, 7, 12], 3),
+        20 => (1, 18, 7, [3, 9, 15], 3),
+        24 => (1, 22, 9, [2, 10, 18], 4),
+        32 => (2, 28, 11, [3, 14, 25], 5),
+        _ => {
+            let mx = (sz / 16).max(1);
+            let gw = sz.saturating_sub(mx * 2).max(8);
+            let mut split = ((gw * 19 + 50) / 100).max(2);
+            if !(gw - split).is_multiple_of(2) {
+                split += 1;
+            }
+            let half = (gw - split) / 2;
+            let bar = ((sz * 5 + 16) / 32).max(2);
+            let gap = ((sz * 6 + 16) / 32).max(2);
+            let total_h = bar * 3 + gap * 2;
+            let top = sz.saturating_sub(total_h) / 2;
+            (mx, gw, half, [top, top + bar + gap, top + (bar + gap) * 2], bar)
+        }
+    }
+}
+
+// Bagua monochrome tray icon rendered at native SM_CXSMICON pixels:
 // 2 = Gen ☶ (0b100, Life Gate / connected), 1 = Kan ☵ (0b010, connecting), 0 = Kun ☷ (0b000, Death Gate / idle).
-unsafe fn gen_tray_icon(visual: u8, light: bool) -> (HICON, bool) {
+unsafe fn gen_tray_icon(visual: u8, light: bool, size: usize) -> (HICON, bool) {
+    let sz = size.clamp(16, 64);
     let (mask, alpha): (u8, u8) = match visual {
         2 => (0b100, 255),
         1 => (0b010, 215),
@@ -73,8 +127,8 @@ unsafe fn gen_tray_icon(visual: u8, light: bool) -> (HICON, bool) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: 32,
-            biHeight: -32,
+            biWidth: sz as i32,
+            biHeight: -(sz as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -106,28 +160,33 @@ unsafe fn gen_tray_icon(visual: u8, light: bool) -> (HICON, bool) {
             false,
         );
     }
-    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), 32 * 32 * 4) };
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), sz * sz * 4) };
     pixels.fill(0);
     let mut fill_rect = |x0: usize, y0: usize, x1: usize, y1: usize, a: u8| {
         let pm = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
         let bgra = [pm(b), pm(g), pm(r), a];
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let i = (y * 32 + x) * 4;
+        for y in y0.min(sz)..y1.min(sz) {
+            for x in x0.min(sz)..x1.min(sz) {
+                let i = (y * sz + x) * 4;
                 pixels[i..i + 4].copy_from_slice(&bgra);
             }
         }
     };
-    for (bit, y0, y1) in [(4u8, 4usize, 8usize), (2, 14, 18), (1, 24, 28)] {
+    let (x0, gw, half, rows, bar) = tray_geometry(sz);
+    let x1 = x0 + gw;
+    for (bit, y0) in [(4u8, rows[0]), (2, rows[1]), (1, rows[2])] {
+        let y1 = y0 + bar;
         if (mask & bit) != 0 {
-            fill_rect(3, y0, 29, y1, alpha);
+            fill_rect(x0, y0, x1, y1, alpha);
         } else {
-            fill_rect(3, y0, 13, y1, alpha);
-            fill_rect(19, y0, 29, y1, alpha);
+            fill_rect(x0, y0, x0 + half, y1, alpha);
+            fill_rect(x1 - half, y0, x1, y1, alpha);
         }
     }
-    let mask_bits = [0u8; 32 * 4];
-    let hbm_mask = unsafe { CreateBitmap(32, 32, 1, 1, mask_bits.as_ptr().cast()) };
+    // 1-bpp AND mask rows are WORD-aligned (16-bit stride).
+    let mask_stride = sz.div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * sz];
+    let hbm_mask = unsafe { CreateBitmap(sz as i32, sz as i32, 1, 1, mask_bits.as_ptr().cast()) };
     let icon = if hbm_mask.is_null() {
         std::ptr::null_mut()
     } else {
@@ -200,6 +259,7 @@ struct TrayState {
     core: Arc<Core>,
     runtime: Handle,
     gui: PathBuf,
+    dpi_aware: bool,
     visual: Cell<u8>,
     icon: Cell<HICON>,
     custom_icon: Cell<bool>,
@@ -207,7 +267,9 @@ struct TrayState {
 
 unsafe fn refresh_tray_icon(window: HWND, state: &TrayState, visual: u8) {
     state.visual.set(visual);
-    let (next, owned) = unsafe { gen_tray_icon(visual, light_taskbar()) };
+    let (next, owned) = unsafe {
+        gen_tray_icon(visual, light_taskbar(), tray_icon_size(state.dpi_aware))
+    };
     let data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
@@ -236,7 +298,7 @@ unsafe extern "system" fn tray_window(window: HWND, message: u32, w: WPARAM, l: 
                 refresh_tray_icon(window, state, (w & 0xff) as u8);
                 return 0;
             }
-            if message == WM_SETTINGCHANGE {
+            if message == WM_SETTINGCHANGE || message == WM_DPICHANGED {
                 refresh_tray_icon(window, state, state.visual.get());
                 return 0;
             }
@@ -332,10 +394,12 @@ pub async fn tray(core: Arc<Core>, gui: PathBuf) {
     let tray_core = core.clone();
     let runtime = Handle::current();
     let thread = std::thread::spawn(move || unsafe {
+        let dpi_aware = enable_per_monitor_dpi();
         let state = TrayState {
             core: tray_core,
             runtime,
             gui,
+            dpi_aware,
             visual: Cell::new(initial),
             icon: Cell::new(std::ptr::null_mut()),
             custom_icon: Cell::new(false),
@@ -370,7 +434,7 @@ pub async fn tray(core: Arc<Core>, gui: PathBuf) {
         }
         let mut msg = MSG::default();
         PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-        let (hicon, owned) = gen_tray_icon(initial, light_taskbar());
+        let (hicon, owned) = gen_tray_icon(initial, light_taskbar(), tray_icon_size(dpi_aware));
         state.icon.set(hicon);
         state.custom_icon.set(owned);
         let mut icon = NOTIFYICONDATAW {
