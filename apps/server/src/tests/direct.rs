@@ -256,8 +256,8 @@ async fn same_account_devices_exchange_published_sites_and_verify_real_http() {
     .await;
     assert!(phone.status().active.is_empty());
     assert!(mac.status().services.is_empty());
-    let (phone_port, phone_target) = echo(ip, b'P').await;
-    let (reverse, publication) = publish(&phone, "Phone publishes", ip, phone_port).await;
+    let phone_ip = Ipv4Addr::new(10, 27, 9, 1);
+    let (reverse, publication) = publish(&phone, "Phone publishes", phone_ip, 8080).await;
     publication.unwrap();
     eventually(|| {
         mac.status()
@@ -333,7 +333,6 @@ async fn same_account_devices_exchange_published_sites_and_verify_real_http() {
     for task in [control_task, site_task, bad_task] {
         task.abort();
     }
-    phone_target.abort();
 }
 
 #[cfg(target_os = "linux")]

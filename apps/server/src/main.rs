@@ -223,6 +223,10 @@ fn router(app: App) -> Router {
     Router::new()
         .route("/", admin_entry.clone())
         .route("/admin", admin_entry)
+        .route(
+            "/favicon.ico",
+            get(|| async { axum::response::Redirect::temporary("/admin/favicon.svg") }),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/join", get(control::join))
         .route("/control", get(control::upgrade))

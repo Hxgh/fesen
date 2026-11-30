@@ -63,7 +63,7 @@ pub async fn join(State(app): State<App>, headers: HeaderMap) -> impl IntoRespon
 <html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{heading} · {brand}</title><link rel="stylesheet" href="/admin/style.css">
+<title>{heading} · {brand}</title><link rel="icon" type="image/svg+xml" href="/admin/favicon.svg"><link rel="stylesheet" href="/admin/style.css">
 </head><body>
 <header class="topbar"><div class="wrap topbar-inner"><div class="brand">{mark}<span>{brand}</span></div></div></header>
 <main class="wrap"><section class="signin stack join-card"><h1 class="form-title">{heading}</h1><p class="muted mono">{host}</p>

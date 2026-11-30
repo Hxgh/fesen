@@ -15,6 +15,13 @@ async fn admin_entry_loads_page_and_assets() {
         assert_eq!(page.status(), StatusCode::OK);
         assert!(page.headers().contains_key(header::CONTENT_SECURITY_POLICY));
     }
+    let fav = client
+        .get(format!("{base}admin/favicon.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fav.status(), StatusCode::OK);
+    assert_eq!(fav.headers()[header::CONTENT_TYPE], "image/svg+xml");
     // Non-canonical Host (e.g. apex domain vs www) redirects to canonical origin /admin/ before login.
     let no_redirect = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

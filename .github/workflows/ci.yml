@@ -91,5 +91,12 @@ jobs:
             apps/desk/src-tauri -> target
       - name: Clippy core (Windows)
         run: cargo clippy --locked -p fesen-core --lib -- -D warnings
+      - name: Prepare placeholder Windows sidecars for Clippy
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force apps/desk/src-tauri/binaries | Out-Null
+          foreach ($f in 'fesen-core-x86_64-pc-windows-msvc.exe', 'wintun.dll', 'Wintun-LICENSE.txt') {
+            New-Item -ItemType File -Force (Join-Path apps/desk/src-tauri/binaries $f) | Out-Null
+          }
       - name: Clippy Tauri crate (Windows)
         run: cargo clippy --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib -- -D warnings

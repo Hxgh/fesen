@@ -88,6 +88,7 @@ static ETAG_HOST_CARD_JS: OnceLock<HeaderValue> = OnceLock::new();
 static ETAG_SETTINGS_JS: OnceLock<HeaderValue> = OnceLock::new();
 static ETAG_ADMIN_VIEW_JS: OnceLock<HeaderValue> = OnceLock::new();
 static ETAG_STYLE_CSS: OnceLock<HeaderValue> = OnceLock::new();
+static ETAG_FAVICON_SVG: OnceLock<HeaderValue> = OnceLock::new();
 
 pub fn router(https: bool) -> Router<App> {
     Router::new()
@@ -129,6 +130,17 @@ pub fn router(https: bool) -> Router<App> {
                         include_str!("../web/style.css")
                     ),
                     &ETAG_STYLE_CSS,
+                    &headers,
+                )
+            }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|headers: HeaderMap| async move {
+                static_asset(
+                    "image/svg+xml",
+                    include_str!("../web/favicon.svg"),
+                    &ETAG_FAVICON_SVG,
                     &headers,
                 )
             }),
