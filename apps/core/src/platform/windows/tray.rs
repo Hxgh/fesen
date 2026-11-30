@@ -86,23 +86,23 @@ unsafe fn tray_icon_size(dpi_aware: bool) -> usize {
     }
 }
 
-// Integer-pixel Bagua geometry tuned for Windows taskbar tray optical weight across DPI scales.
+// Integer-pixel Bagua geometry aligned to canonical 2:3 bar:gap rhythm across Windows DPI scales.
 fn tray_geometry(sz: usize) -> (usize, usize, usize, [usize; 3], usize) {
     match sz {
-        16 => (1, 14, 6, [2, 7, 12], 3),
+        16 => (1, 14, 6, [2, 7, 12], 2),
         20 => (1, 18, 7, [3, 9, 15], 3),
-        24 => (1, 22, 9, [2, 10, 18], 4),
-        32 => (2, 28, 11, [3, 14, 25], 5),
+        24 => (1, 22, 9, [3, 10, 17], 3),
+        32 => (1, 30, 12, [4, 14, 24], 4),
         _ => {
             let mx = (sz / 16).max(1);
             let gw = sz.saturating_sub(mx * 2).max(8);
-            let mut split = ((gw * 19 + 50) / 100).max(2);
+            let mut split = ((gw * 20 + 50) / 100).max(2);
             if !(gw - split).is_multiple_of(2) {
                 split += 1;
             }
             let half = (gw - split) / 2;
-            let bar = ((sz * 5 + 16) / 32).max(2);
-            let gap = ((sz * 6 + 16) / 32).max(2);
+            let bar = ((sz + 4) / 8).max(2);
+            let gap = ((sz * 3 + 8) / 16).max(2);
             let total_h = bar * 3 + gap * 2;
             let top = sz.saturating_sub(total_h) / 2;
             (mx, gw, half, [top, top + bar + gap, top + (bar + gap) * 2], bar)

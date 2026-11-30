@@ -197,40 +197,25 @@ private let trigramPaths: [[UInt8]] = [
         super.init(bundle: bundle)
     }
 
-    // Bitmask-driven Bagua @2x CGImage template (36x36px -> 18x18pt).
-    // Optical glyph: 32x27px (16x13.5pt), 5px bars, 6px gaps, 13+6+13 yin segments.
+    // Resolution-independent Bagua template (17x14pt; glyph 15x12pt = 2:3 bar:gap, 6+3+6 yin).
+    // Whole integer point coordinates guarantee crisp edges and identical gaps on 1x, 2x and scaled displays.
     // Bit 2 = top yao, Bit 1 = mid yao, Bit 0 = bot yao.
     // hotBit highlights only the actively changing yao during connecting (0 = uniform alpha).
     private func trigramImage(_ mask: UInt8, alpha: CGFloat, hotBit: UInt8 = 0) -> NSImage {
-        let px = 36
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-        guard let ctx = CGContext(
-            data: nil,
-            width: px,
-            height: px,
-            bitsPerComponent: 8,
-            bytesPerRow: px * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo.rawValue
-        ) else {
-            return NSImage(size: NSSize(width: 18, height: 18))
-        }
-        let rows: [(bit: UInt8, y: CGFloat)] = [(1, 5), (2, 16), (4, 27)]
-        for row in rows {
-            let rowAlpha: CGFloat = hotBit == 0 ? alpha : ((hotBit & row.bit) != 0 ? 1.0 : 0.36)
-            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: rowAlpha)
-            if (mask & row.bit) != 0 {
-                ctx.fill(CGRect(x: 2, y: row.y, width: 32, height: 5))
-            } else {
-                ctx.fill(CGRect(x: 2, y: row.y, width: 13, height: 5))
-                ctx.fill(CGRect(x: 21, y: row.y, width: 13, height: 5))
+        let image = NSImage(size: NSSize(width: 17, height: 14), flipped: false) { _ in
+            let rows: [(bit: UInt8, y: CGFloat)] = [(1, 1), (2, 6), (4, 11)]
+            for row in rows {
+                let rowAlpha: CGFloat = hotBit == 0 ? alpha : ((hotBit & row.bit) != 0 ? 1.0 : 0.36)
+                NSColor.black.withAlphaComponent(rowAlpha).setFill()
+                if (mask & row.bit) != 0 {
+                    NSBezierPath.fill(NSRect(x: 1, y: row.y, width: 15, height: 2))
+                } else {
+                    NSBezierPath.fill(NSRect(x: 1, y: row.y, width: 6, height: 2))
+                    NSBezierPath.fill(NSRect(x: 10, y: row.y, width: 6, height: 2))
+                }
             }
+            return true
         }
-        guard let cg = ctx.makeImage() else {
-            return NSImage(size: NSSize(width: 18, height: 18))
-        }
-        let image = NSImage(cgImage: cg, size: NSSize(width: 18, height: 18))
         image.isTemplate = true
         image.accessibilityDescription = "Fesen"
         return image
