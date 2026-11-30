@@ -36,6 +36,10 @@ if [[ ${#files[@]} -gt 0 ]]; then
       echo "ERROR: local machine home path found in repository" >&2
       failed=1
     fi
+    if grep -InE -- "(^|[^0-9.])(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)(\.[0-9]{1,3}){3}([^0-9.]|$)" "${scan_files[@]}" 2>/dev/null; then
+      echo "ERROR: RFC1918 private LAN IP found; use RFC 5737 documentation IPs instead" >&2
+      failed=1
+    fi
   fi
 fi
 

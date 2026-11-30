@@ -48,13 +48,17 @@ impl Network {
         !self.marker.is_empty() && !self.addresses.is_empty()
     }
 
+    fn marker_without_mac(part: &str) -> bool {
+        part == "[]" || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     pub fn same_marker(a: &str, b: &str) -> bool {
         if a == b {
             return true;
         }
         if let (Some((a_gw, a_mac)), Some((b_gw, b_mac))) = (a.split_once('/'), b.split_once('/'))
             && a_gw == b_gw
-            && (a_mac == "[]" || b_mac == "[]")
+            && (Self::marker_without_mac(a_mac) || Self::marker_without_mac(b_mac))
         {
             return true;
         }
@@ -93,22 +97,30 @@ mod tests {
     #[test]
     fn same_underlay_tolerates_transient_empty_gateway_mac_but_detects_mac_change() {
         let base = Network {
-            marker: "[(11, 192.168.31.1)]/[(11, 192.168.31.1, \"c8bf4c752aec\")]".into(),
-            addresses: vec![Ipv4Addr::new(192, 168, 31, 6)],
+            marker: "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000001\"]".into(),
+            addresses: vec![Ipv4Addr::new(192, 0, 2, 6)],
             routes: vec![],
             dns: vec![],
         };
         let arp_miss = Network {
-            marker: "[(11, 192.168.31.1)]/[]".into(),
+            marker: "[\"en0:192.0.2.1\"]/[]".into(),
             ..base.clone()
         };
         let roamed_router = Network {
-            marker: "[(11, 192.168.31.1)]/[(11, 192.168.31.1, \"001122334455\")]".into(),
+            marker: "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000002\"]".into(),
             ..base.clone()
         };
         assert!(base.same_underlay(&arp_miss));
         assert!(arp_miss.same_underlay(&base));
         assert!(!base.same_underlay(&roamed_router));
+        assert!(Network::same_marker(
+            "[\"en0:192.0.2.1\"]/2",
+            "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000001\"]"
+        ));
+        assert!(!Network::same_marker(
+            "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000001\"]",
+            "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000002\"]"
+        ));
     }
 }
 

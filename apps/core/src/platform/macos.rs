@@ -15,10 +15,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     os::fd::AsRawFd,
     process::Command,
-    sync::{
-        Mutex, OnceLock, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, OnceLock, RwLock},
 };
 use tokio::sync::mpsc;
 
@@ -28,6 +25,7 @@ type Expired = unsafe extern "C" fn(usize);
 
 const NET_RT_DUMP2: libc::c_int = 7;
 const RTF_UP: libc::c_int = 0x1;
+const RTF_LLINFO: libc::c_int = 0x400;
 const RTF_WASCLONED: libc::c_int = 0x20000;
 const RTF_IFSCOPE: libc::c_int = 0x1000000;
 const RTA_DST: libc::c_int = 0x1;
@@ -130,7 +128,7 @@ struct Apple {
     state: RwLock<Network>,
     snapshot: Mutex<()>,
     our_ip: Mutex<Option<Ipv4Addr>>,
-    physical_event: AtomicU64,
+    gw_macs: Mutex<HashMap<(String, Ipv4Addr), String>>,
     device: OnceLock<DeviceInfo>,
 }
 
@@ -141,7 +139,7 @@ impl Apple {
             state: RwLock::new(Network::default()),
             snapshot: Mutex::new(()),
             our_ip: Mutex::new(None),
-            physical_event: AtomicU64::new(0),
+            gw_macs: Mutex::new(HashMap::new()),
             device: OnceLock::new(),
         }
     }
@@ -197,10 +195,17 @@ fn is_virtual_tunnel(name: &str) -> bool {
         || name.starts_with("stf")
 }
 
+struct SysctlRoutes {
+    routes: Vec<Underlay>,
+    identity: Vec<String>,
+    gateways: Vec<(u32, String, Ipv4Addr)>,
+    arp_macs: HashMap<(u32, Ipv4Addr), String>,
+}
+
 fn sysctl_ipv4_routes(
     own_if: Option<u32>,
     if_names: &HashMap<u32, String>,
-) -> io::Result<(Vec<Underlay>, Vec<String>)> {
+) -> io::Result<SysctlRoutes> {
     let mut mib = [
         libc::CTL_NET,
         libc::PF_ROUTE,
@@ -226,7 +231,12 @@ fn sysctl_ipv4_routes(
             return Err(io::Error::last_os_error());
         }
         if len == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(SysctlRoutes {
+                routes: Vec::new(),
+                identity: Vec::new(),
+                gateways: Vec::new(),
+                arp_macs: HashMap::new(),
+            });
         }
         // Pad slightly so concurrent route additions don't trigger ENOMEM.
         len = len.saturating_add(len / 8 + 4096);
@@ -254,6 +264,8 @@ fn sysctl_ipv4_routes(
     let hdr_size = std::mem::size_of::<RtMsghdr2>();
     let mut routes = Vec::with_capacity(64);
     let mut identity = Vec::new();
+    let mut gateways = Vec::new();
+    let mut arp_macs = HashMap::new();
     let mut offset = 0usize;
     while offset + hdr_size <= buf.len() {
         let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<RtMsghdr2>()) };
@@ -265,17 +277,20 @@ fn sysctl_ipv4_routes(
         offset += msglen;
 
         let index = u32::from(hdr.rtm_index);
-        if index == 0
-            || own_if == Some(index)
-            || (hdr.rtm_flags & RTF_UP) == 0
-            || (hdr.rtm_flags & RTF_WASCLONED) != 0
-        {
+        if index == 0 || own_if == Some(index) || (hdr.rtm_flags & RTF_UP) == 0 {
+            continue;
+        }
+        let is_cloned = (hdr.rtm_flags & RTF_WASCLONED) != 0;
+        let is_llinfo = (hdr.rtm_flags & RTF_LLINFO) != 0;
+        if is_cloned && !is_llinfo {
             continue;
         }
 
         let mut cursor = hdr_size;
         let mut dst: Option<Ipv4Addr> = None;
         let mut gateway: Option<String> = None;
+        let mut gateway_ip: Option<Ipv4Addr> = None;
+        let mut link_mac: Option<[u8; 6]> = None;
         let mut prefix: Option<u8> = None;
 
         for bit in [RTA_DST, RTA_GATEWAY, RTA_NETMASK] {
@@ -299,10 +314,24 @@ fn sysctl_ipv4_routes(
                 }
                 RTA_GATEWAY => {
                     if sa.len() >= 8 && i32::from(sa[1]) == libc::AF_INET {
-                        gateway = Some(Ipv4Addr::new(sa[4], sa[5], sa[6], sa[7]).to_string());
+                        let ip = Ipv4Addr::new(sa[4], sa[5], sa[6], sa[7]);
+                        gateway_ip = Some(ip);
+                        gateway = Some(ip.to_string());
                     } else if sa.len() >= 4 && i32::from(sa[1]) == libc::AF_LINK {
                         let sdl_idx = u16::from_ne_bytes([sa[2], sa[3]]);
                         gateway = Some(format!("link#{sdl_idx}"));
+                        if sa.len() >= 8 {
+                            let nlen = usize::from(sa[5]);
+                            let alen = usize::from(sa[6]);
+                            let mac_start = 8usize.saturating_add(nlen);
+                            if alen == 6 && sa.len() >= mac_start + 6 {
+                                let mut mac = [0u8; 6];
+                                mac.copy_from_slice(&sa[mac_start..mac_start + 6]);
+                                if mac.iter().any(|&b| b != 0) {
+                                    link_mac = Some(mac);
+                                }
+                            }
+                        }
                     }
                 }
                 RTA_NETMASK => {
@@ -321,6 +350,13 @@ fn sysctl_ipv4_routes(
                 }
                 _ => {}
             }
+        }
+
+        if is_cloned {
+            if let (Some(ip), Some(mac)) = (dst, link_mac) {
+                arp_macs.insert((index, ip), hex::encode(mac));
+            }
+            continue;
         }
 
         let Some(dst_ip) = dst else { continue };
@@ -350,6 +386,9 @@ fn sysctl_ipv4_routes(
             && let Some(gw) = gateway
         {
             identity.push(format!("{if_name}:{gw}"));
+            if let Some(ip) = gateway_ip {
+                gateways.push((index, if_name, ip));
+            }
         }
         routes.push(Underlay {
             cidr,
@@ -361,7 +400,12 @@ fn sysctl_ipv4_routes(
             },
         });
     }
-    Ok((routes, identity))
+    Ok(SysctlRoutes {
+        routes,
+        identity,
+        gateways,
+        arp_macs,
+    })
 }
 
 fn interfaces() -> io::Result<Vec<(String, IpAddr, u32)>> {
@@ -512,11 +556,37 @@ impl Platform for Apple {
                 if_names.entry(*idx).or_insert_with(|| name.clone());
             }
         }
-        let (mut routes, mut identity) = sysctl_ipv4_routes(own_if, &if_names)?;
+        let SysctlRoutes {
+            mut routes,
+            mut identity,
+            gateways,
+            arp_macs,
+        } = sysctl_ipv4_routes(own_if, &if_names)?;
         // Some user-space VPNs add scoped routes without marking them as cloned.
         routes.sort_unstable_by_key(|r| (r.cidr.ip, r.cidr.prefix, r.metric, r.index));
         routes.dedup();
         identity.sort_unstable();
+        identity.dedup();
+        let mut macs = Vec::new();
+        {
+            let mut cache = self.gw_macs.lock().unwrap();
+            for (idx, if_name, gw_ip) in gateways {
+                let mac = if let Some(live) = arp_macs.get(&(idx, gw_ip)) {
+                    if cache.len() >= 32 && !cache.contains_key(&(if_name.clone(), gw_ip)) {
+                        cache.clear();
+                    }
+                    cache.insert((if_name.clone(), gw_ip), live.clone());
+                    Some(live.clone())
+                } else {
+                    cache.get(&(if_name.clone(), gw_ip)).cloned()
+                };
+                if let Some(mac) = mac {
+                    macs.push(format!("{if_name}:{gw_ip}:{mac}"));
+                }
+            }
+        }
+        macs.sort_unstable();
+        macs.dedup();
         let mut addresses: Vec<_> = ifaces
             .into_iter()
             .filter_map(|(name, ip, _)| {
@@ -536,10 +606,7 @@ impl Platform for Apple {
         let known = !identity.is_empty() && !addresses.is_empty();
         let net = Network {
             marker: if known {
-                format!(
-                    "{identity:?}/{}",
-                    self.physical_event.load(Ordering::Acquire)
-                )
+                format!("{identity:?}/{macs:?}")
             } else {
                 String::new()
             },

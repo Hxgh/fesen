@@ -129,7 +129,7 @@ async fn peer_leaving_the_directory_is_not_a_global_connection_failure() {
                 http: true,
                 kind: None,
                 host_os: None,
-                rules: Rules::parse("10.0.0.2", "80").unwrap(),
+                rules: Rules::parse("198.51.100.2", "80").unwrap(),
             },
         }],
     };
@@ -178,7 +178,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
     let service = Publication {
         id: "0123456789abcdef0123456789abcdef".into(),
         name: "Test".into(),
-        rules: Rules::parse("10.0.0.2", "443").unwrap(),
+        rules: Rules::parse("198.51.100.2", "443").unwrap(),
         http: false,
         kind: None,
         host_os: None,
@@ -199,7 +199,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
         .connect(&link.id, || async { Ok(vec![destination.into()]) })
         .await
         .unwrap();
-    for target in ["10.0.0.2:444", "10.0.0.3:443"] {
+    for target in ["198.51.100.2:444", "198.51.100.3:443"] {
         assert!(matches!(
             direct::open(
                 &conn,
@@ -218,7 +218,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
             &conn,
             Open {
                 service: service.id.clone(),
-                target: "10.0.0.2:443".parse().unwrap(),
+                target: "198.51.100.2:443".parse().unwrap(),
             }
         )
         .await,
@@ -232,7 +232,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
             &untrusted,
             Open {
                 service: service.id,
-                target: "10.0.0.2:443".parse().unwrap(),
+                target: "198.51.100.2:443".parse().unwrap(),
             },
         )
         .await;

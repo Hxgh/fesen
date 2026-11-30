@@ -293,15 +293,15 @@ mod tests {
 
     #[test]
     fn product_match_and_conflict() {
-        let rules = Rules::parse("10.2.1.4-10.2.1.8,10.3.0.0/30", "80,440-443").unwrap();
-        assert!(rules.allows("10.2.1.8".parse().unwrap(), 443));
-        assert!(!rules.allows("10.2.1.8".parse().unwrap(), 444));
-        assert!(rules.conflicts(&Rules::parse("10.3.0.3", "443").unwrap()));
-        assert!(!rules.conflicts(&Rules::parse("10.3.0.3", "444").unwrap()));
-        assert!(!rules.conflicts(&Rules::parse("10.3.0.4", "443").unwrap()));
-        assert!(Rules::parse("10.0.0.0/8", "80").is_err());
+        let rules = Rules::parse("192.0.2.4-192.0.2.8,198.51.100.0/30", "80,440-443").unwrap();
+        assert!(rules.allows("192.0.2.8".parse().unwrap(), 443));
+        assert!(!rules.allows("192.0.2.8".parse().unwrap(), 444));
+        assert!(rules.conflicts(&Rules::parse("198.51.100.3", "443").unwrap()));
+        assert!(!rules.conflicts(&Rules::parse("198.51.100.3", "444").unwrap()));
+        assert!(!rules.conflicts(&Rules::parse("198.51.100.4", "443").unwrap()));
+        assert!(Rules::parse("203.0.0.0/8", "80").is_err());
         assert!(Rules::parse("198.18.2.1", "443").is_err());
-        assert!(Rules::parse("1.1.1.1", "0,80").is_err());
+        assert!(Rules::parse("203.0.113.1", "0,80").is_err());
     }
 
     #[test]

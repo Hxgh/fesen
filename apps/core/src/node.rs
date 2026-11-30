@@ -589,6 +589,11 @@ impl Core {
         self.changed();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn check_network(&self) {
+        let _ = self.refresh_network().await;
+    }
+
     async fn refresh_network(&self) -> bool {
         let mut sampled = self.network_probe.lock().await;
         if sampled.elapsed() < Duration::from_millis(100) {

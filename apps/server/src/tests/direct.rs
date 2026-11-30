@@ -26,13 +26,13 @@ fn discovery_is_opt_in_and_legacy_frames_stay_compatible() {
         }
     ));
     assert_eq!(serde_json::to_string(&event).unwrap(), legacy);
-    let legacy = r#"{"seq":0,"op":"candidates","local":["192.168.1.2:4000"]}"#;
+    let legacy = r#"{"seq":0,"op":"candidates","local":["192.0.2.2:4000"]}"#;
     let request = serde_json::from_str::<Request>(legacy).unwrap();
     assert!(
         matches!(&request.call, fesen_proto::Call::Candidates { extra, .. } if extra.is_empty())
     );
     assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
-    let legacy = r#"{"kind":"punch","peer":"peer","candidates":["192.168.1.2:4000"]}"#;
+    let legacy = r#"{"kind":"punch","peer":"peer","candidates":["192.0.2.2:4000"]}"#;
     let event = serde_json::from_str::<Event>(legacy).unwrap();
     assert!(matches!(&event, Event::Punch { ipv6, .. } if ipv6.is_empty()));
     assert_eq!(serde_json::to_string(&event).unwrap(), legacy);

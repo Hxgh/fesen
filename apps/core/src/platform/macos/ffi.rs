@@ -26,7 +26,7 @@ pub fn publisher_dir() -> io::Result<PathBuf> {
 }
 
 struct Publisher {
-    host: Arc<Apple>,
+    handle: tokio::runtime::Handle,
     core: Arc<Core>,
 }
 
@@ -53,9 +53,9 @@ fn serve_publisher() -> io::Result<()> {
     let result = runtime.block_on(async {
         let endpoint = ipc::Endpoint::bind(&dir).await?;
         let host = Arc::new(Apple::new(None));
-        let core = Core::new(dir, host.clone(), true)?;
+        let core = Core::new(dir, host, true)?;
         *PUBLISHER.lock().unwrap() = Some(Publisher {
-            host,
+            handle: tokio::runtime::Handle::current(),
             core: core.clone(),
         });
         if STOP_PUBLISHER.load(Ordering::Acquire) {
@@ -75,9 +75,15 @@ pub extern "C" fn ph_publisher_run() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ph_publisher_changed() {
-    let host = PUBLISHER.lock().unwrap().as_ref().map(|p| p.host.clone());
-    if let Some(host) = host {
-        host.physical_event.fetch_add(1, Ordering::Release);
+    let target = PUBLISHER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|p| (p.handle.clone(), p.core.clone()));
+    if let Some((handle, core)) = target {
+        handle.spawn(async move {
+            core.check_network().await;
+        });
     }
 }
 
@@ -210,7 +216,10 @@ pub unsafe extern "C" fn ph_core_packet(engine: *mut Engine, bytes: *const u8, l
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ph_core_changed(engine: *mut Engine) {
     if let Some(e) = unsafe { engine.as_ref() } {
-        e.host.physical_event.fetch_add(1, Ordering::Release);
+        let core = e.core.clone();
+        e.runtime.spawn(async move {
+            core.check_network().await;
+        });
     }
 }
 

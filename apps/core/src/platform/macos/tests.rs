@@ -60,18 +60,30 @@ fn sysctl_route_snapshot_matches_live_macos_network() {
     expected_routes.sort_unstable_by_key(|r| (r.cidr.ip, r.cidr.prefix, r.metric, r.index));
     expected_routes.dedup();
     expected_identity.sort_unstable();
+    expected_identity.dedup();
 
-    let expected_marker = if !expected_identity.is_empty() && !net.addresses.is_empty() {
-        format!("{expected_identity:?}/0")
-    } else {
-        String::new()
-    };
     eprintln!(
-        "sysctl_route_snapshot elapsed={elapsed:?}, routes={} (netstat={})",
+        "sysctl_route_snapshot elapsed={elapsed:?}, marker={}, routes={} (netstat={})",
+        net.marker,
         net.routes.len(),
         expected_routes.len()
     );
-    assert_eq!(net.marker, expected_marker);
+    if !expected_identity.is_empty() && !net.addresses.is_empty() {
+        let prefix = format!("{expected_identity:?}/");
+        let suffix = net
+            .marker
+            .strip_prefix(&prefix)
+            .expect("marker should start with gateway identity");
+        assert!(
+            suffix.starts_with('[') && suffix.ends_with(']'),
+            "marker MAC suffix should be a deterministic list, got: {}",
+            net.marker
+        );
+        let second = Apple::new(None).network().unwrap();
+        assert!(net.same_underlay(&second));
+    } else {
+        assert!(net.marker.is_empty());
+    }
     assert_eq!(net.routes, expected_routes);
     assert!(
         elapsed < Duration::from_millis(50),

@@ -513,7 +513,7 @@ mod tests {
         let mut network = Network {
             routes: vec![
                 Underlay {
-                    cidr: "10.1.0.0/24".parse().unwrap(),
+                    cidr: "198.51.100.0/24".parse().unwrap(),
                     index: 1,
                     metric: 0,
                 },
@@ -526,14 +526,14 @@ mod tests {
             ..Network::default()
         };
         let offers = vec![
-            offer("a", "10.1.0.9,10.2.0.5", "80"),
-            offer("b", "10.2.0.5", "81"),
+            offer("a", "198.51.100.9,203.0.113.5", "80"),
+            offer("b", "203.0.113.5", "81"),
         ];
         let labels = [Label {
             service: "a".into(),
             remark: "备注".into(),
             alias: Some("app.fesen".into()),
-            ip: Some("10.1.0.9".parse().unwrap()),
+            ip: Some("198.51.100.9".parse().unwrap()),
         }];
         let mut routes = Routes::build(
             &Routes::default(),
@@ -551,19 +551,19 @@ mod tests {
         assert!(!routes.ready_for(&offers[..1]));
         assert!(!routes.cleared().ready_for(&offers));
         assert!(matches!(
-            routes.destination("10.1.0.9:80".parse().unwrap()),
+            routes.destination("198.51.100.9:80".parse().unwrap()),
             Destination::Local
         ));
         assert!(
-            matches!(routes.destination("10.2.0.5:81".parse().unwrap()), Destination::Peer { owner, .. } if owner == "b")
+            matches!(routes.destination("203.0.113.5:81".parse().unwrap()), Destination::Peer { owner, .. } if owner == "b")
         );
         assert!(matches!(
-            routes.destination("10.2.0.5:82".parse().unwrap()),
+            routes.destination("203.0.113.5:82".parse().unwrap()),
             Destination::Local
         ));
         let alias = routes.aliases["app.fesen"];
         assert!(
-            matches!(routes.destination(SocketAddrV4::new(alias,80)), Destination::Peer { target, .. } if target.to_string() == "10.1.0.9:80")
+            matches!(routes.destination(SocketAddrV4::new(alias,80)), Destination::Peer { target, .. } if target.to_string() == "198.51.100.9:80")
         );
         assert!(matches!(
             routes.destination(SocketAddrV4::new(alias, 81)),
@@ -574,7 +574,7 @@ mod tests {
                 .tun
                 .routes
                 .iter()
-                .all(|r| r.prefix != 0 && !r.range().contains("10.1.0.9".parse().unwrap()))
+                .all(|r| r.prefix != 0 && !r.range().contains("198.51.100.9".parse().unwrap()))
         );
         network.routes.push(Underlay {
             cidr: "198.18.0.0/31".parse().unwrap(),
@@ -723,7 +723,7 @@ mod tests {
             "4.0.0.0/6",
             "2.0.0.0/7",
             "198.0.0.0/9",
-            "192.168.31.0/24",
+            "192.0.2.0/24",
         ] {
             network.routes.push(Underlay {
                 cidr: cidr.parse().unwrap(),
@@ -753,7 +753,7 @@ mod tests {
             service: Publication {
                 id: "00000000000000000000000000000011".into(),
                 name: "ssh".into(),
-                rules: Rules::parse("192.168.31.20", "22").unwrap(),
+                rules: Rules::parse("192.0.2.20", "22").unwrap(),
                 http: false,
                 kind: None,
                 host_os: None,
@@ -774,7 +774,7 @@ mod tests {
             routes.access_ip("203.0.113.10".parse().unwrap()),
             "203.0.113.10".parse::<Ipv4Addr>().unwrap()
         );
-        let mapped = routes.access_ip("192.168.31.20".parse().unwrap());
+        let mapped = routes.access_ip("192.0.2.20".parse().unwrap());
         assert!(VIRTUAL.contains(mapped));
     }
 }
