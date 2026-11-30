@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ -f "$root/.env.local" ]]; then
-  while IFS='=' read -r k v; do
+  while IFS='=' read -r k v || [[ -n "$k" ]]; do
     [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     v="${v%$'\r'}"
     v="${v%\"}"; v="${v#\"}"

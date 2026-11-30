@@ -535,3 +535,190 @@ async fn revoked_device_rotates_cert_on_password_relogin_and_can_be_removed_from
     bob.wait_stopped().await;
     web.abort();
 }
+
+#[tokio::test]
+async fn revoked_admin_device_loses_admin_api_access_and_disable_uses_unauthorized() {
+    let dir = tempfile::tempdir().unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", http.local_addr().unwrap());
+    let db = store::db(&dir.path().join("db")).unwrap();
+    let admin_hash = store::password_hash(PASSWORD).unwrap();
+    store::create(&db, "admin", &admin_hash, true).unwrap();
+    store::create(&db, "bob", &admin_hash, false).unwrap();
+    let app = App::new(db, origin(&base).unwrap(), 0, None).unwrap();
+    let app_ref = app.clone();
+    let web = tokio::spawn(async move {
+        axum::serve(
+            http,
+            router(app).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let client = Client::new();
+    let login_res = client
+        .post(format!("{base}admin/login"))
+        .header("X-Fesen-Admin", "1")
+        .json(&json!({"username": "admin", "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Admin device logs in and obtains an embedded admin session.
+    let admin_dev = Core::new(
+        dir.path().join("admin-dev"),
+        Adapter::with_device(
+            "admin-laptop",
+            Ipv4Addr::new(198, 51, 100, 31),
+            None,
+            DeviceOs::Macos,
+            "admin-hw-id",
+        ),
+        false,
+    )
+    .unwrap();
+    admin_dev
+        .execute(Command::Join {
+            address: base.clone(),
+        })
+        .await
+        .unwrap();
+    let admin_status = admin_dev
+        .execute(Command::Login {
+            username: "admin".into(),
+            password: PASSWORD.into(),
+            label: "admin-laptop".into(),
+        })
+        .await
+        .unwrap();
+    let admin_dev_id = admin_status.device_id.clone().expect("admin device id");
+    eventually(|| admin_dev.status().online && admin_dev.status().admin_ready).await;
+    assert!(admin_dev.execute(Command::AdminSession).await.is_ok());
+
+    // Capture a second direct admin device token from the store to prove server-side revocation enforcement.
+    let raw_tok = store::secret();
+    store::admin_device_token(&app_ref.inner.lock().unwrap().db, "admin", &admin_dev_id, &raw_tok)
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}admin/session"))
+            .header(header::COOKIE, format!("fesen_admin={raw_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Revoke the admin device via web cookie -> both live client and raw device admin token lose access immediately.
+    assert_eq!(
+        client
+            .post(format!("{base}admin/action"))
+            .header("X-Fesen-Admin", "1")
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"op": "revoke", "device": admin_dev_id}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}admin/session"))
+            .header(header::COOKIE, format!("fesen_admin={raw_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    eventually(|| admin_dev.status().member.is_none() && !admin_dev.status().admin_ready).await;
+    assert!(matches!(
+        admin_dev.execute(Command::AdminSession).await,
+        Err(Code::Unauthorized)
+    ));
+
+    // Member disable sends Unauthorized (not DeviceRevoked) and preserves the device certificate identity.
+    let bob = Core::new(
+        dir.path().join("bob"),
+        Adapter::with_device(
+            "bob-desk",
+            Ipv4Addr::new(198, 51, 100, 32),
+            None,
+            DeviceOs::Macos,
+            "bob-hw-id",
+        ),
+        false,
+    )
+    .unwrap();
+    bob.execute(Command::Join {
+        address: base.clone(),
+    })
+    .await
+    .unwrap();
+    let bob_s1 = bob
+        .execute(Command::Login {
+            username: "bob".into(),
+            password: PASSWORD.into(),
+            label: "bob-desk".into(),
+        })
+        .await
+        .unwrap();
+    let bob_id = bob_s1.device_id.clone().expect("bob device id");
+    eventually(|| bob.status().online).await;
+
+    assert_eq!(
+        client
+            .post(format!("{base}admin/action"))
+            .header("X-Fesen-Admin", "1")
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"op": "enable", "username": "bob", "enabled": false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    eventually(|| bob.status().member.is_none() && bob.status().error == Some(Code::Unauthorized))
+        .await;
+
+    // Re-enable bob: logging back in keeps the exact same device_id (cert was NOT deleted).
+    assert_eq!(
+        client
+            .post(format!("{base}admin/action"))
+            .header("X-Fesen-Admin", "1")
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"op": "enable", "username": "bob", "enabled": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let bob_s2 = bob
+        .execute(Command::Login {
+            username: "bob".into(),
+            password: PASSWORD.into(),
+            label: "bob-desk".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(bob_s2.device_id.as_deref(), Some(bob_id.as_str()));
+
+    admin_dev.stop();
+    bob.stop();
+    admin_dev.wait_stopped().await;
+    bob.wait_stopped().await;
+    web.abort();
+}

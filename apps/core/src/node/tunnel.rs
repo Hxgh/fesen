@@ -66,11 +66,7 @@ impl Core {
         }
     }
 
-    fn grant(
-        &self,
-        link: &Arc<Link>,
-        request: &Open,
-    ) -> Result<(CancellationToken, String), Code> {
+    fn grant(&self, link: &Arc<Link>, request: &Open) -> Result<CancellationToken, Code> {
         let state = self.state.lock().unwrap();
         if !Self::is_link(&state, link)
             || !state.network.known()
@@ -89,7 +85,7 @@ impl Core {
         {
             return Err(Code::Unauthorized);
         }
-        Ok((share.cancel.clone(), share.publication.name.clone()))
+        Ok(share.cancel.clone())
     }
 
     async fn serve_stream(
@@ -109,7 +105,7 @@ impl Core {
             _ = link.direct.cancel.cancelled() => None,
             result = async {
                 let request = timeout(Duration::from_secs(4), direct::frame_in::<Open>(&mut rx)).await.ok()?.ok()?;
-                let (share, share_name) = match self.grant(link, &request) {
+                let share = match self.grant(link, &request) {
                     Ok(v) => v,
                     Err(e) => {
                         self.log.record("WARN", "share", &format!("denied target={} err={e:?}", request.target));
@@ -127,7 +123,6 @@ impl Core {
                     .membership
                     .id_for(&peer.certificate)
                     .unwrap_or_default();
-                let _ = share_name;
                 let mut flow = self.traffic.register(FlowSpec {
                     kind: if is_local_target {
                         FlowKind::InboundLocal
@@ -149,11 +144,10 @@ impl Core {
                     }
                     result = async {
                         match platform::tcp(&*self.platform, request.target).await {
-                            Ok(tcp) => {
+                            Ok(mut tcp) => {
                                 direct::frame_out(&mut tx, &Option::<Code>::None).await.ok()?;
-                                let mut peer_io = tokio::io::join(&mut rx, &mut tx);
-                                let mut counted_tcp = flow.wrap(tcp);
-                                let _ = copy_bidirectional_with_sizes(&mut peer_io, &mut counted_tcp, COPY_BUF, COPY_BUF).await;
+                                let mut counted_peer = flow.wrap(tokio::io::join(&mut rx, &mut tx));
+                                let _ = copy_bidirectional_with_sizes(&mut counted_peer, &mut tcp, COPY_BUF, COPY_BUF).await;
                             }
                             Err(e) => {
                                 flow.close_error(&format!("{e:?}"), |id| self.peer_label(id));

@@ -48,7 +48,7 @@ if [[ -f .env.local ]]; then
   fi
 fi
 if [[ -f .env.local && ${#files[@]} -gt 0 ]]; then
-  while IFS='=' read -r k v; do
+  while IFS='=' read -r k v || [[ -n "$k" ]]; do
     [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     v="${v%$'\r'}"; v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
     [[ ${#v} -lt 5 ]] && continue

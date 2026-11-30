@@ -61,13 +61,35 @@ jobs:
           pnpm -C apps/desk build
 
   desk-macos-unit:
-    name: Client Native Unit Tests
+    name: Client Native Checks (macOS)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desk/src-tauri -> target
+      - name: Clippy Tauri crate
+        run: cargo clippy --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib -- -D warnings
       - name: Test Tauri crate
         run: cargo test --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib
+
+  desk-windows-check:
+    name: Client Native Checks (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desk/src-tauri -> target
+      - name: Clippy core (Windows)
+        run: cargo clippy --locked -p fesen-core --lib -- -D warnings
+      - name: Clippy Tauri crate (Windows)
+        run: cargo clippy --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib -- -D warnings

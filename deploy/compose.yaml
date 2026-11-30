@@ -16,6 +16,7 @@ services:
       FESEN_STUN: ${FESEN_STUN:-}
       FESEN_ADMIN_USER: ${FESEN_ADMIN_USER:-}
       FESEN_ADMIN_PASSWORD: ${FESEN_ADMIN_PASSWORD:-}
+      FESEN_ADMIN_PASSWORD_FILE: ${FESEN_ADMIN_PASSWORD_FILE:-}
     volumes:
       - state:/state
     logging:
@@ -25,6 +26,8 @@ services:
         max-file: "2"
   https:
     image: caddy:2-alpine
+    depends_on:
+      - server
     init: true
     restart: unless-stopped
     environment:

@@ -107,4 +107,3 @@ dialog:focus { outline: none; }
   font-variant-numeric: tabular-nums;
 }
 .icon { flex: none; width: var(--ico-md); height: var(--ico-md); }
-.spin { animation: fesen-spin 700ms linear infinite; }

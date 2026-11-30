@@ -320,8 +320,12 @@ async fn action(
             let mut g = app.inner.lock().unwrap();
             gate(&g, &headers)?;
             store::change_user(&mut g.db, &username, None, Some(!enabled))?;
-            g.remove_member(&username);
-            true
+            if !enabled {
+                g.remove_member(&username);
+                true
+            } else {
+                false
+            }
         }
         Action::ChangePassword { current, password } => {
             let actor = gate(&app.inner.lock().unwrap(), &headers)?;

@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { onBackButtonPress } from "@tauri-apps/api/app";
 import { failure, t } from "../i18n";
 import { icon, setIconButton } from "../../../../packages/ui/icons.js";
 
@@ -101,11 +100,6 @@ export function showSiteDialog(
   address.title = original;
   dialog.showModal();
   dialog.focus();
-  if (/Android/i.test(navigator.userAgent)) {
-    const handler = onBackButtonPress(() => { if (dialog.open) dialog.close(); });
-    dialog.addEventListener("close", () => { void handler.then((h) => h.unregister()).catch(() => {}); }, { once: true });
-    void handler.catch(() => {});
-  }
   async function load() {
     stop();
     const id = ++sequence;

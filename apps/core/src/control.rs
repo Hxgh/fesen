@@ -313,6 +313,12 @@ impl Worker {
         let mut expiry = Instant::now() + LEASE;
         let mut host = link.direct.candidates(core.network().addresses);
         let mut local_ipv6 = link.direct.candidates6();
+        let initial_platform_v6: Vec<_> = core
+            .platform
+            .ipv6_addresses()
+            .into_iter()
+            .filter(|ip| (ip.octets()[0] & 0xe0) == 0x20)
+            .collect();
         let mut last_wall = SystemTime::now();
         let mut last_view_wall = SystemTime::now();
         let mut candidate_ticks: u8 = 0;
@@ -433,10 +439,15 @@ impl Worker {
                         if candidate_ticks >= 6 {
                             candidate_ticks = 0;
                             let next_host = link.direct.candidates(core.network().addresses);
-                            let platform_v6 = core.platform.ipv6_addresses();
+                            let platform_v6: Vec<_> = core
+                                .platform
+                                .ipv6_addresses()
+                                .into_iter()
+                                .filter(|ip| (ip.octets()[0] & 0xe0) == 0x20)
+                                .collect();
                             let next_v6 = if link.direct.has_ipv6() {
                                 link.direct.refresh_ipv6(platform_v6)
-                            } else if !platform_v6.is_empty() {
+                            } else if !platform_v6.is_empty() && platform_v6 != initial_platform_v6 {
                                 core.log.record("INFO", "ctl", "ipv6 candidates appeared; reconnecting direct");
                                 return Err(Code::NotConnected);
                             } else {

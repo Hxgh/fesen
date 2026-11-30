@@ -58,3 +58,19 @@ pub async fn install_apk<R: Runtime>(
             _ => "update_failed".to_owned(),
         })
 }
+
+pub async fn set_theme<R: Runtime>(app: &tauri::AppHandle<R>, mode: &str) -> Result<(), String> {
+    app.state::<PluginHandle<R>>()
+        .run_mobile_plugin_async::<Value>("setTheme", json!({ "mode": mode }))
+        .await
+        .map(|_| ())
+        .map_err(|_| "internal".to_owned())
+}
+
+pub async fn move_to_back<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
+    app.state::<PluginHandle<R>>()
+        .run_mobile_plugin_async::<Value>("moveToBack", json!({}))
+        .await
+        .map(|_| ())
+        .map_err(|_| "internal".to_owned())
+}

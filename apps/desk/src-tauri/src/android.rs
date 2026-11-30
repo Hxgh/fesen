@@ -1,9 +1,38 @@
+use fesen_core::platform::android::Engine;
 use jni::{
     JNIEnv,
     objects::{JObject, JString},
     sys::{jboolean, jlong, jstring},
 };
-use fesen_core::platform::android::Engine;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicI64, Ordering},
+    },
+};
+
+fn engines() -> &'static Mutex<HashMap<jlong, Arc<Engine>>> {
+    static ENGINES: OnceLock<Mutex<HashMap<jlong, Arc<Engine>>>> = OnceLock::new();
+    ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_handle() -> jlong {
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn get_engine(handle: jlong) -> Option<Arc<Engine>> {
+    if handle == 0 {
+        return None;
+    }
+    engines().lock().unwrap().get(&handle).cloned()
+}
 
 #[unsafe(no_mangle)]
 extern "system" fn Java_io_fesen_bridge_FesenTile_nativeCanResume(
@@ -24,7 +53,12 @@ extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeStart(
     object: JObject<'_>,
     path: JString<'_>,
 ) -> jlong {
-    Engine::start(env, object, path).map_or(0, |engine| Box::into_raw(engine) as jlong)
+    let Some(engine) = Engine::start(env, object, path) else {
+        return 0;
+    };
+    let handle = next_handle();
+    engines().lock().unwrap().insert(handle, engine);
+    handle
 }
 
 #[unsafe(no_mangle)]
@@ -34,8 +68,10 @@ extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeRequest(
     engine: jlong,
     body: JString<'_>,
 ) -> jstring {
-    let Some(engine) = (unsafe { (engine as *const Engine).as_ref() }) else {
-        return std::ptr::null_mut();
+    let Some(engine) = get_engine(engine) else {
+        return env
+            .new_string(r#"{"error":"not_connected"}"#)
+            .map_or(std::ptr::null_mut(), |s| s.into_raw());
     };
     let Ok(data) = env.get_string(&body) else {
         return std::ptr::null_mut();
@@ -52,7 +88,7 @@ extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeHalt(
     _object: JObject<'_>,
     engine: jlong,
 ) {
-    if let Some(engine) = unsafe { (engine as *const Engine).as_ref() } {
+    if let Some(engine) = get_engine(engine) {
         engine.halt();
     }
 }
@@ -63,8 +99,8 @@ extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeRunning(
     _object: JObject<'_>,
     engine: jlong,
 ) -> jboolean {
-    unsafe { (engine as *const Engine).as_ref() }
-        .is_some_and(Engine::running)
+    get_engine(engine)
+        .is_some_and(|engine| engine.running())
         .into()
 }
 
@@ -74,7 +110,12 @@ extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeDrop(
     _object: JObject<'_>,
     engine: jlong,
 ) {
-    if engine != 0 {
-        unsafe { Box::from_raw(engine as *mut Engine) }.shutdown();
+    if engine == 0 {
+        return;
+    }
+    let removed = engines().lock().unwrap().remove(&engine);
+    if let Some(engine) = removed {
+        engine.halt();
+        drop(engine);
     }
 }

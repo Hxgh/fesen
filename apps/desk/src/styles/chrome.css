@@ -152,17 +152,6 @@ body {
     width: min(calc(100% - 48px), 840px);
   }
 }
-#editor[open] {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-#editor > form {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  flex: 1;
-}
 #settings-dialog {
   width: min(calc(100% - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)), var(--settings-w));
   max-height: min(500px, calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)));
@@ -171,19 +160,9 @@ body {
   width: min(calc(100% - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)), 440px);
   max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
 }
-#update-dialog[open] {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
 #diag-dialog {
   width: min(calc(100% - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)), 740px);
   max-height: calc(100dvh - 28px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
-}
-#diag-dialog[open] {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
 }
 
 .update-trigger {
@@ -272,4 +251,4 @@ body {
 .error-log-btn:hover {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
-.routing-note { margin-top: 12px; color: var(--muted); font-size: 12px; }
+.routing-note { margin-top: 12px; color: var(--muted); font-size: var(--fs-sm); }

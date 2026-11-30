@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [[ -f .env.local ]]; then
-  while IFS='=' read -r k v; do
+  while IFS='=' read -r k v || [[ -n "$k" ]]; do
     [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     v="${v%$'\r'}"
     v="${v%\"}"; v="${v#\"}"
@@ -43,7 +43,7 @@ COPYFILE_DISABLE=1 tar -cf - Cargo.toml Cargo.lock .cargo packages apps/core app
       apt-get -qq update
       DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install \
         iproute2 python3-gi gir1.2-webkit2-4.1 xvfb xauth fonts-wqy-microhei dbus-daemon >/dev/null
-      install -d -m 0700 -o 65534 -g 65534 /tmp/ph-web-home
+      install -d -m 0700 -o 65534 -g 65534 /tmp/fesen-web-home
       # Only the browser UID uses table 176. It cannot fall back to the publisher network.
       for family in -4 -6; do
         ip "$family" route add unreachable default table 176

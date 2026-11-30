@@ -2,6 +2,10 @@ import { icon } from "./icons.js";
 
 let active = null;
 
+export function isPopoverOpen() {
+  return active !== null;
+}
+
 export function closePopoverMenu() {
   if (!active) return;
   active.cleanup();
@@ -60,15 +64,27 @@ export function openPopoverMenu(anchor, entries) {
 
   document.body.append(menu);
   const rect = anchor.getBoundingClientRect();
+  const margin = 12;
+  const gap = 6;
   const mw = menu.offsetWidth;
   const mh = menu.offsetHeight;
-  const left = Math.max(12, Math.min(rect.right - mw, window.innerWidth - mw - 12));
-  const flipUp = rect.bottom + mh + 12 > window.innerHeight && rect.top - mh - 12 >= 0;
-  const top = flipUp ? rect.top - mh - 6 : rect.bottom + 6;
+  const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
+  const spaceAbove = rect.top - gap - margin;
+  const flipUp = mh > spaceBelow && spaceAbove > spaceBelow;
+  const maxHeight = Math.max(88, Math.floor(flipUp ? spaceAbove : spaceBelow));
+  const clampedH = Math.min(mh, maxHeight);
+  const left = Math.max(margin, Math.min(rect.right - mw, window.innerWidth - mw - margin));
+  const top = flipUp
+    ? Math.max(margin, rect.top - clampedH - gap)
+    : Math.min(rect.bottom + gap, Math.max(margin, window.innerHeight - clampedH - margin));
   menu.style.left = `${Math.round(left)}px`;
   menu.style.top = `${Math.round(top)}px`;
+  menu.style.maxHeight = `${maxHeight}px`;
   menu.setAttribute("data-origin", flipUp ? "bottom" : "top");
   anchor.setAttribute("aria-expanded", "true");
+  if (buttons.length && anchor.matches(":focus-visible")) {
+    buttons[0].focus({ preventScroll: true });
+  }
 
   const onPointerDown = (event) => {
     const target = event.target;
@@ -80,6 +96,10 @@ export function openPopoverMenu(anchor, entries) {
       event.preventDefault();
       closePopoverMenu();
       anchor.focus();
+      return;
+    }
+    if (event.key === "Tab") {
+      closePopoverMenu();
       return;
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {

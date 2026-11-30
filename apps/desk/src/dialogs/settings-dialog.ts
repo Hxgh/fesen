@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { failure, i18n, isZh, t } from "../i18n";
+import { failure, i18n, t } from "../i18n";
 import { osBadge } from "../../../../packages/ui/icons.js";
 import { groupByHost, singleIp } from "../../../../packages/ui/host-card.js";
 import { createGeneralSettingsItems, createSettingsItem, openSettingsModal } from "../../../../packages/ui/settings.js";
@@ -9,6 +9,7 @@ import { endpoint } from "../model/net";
 import type { DeviceProfile, Share } from "../model/types";
 import { button, el, field, notify, str, submit, tool } from "../ui/dom";
 import { currentWinSize, getCloseBehavior, isWinSizeDefault, resetDesktopWindowSize, syncCloseBehavior } from "../ui/window";
+import { refreshDiagI18n } from "./diag-dialog";
 import { refreshSiteDialogI18n } from "./site-dialog";
 import { buildSettingsUpdateControl } from "./update-dialog";
 
@@ -124,20 +125,24 @@ export function openSettings() {
   let currentBehavior = getCloseBehavior();
   let saveError = false;
   let prefAutoStart: boolean | null = null;
+  let autoStartGen = 0;
   let autoStartError = false;
-  let prefAutoConnect = state.status?.auto_connect ?? true;
-  let prefAutoShare = state.status?.auto_share ?? true;
-  let prefCloudBackup = state.status?.cloud_backup ?? true;
-  const loggedIn = !!state.status?.member;
+  let pendingAutoConnect: boolean | null = null;
+  let pendingAutoShare: boolean | null = null;
+  let pendingCloudBackup: boolean | null = null;
 
   if (desktop) {
+    const loadGen = autoStartGen;
     void invoke<boolean>("auto_start_setting", { enabled: null })
       .then((val) => {
+        if (loadGen !== autoStartGen) return;
         prefAutoStart = val;
         if (settingsDialog.open) redrawSettingsFooter?.();
       })
       .catch(() => {
+        if (loadGen !== autoStartGen) return;
         prefAutoStart = false;
+        if (settingsDialog.open) redrawSettingsFooter?.();
       });
   }
 
@@ -148,11 +153,16 @@ export function openSettings() {
     i18n,
     onLocaleChange: () => {
       refreshSiteDialogI18n();
+      refreshDiagI18n();
       syncBrand();
       render(true);
     },
     sections(redraw) {
       redrawSettingsFooter = redraw;
+      const loggedIn = !!state.status?.member;
+      const prefAutoConnect = pendingAutoConnect ?? state.status?.auto_connect ?? true;
+      const prefAutoShare = pendingAutoShare ?? state.status?.auto_share ?? true;
+      const prefCloudBackup = pendingCloudBackup ?? state.status?.cloud_backup ?? true;
       const generalItems = createGeneralSettingsItems({
         t: (k: string) => t(k as Parameters<typeof t>[0]),
         theme,
@@ -160,6 +170,7 @@ export function openSettings() {
         i18n,
         onLocaleChange: () => {
           refreshSiteDialogI18n();
+          refreshDiagI18n();
           syncBrand();
           render(true);
         },
@@ -167,26 +178,31 @@ export function openSettings() {
 
       if (desktop) {
         const autoStartSeg = el("div", "segmented");
-        const effectiveAutoStart = prefAutoStart ?? true;
+        const autoStartReady = prefAutoStart !== null;
         for (const [val, key] of [[true, "backup_on"], [false, "backup_off"]] as const) {
+          const active = autoStartReady && val === prefAutoStart;
           const btn = button(t(key), () => {
-            if (effectiveAutoStart === val) return;
-            const prev = effectiveAutoStart;
+            if (!autoStartReady || prefAutoStart === val) return;
+            const prev = prefAutoStart;
+            const gen = ++autoStartGen;
             prefAutoStart = val;
             autoStartError = false;
             redraw();
             void invoke<boolean>("auto_start_setting", { enabled: val })
               .then((saved) => {
+                if (gen !== autoStartGen) return;
                 prefAutoStart = saved;
                 if (settingsDialog.open) redraw();
               })
               .catch(() => {
+                if (gen !== autoStartGen) return;
                 prefAutoStart = prev;
                 autoStartError = true;
                 if (settingsDialog.open) redraw();
               });
-          }, val === effectiveAutoStart ? "active" : "");
-          btn.setAttribute("aria-pressed", String(val === effectiveAutoStart));
+          }, active ? "active" : "");
+          btn.disabled = !autoStartReady;
+          btn.setAttribute("aria-pressed", String(active));
           autoStartSeg.append(btn);
         }
         generalItems.push(createSettingsItem({
@@ -291,13 +307,12 @@ export function openSettings() {
         for (const [val, key] of [[true, "connect_auto"], [false, "connect_manual"]] as const) {
           const btn = button(t(key), () => {
             if (prefAutoConnect === val) return;
-            const prev = prefAutoConnect;
-            prefAutoConnect = val;
+            pendingAutoConnect = val;
             redraw();
             void request({ op: "set_preferences", auto_connect: val }, false)
-              .then((next) => { state.status = next; render(); })
+              .then((next) => { pendingAutoConnect = null; state.status = next; render(); if (settingsDialog.open) redraw(); })
               .catch(() => {
-                prefAutoConnect = prev;
+                pendingAutoConnect = null;
                 if (settingsDialog.open) redraw();
               });
           }, val === prefAutoConnect ? "active" : "");
@@ -310,13 +325,12 @@ export function openSettings() {
         for (const [val, key] of [[true, "restore_same_net"], [false, "restore_off"]] as const) {
           const btn = button(t(key), () => {
             if (prefAutoShare === val) return;
-            const prev = prefAutoShare;
-            prefAutoShare = val;
+            pendingAutoShare = val;
             redraw();
             void request({ op: "set_preferences", auto_share: val }, false)
-              .then((next) => { state.status = next; render(); })
+              .then((next) => { pendingAutoShare = null; state.status = next; render(); if (settingsDialog.open) redraw(); })
               .catch(() => {
-                prefAutoShare = prev;
+                pendingAutoShare = null;
                 if (settingsDialog.open) redraw();
               });
           }, val === prefAutoShare ? "active" : "");
@@ -329,13 +343,12 @@ export function openSettings() {
         for (const [val, key] of [[true, "backup_on"], [false, "backup_off"]] as const) {
           const btn = button(t(key), () => {
             if (prefCloudBackup === val) return;
-            const prev = prefCloudBackup;
-            prefCloudBackup = val;
+            pendingCloudBackup = val;
             redraw();
             void request({ op: "set_preferences", cloud_backup: val }, false)
-              .then((next) => { state.status = next; render(); })
+              .then((next) => { pendingCloudBackup = null; state.status = next; render(); if (settingsDialog.open) redraw(); })
               .catch(() => {
-                prefCloudBackup = prev;
+                pendingCloudBackup = null;
                 if (settingsDialog.open) redraw();
               });
           }, val === prefCloudBackup ? "active" : "");
@@ -347,9 +360,9 @@ export function openSettings() {
         const profiles = visibleBackupProfiles();
         if (state.status.member && profiles.length) {
           const first = profiles[0]!;
-          const counts = isZh()
-            ? `${first.shares.length} 项共享 · ${first.forwards.length} 项本地转发`
-            : `${first.shares.length} shares · ${first.forwards.length} forwards`;
+          const counts = t("backup_summary")
+            .replace("{shares}", String(first.shares.length))
+            .replace("{forwards}", String(first.forwards.length));
           connItems.push(createSettingsItem({
             title: t("rule_backups_title"),
             sub: counts,

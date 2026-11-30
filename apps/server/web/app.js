@@ -21,7 +21,8 @@ const brandBadge = byId("brand-badge");
 const editor = byId("editor");
 const settingsDialog = byId("settings-dialog");
 
-editor.addEventListener("click", (e) => { if (e.target === editor) editor.close(); });
+editor.addEventListener("click", (e) => { if (e.target === editor && !editor.dataset.busy) editor.close(); });
+editor.addEventListener("cancel", (e) => { if (editor.dataset.busy) e.preventDefault(); });
 settingsDialog.addEventListener("click", (e) => { if (e.target === settingsDialog) settingsDialog.close(); });
 
 let signedIn = false;
@@ -69,6 +70,7 @@ const admin = createAdminWorkspace({
 function openSettings() {
   const data = admin.getData();
   const hasAccount = signedIn && !!data;
+  let logoutErr = "";
   openSettingsModal(settingsDialog, {
     t,
     theme,
@@ -94,6 +96,7 @@ function openSettings() {
         out.textContent = t("logout");
         out.addEventListener("click", async () => {
           out.disabled = true;
+          logoutErr = "";
           try {
             await api("action", { op: "logout" });
             settingsDialog.close();
@@ -102,6 +105,9 @@ function openSettings() {
             admin.setData(null);
             topMark.setState("idle");
             render();
+          } catch (err) {
+            logoutErr = err instanceof Error ? err.message : failure(err);
+            if (settingsDialog.open) redraw();
           } finally {
             out.disabled = false;
           }
@@ -111,8 +117,9 @@ function openSettings() {
           label: t("account"),
           items: [createSettingsItem({
             title: t("account"),
-            sub: `${data.admin} · ${currentHost}`,
-            monoSub: true,
+            sub: logoutErr || `${data.admin} · ${currentHost}`,
+            monoSub: !logoutErr,
+            badSub: !!logoutErr,
             control: out,
           })],
         });

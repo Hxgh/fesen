@@ -122,7 +122,7 @@ export function openSettingsModal(dialog, opts) {
     for (const [secId, btn] of navButtons) {
       const selected = secId === id;
       btn.setAttribute("aria-selected", String(selected));
-      btn.setAttribute("aria-current", selected ? "page" : "false");
+      btn.tabIndex = selected ? 0 : -1;
     }
   }
 
@@ -189,17 +189,25 @@ export function openSettingsModal(dialog, opts) {
       const nav = el("nav", "tabs");
       nav.setAttribute("role", "tablist");
       nav.setAttribute("aria-label", t("settings"));
-      for (const sec of currentSections) {
+      const tabBtns = currentSections.map((sec, idx) => {
         const selected = sec.id === activeId;
         const btn = el("button", "", sec.label);
         btn.type = "button";
         btn.setAttribute("role", "tab");
         btn.setAttribute("aria-selected", String(selected));
-        btn.setAttribute("aria-current", selected ? "page" : "false");
+        btn.tabIndex = selected ? 0 : -1;
         btn.addEventListener("click", () => scrollToSection(sec.id));
+        btn.addEventListener("keydown", (event) => {
+          if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+          event.preventDefault();
+          const next = (idx + (event.key === "ArrowRight" ? 1 : currentSections.length - 1)) % currentSections.length;
+          scrollToSection(currentSections[next].id);
+          tabBtns[next]?.focus();
+        });
         navButtons.set(sec.id, btn);
-        nav.append(btn);
-      }
+        return btn;
+      });
+      nav.append(...tabBtns);
       dialog.append(el("div", "panel-bar settings-tabbar", nav));
     }
 

@@ -116,7 +116,8 @@ class FesenVpn : VpnService() {
     }
 
     private fun updateRunning(startFinished: Boolean = false) {
-        val active = !stopping && engine != 0L && nativeRunning(engine)
+        val currentEngine = engine
+        val active = !stopping && currentEngine != 0L && nativeRunning(currentEngine)
         display.post {
             if (stopping) return@post
             if (!startFinished && running == active && (!foreground || starting || active)) return@post

@@ -181,8 +181,8 @@ async fn browser(expectation: &'static str, url: String) {
                 expectation,
             ])
             .env("FESEN_LAB_TARGET_URL", url)
-            .env("HOME", "/tmp/ph-web-home")
-            .env("XDG_RUNTIME_DIR", "/tmp/ph-web-home")
+            .env("HOME", "/tmp/fesen-web-home")
+            .env("XDG_RUNTIME_DIR", "/tmp/fesen-web-home")
             .env("NO_AT_BRIDGE", "1")
             .env("LIBGL_ALWAYS_SOFTWARE", "1")
             .status()

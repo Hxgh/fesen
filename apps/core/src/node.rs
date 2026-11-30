@@ -481,11 +481,16 @@ impl Core {
             state.latest.clear();
             state.profile_synced = false;
             state.forward_states.clear();
+            state.admin_token = None;
+            if !keep_wanted {
+                state.is_admin = false;
+            }
             for (_, r) in state.sharing.drain() {
                 r.cancel.cancel();
             }
             state.link.take()
         };
+        crate::admin_client::clear_pool();
         if let Some(link) = link {
             link.direct.close();
         }
@@ -562,11 +567,13 @@ impl Core {
         state.latest.clear();
         state.profile_synced = false;
         state.forward_states.clear();
+        state.admin_token = None;
         for (_, r) in state.sharing.drain() {
             r.cancel.cancel();
         }
         if matches!(error, Some(Code::Unauthorized | Code::DeviceRevoked)) {
             state.wanted = false;
+            state.is_admin = false;
             if let Some(session) = state.local.session.take()
                 && error == Some(Code::DeviceRevoked)
             {
@@ -575,6 +582,7 @@ impl Core {
             let _ = state.local.save(&self.dir);
         }
         drop(state);
+        crate::admin_client::clear_pool();
         if let Some(e) = error {
             self.report(e);
         }
@@ -624,6 +632,7 @@ impl Core {
         if let Some(link) = link {
             link.direct.close();
         }
+        crate::admin_client::clear_pool();
         self.log.record(
             if was_sharing { "WARN" } else { "INFO" },
             "net",

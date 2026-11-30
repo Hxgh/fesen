@@ -98,6 +98,9 @@ impl Core {
                 self.touch_ui();
                 let (server, token) = {
                     let state = self.state.lock().unwrap();
+                    if state.local.session.is_none() {
+                        return Err(Code::Unauthorized);
+                    }
                     (
                         state.local.server.clone(),
                         state.admin_token.clone().ok_or(Code::Unauthorized)?,
@@ -125,6 +128,9 @@ impl Core {
                 self.touch_ui();
                 let (server, token) = {
                     let state = self.state.lock().unwrap();
+                    if state.local.session.is_none() {
+                        return Err(Code::Unauthorized);
+                    }
                     (
                         state.local.server.clone(),
                         state.admin_token.clone().ok_or(Code::Unauthorized)?,

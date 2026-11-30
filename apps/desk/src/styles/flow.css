@@ -281,6 +281,9 @@
 }
 .search-clear:hover { background: var(--soft); color: var(--ink); }
 .search-clear .icon { width: calc(var(--ico-sm) - 2px); height: calc(var(--ico-sm) - 2px); }
+@media (pointer: coarse) {
+  .search-clear { width: 34px; height: 34px; }
+}
 .flat-row-wrap { border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent); }
 .flat-row-wrap:first-child { border-top: 0; }
 .flat-row {

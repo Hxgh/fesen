@@ -143,9 +143,17 @@ final class AppleHost {
         } else {
             throw HostFailure.offline
         }
-        guard let session = manager.connection as? NETunnelProviderSession else { throw HostFailure.offline }
+        guard let session = manager.connection as? NETunnelProviderSession else {
+            self.manager = nil
+            throw HostFailure.offline
+        }
         if launch && [.invalid, .disconnected].contains(session.status) {
-            try session.startVPNTunnel()
+            do {
+                try session.startVPNTunnel()
+            } catch {
+                self.manager = nil
+                throw error
+            }
         }
         if launch {
             for _ in 0..<100 where [.connecting, .reasserting, .disconnecting, .disconnected].contains(session.status) {
@@ -153,15 +161,59 @@ final class AppleHost {
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
         }
-        guard session.status == .connected else { throw HostFailure.offline }
-        return try await withCheckedThrowingContinuation { continuation in
+        guard session.status == .connected else {
+            if session.status == .invalid { self.manager = nil }
+            throw HostFailure.offline
+        }
+        do {
+            return try await sendProviderMessageWithTimeout(session, request: request)
+        } catch {
+            if session.status == .invalid || !manager.isEnabled {
+                self.manager = nil
+            }
+            throw error
+        }
+    }
+
+    private final class OnceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
+    private func sendProviderMessageWithTimeout(
+        _ session: NETunnelProviderSession,
+        request: Data,
+        timeoutSeconds: TimeInterval = 25
+    ) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let gate = OnceGate()
+            let finish: @Sendable (Result<Data, Error>) -> Void = { result in
+                guard gate.claim() else { return }
+                continuation.resume(with: result)
+            }
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                timer.cancel()
+                finish(.failure(HostFailure.offline))
+            }
+            timer.resume()
             do {
                 try session.sendProviderMessage(request) { reply in
-                    if let reply { continuation.resume(returning: reply) }
-                    else { continuation.resume(throwing: HostFailure.offline) }
+                    timer.cancel()
+                    if let reply { finish(.success(reply)) }
+                    else { finish(.failure(HostFailure.offline)) }
                 }
             } catch {
-                continuation.resume(throwing: error)
+                timer.cancel()
+                finish(.failure(error))
             }
         }
     }

@@ -66,6 +66,7 @@ export function confirmRemoveHost(ip: string, cleanName: string, items: Share[])
 }
 
 export function editShare(share?: Share) {
+  state.message = "";
   const currentKind = share ? effectiveKind(share) : "tcp";
   const wasActive = !!share && isActiveShare(share.id, state.status);
   let republishChecked = wasActive && !!state.status?.online;
@@ -378,15 +379,23 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     draw();
 
     if (addedSingle.length && singleHost) {
+      const mySeq = probeSeq;
+      const myIp = ip;
       void request({ op: "probe_host", ip, ports: addedSingle }, true)
-        .then((reply) => { if (reply.host_probe) mergeProbeResults(reply.host_probe, true); })
+        .then((reply) => {
+          if (!dialogOpen || !editor.open || mySeq !== probeSeq || ipVal.trim() !== myIp) return;
+          if (reply.host_probe) mergeProbeResults(reply.host_probe, true);
+        })
         .catch(() => {
+          if (!dialogOpen || !editor.open || mySeq !== probeSeq || ipVal.trim() !== myIp) return;
           for (const port of addedSingle) {
             const entry = items.find((i) => i.port === port);
             if (entry) { entry.probing = false; entry.open = false; }
           }
         })
-        .finally(() => { if (dialogOpen && editor.open) draw(); });
+        .finally(() => {
+          if (dialogOpen && editor.open && mySeq === probeSeq && ipVal.trim() === myIp) draw();
+        });
     }
     return true;
   }
@@ -553,6 +562,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       disabled: probingAll,
     });
     portInput.addEventListener("input", () => {
+      const hadDraft = !!portDraft.trim();
       portDraft = portInput.value;
       if (localError) { localError = ""; alertBox.hidden = true; alertBox.textContent = ""; }
       if (/[,，\s]$/.test(portDraft)) {
@@ -564,6 +574,11 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
         }
         portDraft = "";
         portInput.value = "";
+      }
+      if (!manageMode && !items.length && hadDraft !== !!portDraft.trim()) {
+        keepPortFocus = true;
+        draw();
+        return;
       }
       updateSubmit();
     });

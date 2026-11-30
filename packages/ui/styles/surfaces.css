@@ -24,7 +24,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   color: var(--muted);
 }
 .signin-actions {
@@ -217,8 +217,7 @@ dialog::backdrop {
 }
 .segmented button:hover, .segmented label:hover { color: var(--ink); }
 .segmented button.active,
-.segmented button[aria-pressed="true"],
-.segmented input:checked + span {
+.segmented button[aria-pressed="true"] {
   background: var(--elevated);
   border-color: color-mix(in srgb, var(--ink) 10%, transparent);
   color: var(--ink);
@@ -232,6 +231,7 @@ dialog::backdrop {
   z-index: 40;
   min-width: 172px;
   max-width: min(240px, calc(100vw - 24px));
+  overflow-y: auto;
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -273,12 +273,12 @@ dialog::backdrop {
 .menu-check { width: 13px; height: 13px; margin-left: auto; color: var(--accent-ink); }
 .menu-sep { height: 1px; margin: 4px 6px; background: var(--line); }
 @media (pointer: coarse) {
-  .menu-item { height: 40px; font-size: 13.5px; }
+  .menu-item { height: 42px; font-size: var(--fs-md); }
 }
 
-.join-card details { font-size: 12.5px; color: var(--muted); }
+.join-card details { font-size: var(--fs-sm); color: var(--muted); }
 .join-card summary { cursor: pointer; user-select: none; margin-bottom: 8px; }
-.join-card .join-address { font: 12.5px/1.5 var(--mono); }
+.join-card .join-address { font: var(--fs-sm)/1.5 var(--mono); }
 
 /* Shared single-row topbar brand & tabs */
 .brand-badge {
@@ -304,10 +304,10 @@ dialog::backdrop {
   line-height: 1;
   white-space: nowrap;
 }
-.loading { padding-block: 44px; color: var(--muted); text-align: center; font-size: 13px; }
+.loading { padding-block: 44px; color: var(--muted); text-align: center; font-size: var(--fs-md); }
 .panel-feedback { margin-bottom: 12px; }
-.subject { color: var(--muted); font-size: 13px; font-family: var(--mono); overflow-wrap: anywhere; }
-.join-address { font: 12.5px/1.5 var(--mono); resize: vertical; }
+.subject { color: var(--muted); font-size: var(--fs-sm); font-family: var(--mono); overflow-wrap: anywhere; }
+.join-address { font: var(--fs-sm)/1.5 var(--mono); resize: vertical; }
 
 /* Shared entity card list & status dot */
 .list-card {

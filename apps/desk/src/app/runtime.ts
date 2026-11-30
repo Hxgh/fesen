@@ -1,22 +1,30 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { failure, isZh, t } from "../i18n";
+import { failure, t } from "../i18n";
 import { createTrigram } from "../../../../packages/ui/icons.js";
 import { createScale, createTheme } from "../../../../packages/ui/theme.js";
-import { mac, persistViewMode, state, toggleCollapsedKey } from "../model/state";
+import { desktop, mac, persistViewMode, state, toggleCollapsedKey } from "../model/state";
 import type { BrandState, Reply, Request, Status, ViewMode } from "../model/types";
 import { button, dialogHeader, el, notify } from "../ui/dom";
 import { openDiagnostics } from "../dialogs/diag-dialog";
 import { syncWindowControlsI18n, syncWindowsTheme } from "../ui/window";
 
+function syncPlatformTheme(mode: string) {
+  syncWindowsTheme(mode);
+  if (!desktop) {
+    void invoke("sync_android_theme", { mode }).catch(() => {});
+  }
+}
+
 const rawTheme = createTheme("fesen_theme");
+syncPlatformTheme(rawTheme.get());
 export const theme = {
   get: rawTheme.get,
   apply: rawTheme.apply,
   set(next: string) {
     rawTheme.set(next);
-    syncWindowsTheme(next);
+    syncPlatformTheme(next);
   },
 };
 export const scale = createScale("fesen_scale");
@@ -43,7 +51,10 @@ settingsDialog.addEventListener("click", (event) => {
   if (event.target === settingsDialog) settingsDialog.close();
 });
 editor.addEventListener("click", (event) => {
-  if (event.target === editor && !state.busy) editor.close();
+  if (event.target === editor && !state.busy && !editor.dataset.busy) editor.close();
+});
+editor.addEventListener("cancel", (event) => {
+  if (state.busy || editor.dataset.busy) event.preventDefault();
 });
 
 let renderHook: (force?: boolean) => void = () => {};
@@ -111,10 +122,10 @@ export function syncBrand(instant = false) {
   topMark.setState(bState, instant);
   const hostText = state.status?.member ? serverHost(state.status.server) : "";
   const statusTip = bState === "active"
-    ? (isZh() ? "已连接" : "Connected")
+    ? t("status_connected")
     : bState === "connecting"
-      ? (isZh() ? "连接中" : "Connecting")
-      : (isZh() ? "未连接" : "Disconnected");
+      ? t("status_connecting")
+      : t("status_disconnected");
   const tip = [name, statusTip, hostText].filter(Boolean).join(" · ");
   if (tip !== lastBrandTip) {
     lastBrandTip = tip;

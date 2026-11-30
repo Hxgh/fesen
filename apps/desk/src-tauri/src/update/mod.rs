@@ -188,6 +188,7 @@ struct Inner {
     cached: Option<CachedArtifact>,
     cancel_tx: Option<watch::Sender<bool>>,
     stop_mode: Option<StopMode>,
+    download_gen: u64,
 }
 
 impl Default for ManagerState {
@@ -205,6 +206,7 @@ impl ManagerState {
                 cached: None,
                 cancel_tx: None,
                 stop_mode: None,
+                download_gen: 0,
             }),
             op_lock: Mutex::new(()),
         }
@@ -246,8 +248,9 @@ impl ManagerState {
     }
 
     pub async fn cancel_download(&self, cache_dir: Option<&Path>) -> UpdateState {
-        let candidate = {
+        let (candidate, was_downloading) = {
             let mut guard = self.inner.lock().await;
+            let was_downloading = matches!(guard.state, UpdateState::Downloading { .. });
             guard.stop_mode = Some(StopMode::Cancel);
             if let Some(tx) = guard.cancel_tx.take() {
                 let _ = tx.send(true);
@@ -260,11 +263,18 @@ impl ManagerState {
             {
                 guard.state = available_state(cand);
             }
-            c
+            (c, was_downloading)
         };
-        if let (Some(dir), Some(cand)) = (cache_dir, candidate) {
-            let part = dir.join(format!("{}.part", cand.asset_name));
-            let _ = tokio::fs::remove_file(&part).await;
+        if !was_downloading
+            && let (Some(dir), Some(cand)) = (cache_dir, candidate)
+        {
+            let _op = self.op_lock.lock().await;
+            let guard = self.inner.lock().await;
+            if !matches!(guard.state, UpdateState::Downloading { .. }) {
+                drop(guard);
+                let part = dir.join(format!("{}.part", cand.asset_name));
+                let _ = tokio::fs::remove_file(&part).await;
+            }
         }
         self.inner.lock().await.state.clone()
     }
@@ -572,8 +582,20 @@ async fn download_with_endpoints<R: tauri::Runtime>(
     mgr: Arc<ManagerState>,
     endpoints: EndpointConfig,
 ) -> Result<UpdateState, String> {
+    {
+        let guard = mgr.inner.lock().await;
+        if matches!(
+            guard.state,
+            UpdateState::Downloading { .. }
+                | UpdateState::Ready { .. }
+                | UpdateState::Installing { .. }
+        ) {
+            return Ok(guard.state.clone());
+        }
+    }
+    let _op = mgr.op_lock.lock().await;
     let dir = updates_dir(&app).ok();
-    let candidate = {
+    let (candidate, rx, my_gen) = {
         let mut guard = mgr.inner.lock().await;
         match &guard.state {
             UpdateState::Downloading { .. }
@@ -594,7 +616,9 @@ async fn download_with_endpoints<R: tauri::Runtime>(
                 .map(|m| m.len())
                 .unwrap_or(0),
         };
-        let (tx, _rx) = watch::channel(false);
+        guard.download_gen = guard.download_gen.wrapping_add(1);
+        let my_gen = guard.download_gen;
+        let (tx, rx) = watch::channel(false);
         guard.cancel_tx = Some(tx);
         guard.stop_mode = None;
         guard.state = UpdateState::Downloading {
@@ -607,15 +631,7 @@ async fn download_with_endpoints<R: tauri::Runtime>(
             release_url: c.release_url.clone(),
         };
         emit_state(&app, &guard.state);
-        c
-    };
-
-    let rx = {
-        let guard = mgr.inner.lock().await;
-        match &guard.cancel_tx {
-            Some(tx) => tx.subscribe(),
-            None => return Ok(guard.state.clone()),
-        }
+        (c, rx, my_gen)
     };
 
     let dir = match dir {
@@ -672,6 +688,9 @@ async fn download_with_endpoints<R: tauri::Runtime>(
         Ok(size) => {
             let ready = ready_state(&candidate, size);
             let mut guard = mgr.inner.lock().await;
+            if guard.download_gen != my_gen {
+                return Ok(guard.state.clone());
+            }
             guard.cancel_tx = None;
             guard.stop_mode = None;
             guard.cached = Some(CachedArtifact {
@@ -685,6 +704,9 @@ async fn download_with_endpoints<R: tauri::Runtime>(
         }
         Err(code) if code == "cancelled" => {
             let mut guard = mgr.inner.lock().await;
+            if guard.download_gen != my_gen {
+                return Ok(guard.state.clone());
+            }
             let mode = guard.stop_mode.take().unwrap_or(StopMode::Cancel);
             guard.cancel_tx = None;
             match mode {
@@ -711,6 +733,9 @@ async fn download_with_endpoints<R: tauri::Runtime>(
                     let _ = tokio::fs::remove_file(&part_path).await;
                     let avail = available_state(&candidate);
                     let mut guard = mgr.inner.lock().await;
+                    if guard.download_gen != my_gen {
+                        return Ok(guard.state.clone());
+                    }
                     guard.state = avail.clone();
                     emit_state(&app, &avail);
                     Ok(avail)

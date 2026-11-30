@@ -40,7 +40,11 @@ fn launch_agent_path() -> Option<PathBuf> {
 fn bundle_exe_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let s = exe.to_string_lossy();
-    if s.contains("/target/") || !s.ends_with(".app/Contents/MacOS/fesen") {
+    if s.contains("/target/")
+        || s.starts_with("/Volumes/")
+        || s.contains("/AppTranslocation/")
+        || !s.ends_with(".app/Contents/MacOS/fesen")
+    {
         return None;
     }
     Some(exe)

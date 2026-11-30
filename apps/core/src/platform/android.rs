@@ -215,8 +215,23 @@ impl Platform for Phone {
         Some((socket, alternate.addresses))
     }
 
+    fn ipv6_addresses(&self) -> Vec<Ipv6Addr> {
+        let mut addresses: Vec<Ipv6Addr> = self
+            .underlay
+            .read()
+            .unwrap()
+            .ipv6
+            .iter()
+            .copied()
+            .filter(|ip| ip.octets()[0] & 0xe0 == 0x20)
+            .collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
+    }
+
     fn ipv6_udp(&self) -> Option<(UdpSocket, Vec<Ipv6Addr>)> {
-        let addresses = self.underlay.read().unwrap().ipv6.clone();
+        let addresses = self.ipv6_addresses();
         if addresses.is_empty() {
             return None;
         }
@@ -332,7 +347,7 @@ impl Platform for Phone {
 
 pub struct Engine {
     core: Arc<Core>,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Engine {
@@ -348,7 +363,7 @@ impl Engine {
         mut env: JNIEnv<'_>,
         service: JObject<'_>,
         path: JString<'_>,
-    ) -> Option<Box<Self>> {
+    ) -> Option<Arc<Self>> {
         let path: String = env.get_string(&path).ok()?.into();
         let vm = env.get_java_vm().ok()?;
         let service = env.new_global_ref(service).ok()?;
@@ -376,23 +391,31 @@ impl Engine {
                 let _ = env.call_method(host.service.as_obj(), "coreExpired", "()V", &[]);
             }
         });
-        Some(Box::new(Self { core, runtime }))
+        Some(Arc::new(Self {
+            core,
+            runtime: Some(runtime),
+        }))
     }
 
     pub fn request(&self, request: &str) -> String {
-        let bytes = self
-            .runtime
-            .block_on(ipc::dispatch_bytes(&self.core, request.as_bytes()));
+        let Some(runtime) = self.runtime.as_ref() else {
+            return r#"{"error":"not_connected"}"#.to_owned();
+        };
+        let bytes = runtime.block_on(ipc::dispatch_bytes(&self.core, request.as_bytes()));
         String::from_utf8(bytes).unwrap_or_else(|_| "{}".to_owned())
     }
 
     pub fn halt(&self) {
         self.core.stop();
     }
+}
 
-    pub fn shutdown(self) {
+impl Drop for Engine {
+    fn drop(&mut self) {
         self.core.stop();
-        self.runtime.block_on(self.core.wait_stopped());
-        self.runtime.shutdown_timeout(Duration::from_secs(3));
+        if let Some(runtime) = self.runtime.take() {
+            runtime.block_on(self.core.wait_stopped());
+            runtime.shutdown_timeout(Duration::from_secs(3));
+        }
     }
 }

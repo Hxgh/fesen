@@ -85,7 +85,8 @@ pub fn db(path: &Path) -> anyhow::Result<Connection> {
          CREATE UNIQUE INDEX IF NOT EXISTS device_token ON devices(token);
          CREATE INDEX IF NOT EXISTS devices_member ON devices(member);
          CREATE TABLE IF NOT EXISTS admin_sessions(
-           token BLOB PRIMARY KEY, member TEXT NOT NULL REFERENCES users(name), expires INTEGER NOT NULL
+           token BLOB PRIMARY KEY, member TEXT NOT NULL REFERENCES users(name),
+           expires INTEGER NOT NULL, device_id TEXT
          );
          CREATE INDEX IF NOT EXISTS admin_sessions_member ON admin_sessions(member);
          CREATE INDEX IF NOT EXISTS admin_sessions_expires ON admin_sessions(expires);
@@ -121,6 +122,17 @@ pub fn db(path: &Path) -> anyhow::Result<Connection> {
     }
     db.execute(
         "CREATE INDEX IF NOT EXISTS device_member_machine ON devices(member, machine_id)",
+        [],
+    )?;
+    let session_cols: Vec<String> = db
+        .prepare("PRAGMA table_info(admin_sessions)")?
+        .query_map([], |r| r.get(1))?
+        .collect::<Result<_, _>>()?;
+    if !session_cols.iter().any(|c| c == "device_id") {
+        db.execute("ALTER TABLE admin_sessions ADD COLUMN device_id TEXT", [])?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS admin_sessions_device ON admin_sessions(device_id)",
         [],
     )?;
     Ok(db)
@@ -290,13 +302,14 @@ pub fn admin_cookie(db: &Connection, member: &str, token: &str) -> Result<(), Co
     )
     .map_err(sql_code)?;
     db.execute(
-        "INSERT INTO admin_sessions VALUES(?1,?2,unixepoch()+43200)",
+        "INSERT INTO admin_sessions(token,member,expires,device_id) VALUES(?1,?2,unixepoch()+43200,NULL)",
         params![hash_secret(token), member],
     )
     .map_err(sql_code)?;
     db.execute(
-        "DELETE FROM admin_sessions WHERE member=?1 AND token NOT IN (
-           SELECT token FROM admin_sessions WHERE member=?1 ORDER BY expires DESC, rowid DESC LIMIT 16
+        "DELETE FROM admin_sessions WHERE member=?1 AND device_id IS NULL AND token NOT IN (
+           SELECT token FROM admin_sessions WHERE member=?1 AND device_id IS NULL
+           ORDER BY expires DESC, rowid DESC LIMIT 16
          )",
         [member],
     )
@@ -304,10 +317,46 @@ pub fn admin_cookie(db: &Connection, member: &str, token: &str) -> Result<(), Co
     Ok(())
 }
 
+pub fn admin_device_token(
+    db: &Connection,
+    member: &str,
+    device_id: &str,
+    token: &str,
+) -> Result<(), Code> {
+    db.execute(
+        "DELETE FROM admin_sessions WHERE expires <= unixepoch() OR device_id=?1",
+        [device_id],
+    )
+    .map_err(sql_code)?;
+    db.execute(
+        "INSERT INTO admin_sessions(token,member,expires,device_id) VALUES(?1,?2,unixepoch()+43200,?3)",
+        params![hash_secret(token), member, device_id],
+    )
+    .map_err(sql_code)?;
+    Ok(())
+}
+
+pub fn refresh_admin_device_token(db: &Connection, device_id: &str) {
+    let _ = db.execute(
+        "UPDATE admin_sessions SET expires=unixepoch()+43200 WHERE device_id=?1",
+        [device_id],
+    );
+}
+
+pub fn delete_admin_device_tokens(db: &Connection, device_id: &str) {
+    let _ = db.execute(
+        "DELETE FROM admin_sessions WHERE device_id=?1",
+        [device_id],
+    );
+}
+
 pub fn admin(db: &Connection, token: &str) -> Option<String> {
     db.prepare_cached(
-        "SELECT member FROM admin_sessions s JOIN users u ON u.name=s.member
-         WHERE s.token=?1 AND s.expires>unixepoch() AND u.admin=1 AND u.disabled=0",
+        "SELECT s.member FROM admin_sessions s
+         JOIN users u ON u.name=s.member
+         LEFT JOIN devices d ON d.id=s.device_id
+         WHERE s.token=?1 AND s.expires>unixepoch() AND u.admin=1 AND u.disabled=0
+           AND (s.device_id IS NULL OR (d.id IS NOT NULL AND d.revoked=0 AND d.token IS NOT NULL))",
     )
     .ok()?
     .query_row([hash_secret(token)], |r| r.get(0))
@@ -388,8 +437,10 @@ pub fn change_user(
     if n != 1 {
         return Err(Code::Invalid);
     }
-    tx.execute("UPDATE devices SET token=NULL WHERE member=?1", [member])
-        .map_err(sql_code)?;
+    if hash.is_some() || disabled == Some(true) {
+        tx.execute("UPDATE devices SET token=NULL WHERE member=?1", [member])
+            .map_err(sql_code)?;
+    }
     tx.commit().map_err(sql_code)
 }
 
@@ -419,6 +470,7 @@ pub fn revoke(db: &Connection, id: &str) -> Result<(), Code> {
     {
         return Err(Code::Invalid);
     }
+    delete_admin_device_tokens(db, id);
     Ok(())
 }
 

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 root="$PWD"
 
 if [[ -f .env.local ]]; then
-  while IFS='=' read -r k v; do
+  while IFS='=' read -r k v || [[ -n "$k" ]]; do
     [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     v="${v%$'\r'}"
     v="${v%\"}"; v="${v#\"}"
@@ -54,7 +54,13 @@ app="$desk/src-tauri/target/$t/$profile/bundle/macos/Fesen.app"
 extension="$app/Contents/Library/SystemExtensions/io.fesen.client.tunnel.systemextension/Contents"
 mkdir -p "$extension/MacOS"
 cp "$tunnel/Info.plist" "$extension/Info.plist"
-plutil -replace NetworkExtension.NEMachServiceName -string "${FESEN_TEAM_ID:-UNSIGNED}.io.fesen.client.tunnel" "$extension/Info.plist"
+ext_team="UNSIGNED"
+if ! $unsigned; then ext_team="$FESEN_TEAM_ID"; fi
+app_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+app_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")"
+plutil -replace CFBundleShortVersionString -string "$app_ver" "$extension/Info.plist"
+plutil -replace CFBundleVersion -string "$app_build" "$extension/Info.plist"
+plutil -replace NetworkExtension.NEMachServiceName -string "${ext_team}.io.fesen.client.tunnel" "$extension/Info.plist"
 swiftc -target arm64-apple-macos15.0 -swift-version 5 -O -module-name FesenTunnel \
   -import-objc-header "$tunnel/Core.h" "$tunnel/PhysicalNetwork.swift" "$tunnel/Tunnel.swift" "$tunnel/main.swift" \
   "$root/target/$t/$profile/libfesen_core.a" -framework NetworkExtension -framework Security \

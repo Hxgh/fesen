@@ -1,11 +1,11 @@
 import { t } from "../i18n";
-import { targetOsPill } from "../../../../packages/ui/icons.js";
+import { osBadge, targetOsPill } from "../../../../packages/ui/icons.js";
 import { groupByHost, meaningfulHostName, resolveHostOs, singleIp } from "../../../../packages/ui/host-card.js";
 import { toggleCollapsed } from "../app/runtime";
 import { customize } from "../dialogs/access-dialog";
 import { accessIpFor, effectiveKind, endpoint, kindBadgeText, ranges, sourceText, toInt } from "../model/net";
 import { isCollapsed, labelFor, probes, serviceKey, state } from "../model/state";
-import type { DeviceOs, HostOs, Label, Offering, SourceInfo, Status } from "../model/types";
+import type { HostOs, Label, Offering, SourceInfo, Status } from "../model/types";
 import { collapseToggle, el } from "../ui/dom";
 import { hostProbeBadge, portConflictPill, probeVisual, rowActions } from "./service-actions";
 
@@ -77,7 +77,7 @@ function buildRemotePortRows(
   });
 }
 
-function groupSubSingleRow(service: Offering, data: Status, routing: boolean, _deviceOs?: DeviceOs) {
+function groupSubSingleRow(service: Offering, data: Status, routing: boolean) {
   const kind = effectiveKind(service);
   const label = labelFor(service.id, data);
   const { ips, overlapped, fwds, singleFwd, badge, httpTag, note, result } = probeVisual(service, data, routing);
@@ -243,9 +243,11 @@ export function renderDeviceBucket(
   const probeAll = bucket.entries.length > 1 ? hostProbeBadge(bucket.items, data, routing) : null;
 
   const label = includeMember ? bucket.src.text : bucket.src.deviceLabel;
+  const devOsEl = osBadge(bucket.src.osType, { fallback: "device" });
   const titleLine = el(
     "div",
     "host-title-line",
+    ...(devOsEl ? [devOsEl] : []),
     el("span", bucket.src.self && includeMember ? "device-card-title self" : "device-card-title", label),
     el("span", "count", String(bucket.items.length)),
   );
@@ -258,7 +260,7 @@ export function renderDeviceBucket(
   const hostsWrap = el("div", "device-hosts", ...bucket.entries.map((entry) => {
     if (!entry.grouped || entry.items.length === 1) {
       const item = entry.grouped ? entry.items[0]! : entry.item;
-      return groupSubSingleRow(item, data, routing, bucket.src.osType);
+      return groupSubSingleRow(item, data, routing);
     }
     return groupSubHostBlock(bucket.owner, entry.ip, entry.items, data, routing, forceExpand);
   }));

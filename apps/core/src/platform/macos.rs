@@ -78,8 +78,7 @@ fn preferred_ipv6(index: u32) -> Vec<Ipv6Addr> {
         let IpAddr::V6(ip) = ip else {
             continue;
         };
-        if ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified() || ip.is_multicast()
-        {
+        if (ip.octets()[0] & 0xe0) != 0x20 {
             continue;
         }
         if sock >= 0

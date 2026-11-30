@@ -18,18 +18,18 @@ docker compose -f deploy/compose.yaml pull
 docker compose -f deploy/compose.yaml up -d
 ```
 
-每组仅允许 **1 个超级管理员**，也可用 `docker compose -f deploy/compose.yaml run --rm server admin <账号>` 初始化、用 `passwd <账号>` 重置密码。打开 `https://你的域名/admin/` 创建成员并分发接入链接（无注册入口）；保留 `state` 卷持久化数据。已有证书时可直接设置 `FESEN_TLS_CERT`、`FESEN_TLS_KEY`、`FESEN_ORIGIN`、`FESEN_LISTEN` 启动（支持证书热轮换，证书无效不退回明文），完整变量见 [`.env.example`](.env.example)。
+每组仅允许 **1 个超级管理员**，也可用 `docker compose -f deploy/compose.yaml run --rm server admin <账号>` 初始化、用 `passwd <账号>` 重置密码。打开 `https://你的域名/admin/` 创建成员并分发接入链接（无注册入口）；保留 `state` 卷持久化数据，`/healthz` 可用于存活探针。已有证书时可直接设置 `FESEN_TLS_CERT`、`FESEN_TLS_KEY`、`FESEN_ORIGIN`、`FESEN_LISTEN` 启动（支持证书热轮换，证书无效不退回明文），完整变量见 [`.env.example`](.env.example)。
 
-跨 IPv4 NAT 辅助探测默认关闭（macOS / Android 自动优先尝试公网 IPv6 直连），按需二选一：
+跨 IPv4 NAT 辅助探测默认关闭（Windows / macOS / Android 均自动优先尝试公网 IPv6 直连），按需二选一：
 - **外部 STUN**：设 `FESEN_STUN=域名:端口`（中心仍仅开 HTTPS）。
 - **内置 UDP 探测**：Compose 加 `-f deploy/compose.udp.yaml` 并放行 `4455/UDP`（或设 `FESEN_UDP` / `FESEN_PUBLIC_UDP_PORT`）。
 
 ## 客户端使用
 
-从 GitHub Releases 下载对应平台安装包：
+从 [GitHub Releases](https://github.com/Hxgh/fesen/releases/latest) 下载对应平台安装包（内置应用内自更新，支持跨版本变更汇总与断点续传）：
 
 - **统一目录与发布**：打开接入链接登录即可访问与发布（支持单 IP、范围、CIDR、端口清单及单机只读端口发现）。超级管理员登录客户端可在顶栏直接切换至组管理台，无需二次登录。
-- **连通与预览**：点击服务状态徽章执行端到端协议探测（HTTP 校验 `GET /` 响应头与前 `8 KiB` 正文，SSH 读 Banner，RDP 走 X.224，HTTPS 验 ServerHello，TCP/SMB 验建连）；行菜单 `⋯` 支持应用内网页预览、浏览器打开、复制命令/地址与 `127.0.0.1` 端口转换。
-- **生命周期与隐私**：支持启动自动连接、同网安全恢复上次共享（换网自动拦截）与按 `machine_id` 云备份；桌面关窗后 GUI 退出而核心常驻（macOS 菜单栏 / Windows 托盘）；Android 按需启停系统 VPN 且不申请通知权限。日志仅存本机（上限 10 MiB / 7 天，不记录密码、令牌与业务内容）。
+- **连通、预览与诊断**：点击服务状态徽章执行端到端协议探测（HTTP 校验 `GET /` 响应头与前 `8 KiB` 正文，SSH 读 Banner，RDP 走 X.224，HTTPS 验 ServerHello，TCP/SMB 验建连）；行菜单 `⋯` 支持应用内网页预览、浏览器打开、复制命令/地址与 `127.0.0.1` 端口转换；内置按需实时流量监控与本机诊断日志。
+- **平台说明与生命周期**：支持桌面开机静默自启、启动自动连接、同网安全恢复上次共享（换网自动拦截）与按 `machine_id` 云备份。桌面关窗后 GUI 退出而核心常驻（macOS 支持留驻菜单栏或关窗彻底退出，Windows 留驻托盘）；Windows 首次连接会请求 UAC 启动虚拟网卡核心；macOS 正式签名版需移至 `/Applications` 并批准系统扩展，未签名包（`*-unsigned.*`）仅支持发布与 `127.0.0.1` 端口转换；Android 按需启停系统 VPN 且不申请通知权限。日志仅存本机（上限 10 MiB / 7 天，不记录密码、令牌与业务内容）。
 
 开源协议：[MIT](LICENSE)

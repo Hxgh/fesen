@@ -1,5 +1,5 @@
 use crate::{
-    group::{App, PeerIp},
+    group::{App, CLOSE_REVOKED, CLOSE_UNAUTHORIZED, PeerIp},
     store,
 };
 use axum::{
@@ -171,7 +171,7 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
         let is_admin = store::is_admin(&g.db, &member);
         let admin_token = if is_admin {
             let t = store::secret();
-            store::admin_cookie(&g.db, &member, &t)?;
+            store::admin_device_token(&g.db, &member, &id, &t)?;
             Some(t)
         } else {
             None
@@ -231,8 +231,20 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
             tokio::select! {
                 biased;
                 _ = session.cancel.cancelled() => {
-                    if session.revoked.load(Ordering::Acquire) {
-                        let _ = send(&mut socket, Event::Revoked).await;
+                    match session.close_reason.load(Ordering::Acquire) {
+                        CLOSE_REVOKED => {
+                            let _ = send(&mut socket, Event::Revoked).await;
+                        }
+                        CLOSE_UNAUTHORIZED => {
+                            let _ = send(
+                                &mut socket,
+                                Event::Rejected {
+                                    error: Code::Unauthorized,
+                                },
+                            )
+                            .await;
+                        }
+                        _ => {}
                     }
                     break;
                 }

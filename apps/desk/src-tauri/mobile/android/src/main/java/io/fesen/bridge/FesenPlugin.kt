@@ -40,6 +40,8 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
     private var service: Messenger? = null
     private var preview: SiteView? = null
     private var bound = false
+    private var boundAutoCreate = false
+    private var themeOverride = "system"
     private var serial = 0
     private val queued = ArrayList<Invoke>()
     private val awaiting = HashMap<Int, Invoke>()
@@ -74,13 +76,39 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        val dark = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    private fun applySystemBars(config: Configuration = activity.resources.configuration) {
+        val dark = when (themeOverride) {
+            "dark" -> true
+            "light" -> false
+            else -> config.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        }
         val root = activity.findViewById<View>(android.R.id.content)
         root.setBackgroundColor(if (dark) 0xff0c0d0c.toInt() else 0xfff7f5f0.toInt())
         WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
             isAppearanceLightStatusBars = !dark
             isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        applySystemBars(newConfig)
+    }
+
+    @Command
+    fun setTheme(invoke: Invoke) {
+        main.post {
+            val mode = invoke.getArgs().optString("mode", "system")
+            themeOverride = if (mode == "dark" || mode == "light") mode else "system"
+            applySystemBars()
+            invoke.resolve(JSObject())
+        }
+    }
+
+    @Command
+    fun moveToBack(invoke: Invoke) {
+        main.post {
+            activity.moveTaskToBack(true)
+            invoke.resolve(JSObject())
         }
     }
 
@@ -162,6 +190,7 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
         service = null
         if (bound) {
             bound = false
+            boundAutoCreate = false
             runCatching { activity.unbindService(connection) }
         }
         queued.forEach { it.reject("not_connected") }
@@ -195,16 +224,21 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
     private fun connect(invoke: Invoke, create: Boolean) {
         if (service != null) return send(invoke)
         queued.add(invoke)
-        val intent = Intent(activity, FesenVpn::class.java)
+        val intent = Intent(activity, FesenVpn::class.java).setAction(FesenVpn.IPC)
         try {
-            if (!bound) {
-                bound = activity.bindService(intent.setAction(FesenVpn.IPC), connection,
-                    if (create) Context.BIND_AUTO_CREATE else 0)
+            if (!bound || (create && !boundAutoCreate)) {
+                if (bound) runCatching { activity.unbindService(connection) }
+                boundAutoCreate = create
+                bound = activity.bindService(intent, connection, if (create) Context.BIND_AUTO_CREATE else 0)
+                if (!bound) boundAutoCreate = false
             }
             if (!bound) release()
         } catch (_: Exception) { release() }
         main.postDelayed({
-            if (service == null && queued.contains(invoke)) release()
+            if (service == null && queued.remove(invoke)) {
+                invoke.reject("not_connected")
+                if (queued.isEmpty()) release()
+            }
         }, if (create) 8_000 else 1_200)
     }
 

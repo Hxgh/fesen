@@ -270,7 +270,7 @@ private let trigramPaths: [[UInt8]] = [
                         let next = self.queue.isEmpty ? self.nextWalkMask() : self.queue.removeFirst()
                         self.renderMask(next, alpha: 0.9, highlightChanged: true)
                         self.pollTicks += 1
-                        if !self.usesExtension && self.pollTicks % 3 == 0 {
+                        if self.pollTicks % 3 == 0 {
                             self.syncStatus()
                         }
                     }
@@ -294,12 +294,73 @@ private let trigramPaths: [[UInt8]] = [
         }
     }
 
+    private static func parseReply(_ reply: [String: Any]?) -> (state: MarkState, signedIn: Bool) {
+        guard let data = reply?["data"] as? [String: Any] else {
+            return (.idle, false)
+        }
+        let signedIn = data["member"] is String
+        if (data["online"] as? Bool) == true { return (.connected, signedIn) }
+        if (data["running"] as? Bool) == true { return (.connecting, signedIn) }
+        return (.idle, signedIn)
+    }
+
+    private final class OnceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
+    private func sendExtensionMessage(_ session: NETunnelProviderSession, json: String, timeoutSeconds: TimeInterval = 3) async -> [String: Any]? {
+        await withCheckedContinuation { continuation in
+            let gate = OnceGate()
+            let finish: @Sendable ([String: Any]?) -> Void = { value in
+                guard gate.claim() else { return }
+                continuation.resume(returning: value)
+            }
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                timer.cancel()
+                finish(nil)
+            }
+            timer.resume()
+            do {
+                try session.sendProviderMessage(Data(json.utf8)) { reply in
+                    timer.cancel()
+                    let obj = reply.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    finish(obj)
+                }
+            } catch {
+                timer.cancel()
+                finish(nil)
+            }
+        }
+    }
+
     private func syncStatus() {
         if usesExtension {
             let status = tunnel?.connection.status ?? .invalid
             switch status {
             case .connected:
-                setMark(.connected)
+                guard let session = tunnel?.connection as? NETunnelProviderSession else {
+                    setMark(.idle)
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let reply = await self.sendExtensionMessage(session, json: "{\"op\":\"status\",\"ui\":false}")
+                    guard self.tunnel?.connection.status == .connected else {
+                        self.setMark(.idle)
+                        return
+                    }
+                    self.setMark(Self.parseReply(reply).state)
+                }
             case .connecting, .reasserting:
                 setMark(.connecting)
             default:
@@ -424,11 +485,12 @@ private let trigramPaths: [[UInt8]] = [
         }
     }
 
-    private func ensurePublisherRunning() {
-        guard !usesExtension else { return }
+    @discardableResult
+    private func ensurePublisherRunning() -> Bool {
+        guard !usesExtension else { return false }
         if publisherProcess?.isRunning == true {
             publisherRunning = true
-            return
+            return true
         }
         let executable = bundle.appendingPathComponent("Contents/MacOS/fesen")
         let process = Process()
@@ -451,8 +513,10 @@ private let trigramPaths: [[UInt8]] = [
         }
         if (try? process.run()) != nil {
             publisherProcess = process
+            return true
         } else {
             publisherRunning = false
+            return false
         }
     }
 
@@ -461,8 +525,7 @@ private let trigramPaths: [[UInt8]] = [
     }
 
     private func launchBackgroundPublisher(completion: @escaping @Sendable (Bool) -> Void) {
-        ensurePublisherRunning()
-        completion(true)
+        completion(ensurePublisherRunning())
     }
 
     private func connect() {
@@ -470,14 +533,32 @@ private let trigramPaths: [[UInt8]] = [
         if usesExtension {
             Task { @MainActor in
                 if tunnel == nil { await refreshTunnel() }
-                guard let manager = tunnel else {
+                guard let manager = tunnel, let session = manager.connection as? NETunnelProviderSession else {
                     setMark(.idle)
                     openApp()
                     return
                 }
                 do {
-                    try manager.connection.startVPNTunnel()
+                    if [.invalid, .disconnected].contains(session.status) {
+                        try session.startVPNTunnel()
+                    }
+                    for _ in 0..<100 where [.connecting, .reasserting, .disconnecting, .disconnected].contains(session.status) {
+                        if session.status == .connected { break }
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard session.status == .connected else {
+                        setMark(.idle)
+                        openApp()
+                        return
+                    }
+                    let reply = await sendExtensionMessage(session, json: "{\"op\":\"start\"}", timeoutSeconds: 8)
+                    let parsed = Self.parseReply(reply)
+                    setMark(parsed.state)
+                    if !parsed.signedIn {
+                        openApp()
+                    }
                 } catch {
+                    tunnel = nil
                     setMark(.idle)
                     openApp()
                 }
@@ -536,7 +617,7 @@ private let trigramPaths: [[UInt8]] = [
                 let stopped = LocalCoreIPC.sendStop()
                 DispatchQueue.main.async {
                     if !stopped {
-                        _ = self?.instance(.accessory)?.terminate()
+                        self?.publisherProcess?.terminate()
                     }
                     self?.setMark(.idle)
                 }

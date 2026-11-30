@@ -94,6 +94,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desk/src-tauri -> target
       - uses: pnpm/action-setup@v6
         with:
           version: 11
@@ -137,6 +141,10 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desk/src-tauri -> target
       - uses: pnpm/action-setup@v6
         with:
           version: 11
@@ -238,6 +246,8 @@ jobs:
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desk/src-tauri -> target
       - uses: pnpm/action-setup@v6
         with:
           version: 11
@@ -314,6 +324,10 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ needs.meta.outputs.docker_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+            org.opencontainers.image.licenses=MIT
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -348,7 +362,7 @@ jobs:
           REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
-          prev_tag="$(git tag -l 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          prev_tag="$(git tag -l 'v*' --merged HEAD --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
           if [[ -n "$prev_tag" ]]; then
             changelog="$(git log --no-merges --pretty=format:'- %s' "${prev_tag}..HEAD" | head -n 40 || true)"
           else
@@ -435,5 +449,4 @@ jobs:
           name: ${{ needs.meta.outputs.tag }}
           prerelease: ${{ needs.meta.outputs.prerelease }}
           body_path: release-notes.md
-          generate_release_notes: true
           files: release-assets/*

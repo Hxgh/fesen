@@ -71,26 +71,8 @@ pub async fn dispatch_bytes(core: &Arc<Core>, data: &[u8]) -> Vec<u8> {
 }
 
 pub async fn dispatch(core: &Arc<Core>, data: &[u8]) -> Value {
-    if data.len() > MAX_COMMAND {
-        return json!({"error": Code::Invalid});
-    }
-    if let Ok(hint) = serde_json::from_slice::<PollHint<'_>>(data)
-        && hint.op == "status"
-        && let Some(since) = hint.since
-    {
-        return match core.poll_status(hint.ui, since) {
-            Ok(None) => json!({"unchanged": true}),
-            Ok(Some(status)) => json!({"data": status}),
-            Err(error) => json!({"error": error}),
-        };
-    }
-    match serde_json::from_slice::<Command>(data) {
-        Ok(command) => match core.execute(command).await {
-            Ok(status) => json!({"data": status}),
-            Err(error) => json!({"error": error}),
-        },
-        Err(_) => json!({"error": Code::Invalid}),
-    }
+    let bytes = dispatch_bytes(core, data).await;
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"error": Code::Internal}))
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -11,7 +11,7 @@
   color: var(--on-action);
   background: var(--action);
   box-shadow: var(--shadow-toast);
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   font-weight: 520;
   overflow-wrap: anywhere;
   pointer-events: none;
@@ -32,6 +32,19 @@
 .port-actions .icon-btn,
 .host-controls .icon-btn {
   --btn-sz: var(--btn-md);
+}
+@media (pointer: coarse) {
+  .service-actions .icon-btn,
+  .port-actions .icon-btn,
+  .host-controls .icon-btn {
+    --btn-sz: max(var(--btn-md), 36px);
+  }
+  .probe-badge { height: max(var(--btn-md), 36px); }
+  .probe-badge:is(.is-idle, .is-pending, .is-ok) {
+    min-width: max(var(--btn-md), 36px);
+    width: max(var(--btn-md), 36px);
+  }
+  .switch { height: max(var(--btn-md), 36px); padding-inline: 4px; }
 }
 
 /* Status & RTT indicator button (pure icon before test, tabular RTT / count after) */

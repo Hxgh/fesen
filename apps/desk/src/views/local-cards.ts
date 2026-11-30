@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { targetOsPill } from "../../../../packages/ui/icons.js";
+import { osBadge, targetOsPill } from "../../../../packages/ui/icons.js";
 import { meaningfulHostName, resolveHostOs, singleIp } from "../../../../packages/ui/host-card.js";
 import { openPopoverMenu } from "../../../../packages/ui/popover.js";
 import { act, toggleCollapsed } from "../app/runtime";
@@ -169,9 +169,11 @@ export function renderLocalBucket(
     partial ? `${activeCount}/${shares.length}` : undefined,
   );
   const addLocalBtn = tool("plus", t("new_share"), () => openAddShare());
+  const localOs = osBadge(data.device_os, { fallback: "device", local: true, prefix: t("badge_local") });
   const titleLine = el(
     "div",
     "host-title-line",
+    ...(localOs ? [localOs] : []),
     el("span", "device-card-title", label),
     el("span", "local-tag", t("badge_local")),
     el("span", "count", String(shares.length)),

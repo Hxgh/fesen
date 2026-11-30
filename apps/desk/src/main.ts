@@ -1,8 +1,9 @@
+import { onBackButtonPress } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { failure, i18n, isZh, t } from "./i18n";
 import { createIconButton, osBadge } from "../../../packages/ui/icons.js";
-import { closePopoverMenu } from "../../../packages/ui/popover.js";
+import { closePopoverMenu, isPopoverOpen } from "../../../packages/ui/popover.js";
 import { createAdminWorkspace } from "../../../packages/ui/admin-view.js";
 import {
   act,
@@ -23,7 +24,7 @@ import {
   theme,
 } from "./app/runtime";
 import { openSettings, refreshSettingsIfOpen } from "./dialogs/settings-dialog";
-import { openDiagnostics } from "./dialogs/diag-dialog";
+import { openDiagnostics, refreshDiagI18n } from "./dialogs/diag-dialog";
 import { addShare } from "./dialogs/share-dialog";
 import { checkSiteDialog, refreshSiteDialogI18n } from "./dialogs/site-dialog";
 import { initUpdateUi, syncUpdateUi, updateTrigger } from "./dialogs/update-dialog";
@@ -63,12 +64,30 @@ const adminWorkspace = createAdminWorkspace({
       state.status = await request({ op: "admin_action", action: body }, false);
     },
   },
+  onPasswordChanged() {
+    if (state.status) state.status = { ...state.status, admin_ready: false };
+    if (state.tab === "admin") state.tab = "services";
+    render(true);
+    notify(t("password_changed_relogin"));
+  },
   onUnauthorized() {
     if (state.status) state.status = { ...state.status, admin_ready: false };
     if (state.tab === "admin") state.tab = "services";
     render(true);
   },
 });
+
+const updateDialogEl = document.querySelector<HTMLDialogElement>("#update-dialog")!;
+const diagDialogEl = document.querySelector<HTMLDialogElement>("#diag-dialog")!;
+const siteDialogEl = document.querySelector<HTMLDialogElement>("#site-dialog")!;
+
+function anyDialogOpen(): boolean {
+  return editor.open
+    || settingsDialog.open
+    || updateDialogEl.open
+    || diagDialogEl.open
+    || siteDialogEl.open;
+}
 
 adminWorkspace.onUpdate(() => {
   if (state.tab === "admin") render(true);
@@ -104,7 +123,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (mod && !event.shiftKey && !event.altKey && key === "f") {
-    if (!state.status?.member || state.tab !== "services" || editor.open || settingsDialog.open) return;
+    if (!state.status?.member || state.tab !== "services" || anyDialogOpen()) return;
     if (!state.status.services.length && !state.status.shares.length) return;
     event.preventDefault();
     openSearch();
@@ -114,8 +133,7 @@ window.addEventListener("keydown", (event) => {
     event.key === "Escape"
     && (document.activeElement === searchInput || !!state.searchQuery)
     && state.tab === "services"
-    && !editor.open
-    && !settingsDialog.open
+    && !anyDialogOpen()
   ) {
     event.preventDefault();
     closeSearch();
@@ -450,10 +468,30 @@ async function boot() {
   void initDesktopWindowSize(settingsDialog);
   i18n.onChange(() => {
     refreshSiteDialogI18n();
+    refreshDiagI18n();
     syncUpdateUi();
     syncBrand();
     render(true);
   });
+  if (!desktop) {
+    void onBackButtonPress(() => {
+      if (isPopoverOpen()) { closePopoverMenu(); return; }
+      if (siteDialogEl.open) { siteDialogEl.close(); return; }
+      if (updateDialogEl.open) {
+        if (state.update.status !== "installing") updateDialogEl.close();
+        return;
+      }
+      if (diagDialogEl.open) { diagDialogEl.close(); return; }
+      if (editor.open) {
+        if (!state.busy && !editor.dataset.busy) editor.close();
+        return;
+      }
+      if (settingsDialog.open) { settingsDialog.close(); return; }
+      if (state.tab === "admin") { selectTab("services"); return; }
+      if (state.searchQuery || document.activeElement === searchInput) { closeSearch(); return; }
+      void invoke("android_move_to_back").catch(() => {});
+    }).catch(() => {});
+  }
   startUpdater();
   try { state.status = await request({ op: "attach" }, !mac); }
   catch (error) { state.message = typeof error === "string" ? error : "not_connected"; }
@@ -490,6 +528,7 @@ async function boot() {
       if (!state.busy) {
         state.status = reply.data;
         render();
+        refreshSettingsIfOpen();
       }
     } catch {
       if (mac && state.status) {

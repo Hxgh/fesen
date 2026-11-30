@@ -13,25 +13,30 @@ use std::{collections::HashSet, net::Ipv4Addr, sync::Arc};
 impl Core {
     pub(super) async fn share(&self, id: String, enabled: bool) -> Result<(), Code> {
         if !enabled {
-            let link = {
+            let (link, had_share) = {
                 let mut state = self.state.lock().unwrap();
-                let Some(share) = state.sharing.remove(&id) else {
-                    return Ok(());
-                };
-                share.cancel.cancel();
-                state.link.clone()
+                let removed = state.sharing.remove(&id);
+                if let Some(share) = removed {
+                    share.cancel.cancel();
+                    (state.link.clone(), true)
+                } else {
+                    (None, false)
+                }
             };
-            self.bump_status();
+            let _ = self.edit(|local| {
+                local.record_share_active(&id, false, "");
+                Ok(())
+            });
+            if !had_share {
+                return Ok(());
+            }
+            self.changed();
             if let Some(link) = link
                 && link.call(Call::Unpublish { id: id.clone() }).await.is_err()
             {
                 self.disconnect(true);
                 return Err(Code::NotConnected);
             }
-            let _ = self.edit(|local| {
-                local.record_share_active(&id, false, "");
-                Ok(())
-            });
             return Ok(());
         }
         if self.refresh_network().await {
@@ -92,7 +97,7 @@ impl Core {
         );
         state.error = None;
         drop(state);
-        self.bump_status();
+        self.changed();
         Ok(())
     }
 
@@ -211,7 +216,7 @@ impl Core {
                 state.error = None;
             }
             drop(state);
-            self.bump_status();
+            self.changed();
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -231,10 +236,16 @@ impl Core {
             }
             (state.link.clone(), removed)
         };
+        let _ = self.edit(|local| {
+            for id in ids {
+                local.record_share_active(id, false, "");
+            }
+            Ok(())
+        });
         if active_ids.is_empty() {
             return Ok(());
         }
-        self.bump_status();
+        self.changed();
         if let Some(link) = link {
             let results = futures_util::future::join_all(active_ids.iter().map(|id| {
                 let link = link.clone();
@@ -247,12 +258,6 @@ impl Core {
                 return Err(Code::NotConnected);
             }
         }
-        let _ = self.edit(|local| {
-            for id in &active_ids {
-                local.record_share_active(id, false, "");
-            }
-            Ok(())
-        });
         Ok(())
     }
 

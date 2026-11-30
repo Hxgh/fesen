@@ -6,7 +6,7 @@
 
 - `apps/server`：控制面（HTTPS/WSS）、SQLite、组目录、直连信令与 Web `/admin/`；不监听或转发业务流量。
 - `apps/core`：独立 Rust 核心（`node/` 状态机与隧道、`direct/` QUIC、`probe/` 探测、`routing.rs` 分流、`platform/` 三端适配）。
-- `apps/desk`：Tauri 2 客户端（`src/{app,model,ui,dialogs,views,styles}` 单向分层，`src-tauri/` 仅负责 IPC 与预览壳）；关窗后 GUI 退出，传输不依赖 WebView。
+- `apps/desk`：Tauri 2 客户端（`src/{app,model,ui,dialogs,views,styles}` 单向分层，`src-tauri/` 负责 IPC、预览壳、应用内自更新、开机自启与桌面窗口/托盘适配）；关窗后 GUI 退出，传输不依赖 WebView。
 - `packages/acl`、`packages/proto`：全端共用的地址/端口规则与协议定义。
 - `packages/ui`：全端唯一设计系统与样式真源（`styles/tokens.css` 三层令牌 + 零依赖 ESM 组件），客户端与 Web `/admin/`、`/join` 直接共用。
 - `deploy/`、`scripts/`：Docker 部署清单、三端打包与防泄露门禁脚本。
@@ -39,12 +39,13 @@
 | 服务端 | Linux Docker (`amd64` / `arm64`) | `docker compose -f deploy/compose.yaml build`（原生跨编译 + `distroless/cc-debian12`，UID `10001:10001`） |
 
 - **GitHub Actions**：
-  - `ci.yml`：安全与语法检查、Rust 工作区测试与 Clippy、前端构建、`macos-15` Tauri 原生单测。
-  - `release.yml`：推 `v*` 标签或手动触发，并行交付 **3 客户端 + 1 多架构 GHCR 镜像** 及 `SHA256SUMS.txt`；未配 `ANDROID_KEYSTORE_*` / `APPLE_*` Secrets 时自动降级输出 debug / unsigned 包。
+  - `ci.yml`：安全与语法检查、Rust 工作区测试与 Clippy、前端构建、`macos-15` / `windows-latest` Tauri 与核心原生检查及单测。
+  - `release.yml`：推 `v*` 标签或手动触发，并行交付 **3 客户端（含 macOS `.app.tar.gz` 更新包）+ 1 多架构 GHCR 镜像** 及 `latest.json`、`SHA256SUMS.txt`；未配 `ANDROID_KEYSTORE_*` / `APPLE_*` Secrets 时自动降级输出 debug / unsigned 包。
 - **自动化验收**：
   ```sh
   bash scripts/check-public.sh && bash -n scripts/*.sh
   cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets -- -D warnings
+  cargo clippy --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib -- -D warnings
   cargo test --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib
   pnpm -C apps/desk install --frozen-lockfile && pnpm -C apps/desk build
   ```

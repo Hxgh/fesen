@@ -13,17 +13,23 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::Value;
-use std::{net::SocketAddr, time::Duration};
-use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
+use std::{
+    net::SocketAddr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::{task::JoinHandle, time::timeout};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
 const MAX_ADMIN_BODY: usize = 4096;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 
 struct PooledConn {
     origin: String,
     sender: http1::SendRequest<Full<Bytes>>,
     driver: JoinHandle<()>,
+    last_used: Instant,
 }
 
 impl Drop for PooledConn {
@@ -32,7 +38,13 @@ impl Drop for PooledConn {
     }
 }
 
-static POOL: Mutex<Option<PooledConn>> = Mutex::const_new(None);
+static POOL: Mutex<Option<PooledConn>> = Mutex::new(None);
+
+pub fn clear_pool() {
+    if let Ok(mut slot) = POOL.lock() {
+        slot.take();
+    }
+}
 
 pub async fn session(platform: &dyn Platform, server: &str, token: &str) -> Result<Value, Code> {
     let base = origin(server)?;
@@ -131,6 +143,7 @@ async fn open_conn(platform: &dyn Platform, base: &Url, origin_key: String) -> R
             origin: origin_key,
             sender,
             driver,
+            last_used: Instant::now(),
         })
     } else {
         let (sender, conn) = http1::Builder::new()
@@ -144,6 +157,7 @@ async fn open_conn(platform: &dyn Platform, base: &Url, origin_key: String) -> R
             origin: origin_key,
             sender,
             driver,
+            last_used: Instant::now(),
         })
     }
 }
@@ -165,10 +179,14 @@ async fn send(
     let idempotent = method == Method::GET;
 
     let cached = {
-        let mut slot = POOL.lock().await;
-        if slot.as_ref().is_some_and(|c| c.origin == origin_header) {
+        let mut slot = POOL.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|c| c.origin == origin_header && c.last_used.elapsed() <= POOL_IDLE_TTL)
+        {
             slot.take()
         } else {
+            slot.take();
             None
         }
     };
@@ -220,7 +238,8 @@ async fn send(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("close"));
     if !server_closed && !active.driver.is_finished() {
-        *POOL.lock().await = Some(active);
+        active.last_used = Instant::now();
+        *POOL.lock().unwrap() = Some(active);
     }
 
     Ok((status, headers, data))

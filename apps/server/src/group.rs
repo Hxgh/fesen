@@ -15,7 +15,7 @@ use std::{
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -101,14 +101,11 @@ impl AuthLimiter {
         }
     }
 
-    fn record_success(&mut self, ip: Option<IpAddr>, user: &str) {
+    fn record_success(&mut self, _ip: Option<IpAddr>, user: &str) {
         self.by_user.remove(user);
-        if let Some(addr) = ip {
-            self.by_ip.remove(&addr);
-        }
     }
 
-    fn bump_map<K: Eq + std::hash::Hash>(
+    fn bump_map<K: Eq + std::hash::Hash + Clone>(
         map: &mut HashMap<K, FailRecord>,
         key: K,
         now: Instant,
@@ -117,7 +114,15 @@ impl AuthLimiter {
         if map.len() >= AUTH_MAX_ENTRIES && !map.contains_key(&key) {
             map.retain(|_, r| r.is_live(now));
             if map.len() >= AUTH_MAX_ENTRIES {
-                map.clear();
+                let mut by_age: Vec<(Instant, K)> = map
+                    .iter()
+                    .map(|(k, r)| (r.window_start, k.clone()))
+                    .collect();
+                by_age.sort_unstable_by_key(|(ts, _)| *ts);
+                let drop_count = by_age.len() / 2;
+                for (_, old_key) in by_age.into_iter().take(drop_count.max(1)) {
+                    map.remove(&old_key);
+                }
             }
         }
         map.entry(key)
@@ -271,9 +276,13 @@ pub struct Group {
     view_gen: u64,
 }
 
+pub const CLOSE_NORMAL: u8 = 0;
+pub const CLOSE_REVOKED: u8 = 1;
+pub const CLOSE_UNAUTHORIZED: u8 = 2;
+
 pub struct Session {
     pub cancel: CancellationToken,
-    pub revoked: AtomicBool,
+    pub close_reason: AtomicU8,
     pub probe: String,
 }
 
@@ -319,7 +328,7 @@ impl Group {
         self.remove(&dev.id, false);
         let session = Arc::new(Session {
             cancel: CancellationToken::new(),
-            revoked: AtomicBool::new(false),
+            close_reason: AtomicU8::new(CLOSE_NORMAL),
             probe: if self.probe_udp {
                 store::secret()
             } else {
@@ -349,10 +358,14 @@ impl Group {
     }
 
     pub fn remove(&mut self, id: &str, revoked: bool) {
+        self.remove_with_reason(id, if revoked { CLOSE_REVOKED } else { CLOSE_NORMAL });
+    }
+
+    pub fn remove_with_reason(&mut self, id: &str, reason: u8) {
         if let Some(entry) = self.online.remove(id) {
             self.probes.remove(&entry.session.probe);
-            if revoked {
-                entry.session.revoked.store(true, Ordering::Release);
+            if reason != CLOSE_NORMAL {
+                entry.session.close_reason.store(reason, Ordering::Release);
             }
             entry.session.cancel.cancel();
         }
@@ -366,7 +379,7 @@ impl Group {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            self.remove(&id, true);
+            self.remove_with_reason(&id, CLOSE_UNAUTHORIZED);
         }
     }
 
@@ -554,11 +567,15 @@ impl Group {
                     .map_err(|_| Code::Busy)?;
                 Ok(false)
             }
-            Call::Ping => Ok(false),
+            Call::Ping => {
+                store::refresh_admin_device_token(&self.db, id);
+                Ok(false)
+            }
             Call::Logout => {
                 self.db
                     .execute("UPDATE devices SET token=NULL WHERE id=?1", [id])
                     .map_err(|_| Code::Internal)?;
+                store::delete_admin_device_tokens(&self.db, id);
                 self.remove(id, false);
                 Ok(true)
             }

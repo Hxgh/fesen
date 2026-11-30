@@ -140,6 +140,28 @@ pub unsafe extern "C" fn ph_core_start(
     }))
 }
 
+struct ReplyGuard {
+    context: usize,
+    reply: Callback,
+    sent: bool,
+}
+
+impl ReplyGuard {
+    fn send(mut self, bytes: &[u8]) {
+        self.sent = true;
+        unsafe { (self.reply)(self.context, bytes.as_ptr(), bytes.len()) };
+    }
+}
+
+impl Drop for ReplyGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let fallback = br#"{"error":"not_connected"}"#;
+            unsafe { (self.reply)(self.context, fallback.as_ptr(), fallback.len()) };
+        }
+    }
+}
+
 /// # Safety
 /// Engine must be live. Bytes must be readable for len bytes; reply must retain its context until called.
 #[unsafe(no_mangle)]
@@ -157,9 +179,14 @@ pub unsafe extern "C" fn ph_core_call(
     let engine = unsafe { &*engine };
     let data = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
     let core = engine.core.clone();
+    let guard = ReplyGuard {
+        context,
+        reply,
+        sent: false,
+    };
     engine.runtime.spawn(async move {
         let bytes = ipc::dispatch_bytes(&core, &data).await;
-        unsafe { reply(context, bytes.as_ptr(), bytes.len()) };
+        guard.send(&bytes);
     });
 }
 

@@ -75,11 +75,12 @@ impl Tls {
 
     async fn watch(self) {
         let mut last = Some(self.loaded);
+        let mut last_failed: Option<Option<(Stamp, Stamp)>> = None;
         let mut poll = interval(RELOAD_INTERVAL);
         loop {
             poll.tick().await;
             let next = stamps(&self.cert, &self.key).await.ok();
-            if next == last {
+            if next == last && last_failed.is_none() {
                 continue;
             }
             if let Some((cert, key)) = next.as_ref()
@@ -90,10 +91,12 @@ impl Tls {
                     .is_ok()
             {
                 println!("TLS 证书已更新");
-            } else {
+                last = next;
+                last_failed = None;
+            } else if last_failed.as_ref() != Some(&next) {
                 eprintln!("TLS 证书更新失败，继续使用上一次配置");
+                last_failed = Some(next);
             }
-            last = next;
         }
     }
 

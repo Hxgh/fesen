@@ -176,11 +176,15 @@ export function customize(
       void suggestFree(p);
     }, "button");
     const portRow = el("div", "host-ip-row", localPortInput, suggestBtn);
-    if (firstFwd) {
+    if (single && firstFwd) {
       portRow.append(button(t("access_turn_off"), () => {
-        localPortVal = "";
+        if (state.busy) return;
         clearPortErr();
-        void saveAll(true);
+        void switchForwardPort(firstFwd.service, firstFwd.target_ip, firstFwd.target_port, 0).then(() => {
+          if (dialogOpen && editor.open) {
+            customize(service, labelFor(service.id, state.status), routing, focusPort, onDone);
+          }
+        });
       }, "button"));
     }
     forwardChildren.push(portRow);
@@ -281,12 +285,16 @@ export function customize(
     const lPortText = forceClearForward ? "" : localPortVal.trim();
     const lPort = lPortText === "" ? 0 : Number(lPortText);
 
+    const matchingFwd = single
+      ? firstFwd
+      : existingFwds.find((f) => f.target_ip === tIp && f.target_port === tPort);
+
     if (lPortText !== "" && (!Number.isInteger(lPort) || lPort < 1 || lPort > 65535)) {
       localError = t("local_port_invalid");
       draw();
       return;
     }
-    if (lPort > 0 || forceClearForward || firstFwd) {
+    if (lPort > 0 || forceClearForward || (single && !!firstFwd)) {
       if (
         !/^\d{1,3}(\.\d{1,3}){3}$/.test(tIp)
         || toIp(toInt(tIp)) !== tIp
@@ -304,12 +312,12 @@ export function customize(
     draw();
     try {
       const needForwardChange = forceClearForward
-        || (lPort > 0 && (!firstFwd || firstFwd.local_port !== lPort || firstFwd.target_ip !== tIp || firstFwd.target_port !== tPort))
-        || (lPort === 0 && !!firstFwd);
+        || (lPort > 0 && (!matchingFwd || matchingFwd.local_port !== lPort))
+        || (lPort === 0 && !!matchingFwd);
 
       if (needForwardChange) {
         try {
-          if (firstFwd && (firstFwd.target_ip !== tIp || firstFwd.target_port !== tPort)) {
+          if (single && firstFwd && (firstFwd.target_ip !== tIp || firstFwd.target_port !== tPort)) {
             state.status = await request({
               op: "set_local_forward",
               service: service.id,

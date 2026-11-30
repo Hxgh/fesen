@@ -51,6 +51,13 @@ pub fn data_dir() -> io::Result<PathBuf> {
     known_folder(&FOLDERID_LocalAppData).map(|p| shell_path(&p).unwrap_or(p).join("fesen"))
 }
 
+pub fn should_autostart_connect() -> bool {
+    data_dir()
+        .ok()
+        .and_then(|dir| crate::local::Local::load(&dir).ok())
+        .is_some_and(|local| local.session.is_some() && local.auto_connect)
+}
+
 fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     let mut raw = std::ptr::null_mut::<u16>();
     unsafe {
@@ -634,11 +641,7 @@ impl Platform for Windows {
                         continue;
                     }
                     let ip = Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte);
-                    if !ip.is_loopback()
-                        && !ip.is_unicast_link_local()
-                        && !ip.is_unspecified()
-                        && !ip.is_multicast()
-                    {
+                    if (ip.octets()[0] & 0xe0) == 0x20 {
                         addresses.push(ip);
                     }
                 }

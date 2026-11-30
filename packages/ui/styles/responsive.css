@@ -38,10 +38,11 @@
   .port-num { min-width: 44px; }
 }
 @media (pointer: coarse) {
-  .port-row { min-height: max(var(--row-port), 40px); padding-block: 5px; }
-  .service-row { min-height: max(var(--row-srv), 48px); }
-  .icon-btn.sm { --btn-sz: max(var(--btn-sm), 28px); }
-  .icon-btn.md { --btn-sz: max(var(--btn-md), 30px); }
+  .port-row { min-height: max(var(--row-port), 44px); padding-block: 6px; }
+  .service-row { min-height: max(var(--row-srv), 50px); }
+  .icon-btn.sm { --btn-sz: max(var(--btn-sm), 34px); }
+  .icon-btn.md { --btn-sz: max(var(--btn-md), 38px); }
+  .icon-btn.lg { --btn-sz: max(var(--btn-lg), 40px); }
 }
 @media (max-width: 440px) {
   .toolbar { gap: 6px; }
@@ -57,7 +58,7 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
-  .brand-mark[data-state="connecting"] .yao-top { opacity: var(--yao-idle); }
-  .brand-mark[data-state="connecting"] .yao-mid,
-  .brand-mark[data-state="connecting"] .yao-bot { opacity: 0.85; }
+  .brand-mark[data-state="connecting"] g.yao-top[data-hot] { opacity: var(--yao-idle); }
+  .brand-mark[data-state="connecting"] g.yao-mid[data-hot],
+  .brand-mark[data-state="connecting"] g.yao-bot[data-hot] { opacity: 0.85; }
 }

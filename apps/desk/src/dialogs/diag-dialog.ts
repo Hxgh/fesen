@@ -15,9 +15,11 @@ let logFilter: LogFilter = "all";
 let logsCache: LogEntry[] = [];
 let verboseLogs = false;
 let trafficSnap: TrafficSnapshot | null = null;
+let trafficError = "";
 let trafficTimer: number | undefined;
 let trafficInFlight = false;
 let initialized = false;
+let diagBodyEl: HTMLElement | null = null;
 
 function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0 B";
@@ -198,11 +200,16 @@ async function pollTrafficOnce() {
     const status = await request({ op: "traffic", enabled: true }, false);
     if (diagDialog.open && activeTab === "traffic" && status.traffic) {
       trafficSnap = status.traffic;
-      renderDiag();
+      trafficError = "";
+      renderDiagBody();
     }
   } catch (err) {
     if (diagDialog.open && activeTab === "traffic") {
-      notify(failure(typeof err === "string" ? err : "not_connected"), true);
+      const nextErr = failure(typeof err === "string" ? err : "not_connected");
+      if (trafficError !== nextErr) {
+        trafficError = nextErr;
+        renderDiagBody();
+      }
     }
   } finally {
     trafficInFlight = false;
@@ -323,9 +330,9 @@ function renderTrafficChart(snap: TrafficSnapshot): HTMLElement {
   const anomalyCount = snap.flows.filter((f) => f.anomaly).length;
   const totalBytes = snap.total_tx_bytes + snap.total_rx_bytes;
   const summaryParts = [
-    `${isZh() ? "累计" : "Total"} ${formatBytes(totalBytes)}`,
-    isZh() ? `${snap.active_flows} 连接` : `${snap.active_flows} flows`,
-    `${isZh() ? "峰值" : "Peak"} ${formatRate(peak)}`,
+    `${t("diag_total_label")} ${formatBytes(totalBytes)}`,
+    t("diag_flows_count").replace("{n}", String(snap.active_flows)),
+    `${t("diag_peak_label")} ${formatRate(peak)}`,
   ];
 
   const metaRight = el(
@@ -369,6 +376,11 @@ function renderTrafficTab(body: HTMLElement) {
   };
 
   body.append(renderTrafficChart(snap));
+  if (trafficError) {
+    const errEl = el("p", "feedback error", trafficError);
+    errEl.setAttribute("role", "alert");
+    body.append(errEl);
+  }
 
   if (!snap.flows.length) {
     body.append(el("div", "diag-empty muted", t("diag_no_flows")));
@@ -440,12 +452,13 @@ function renderTrafficTab(body: HTMLElement) {
         void request({ op: "drop_flow", id: f.id }, false)
           .then((st) => {
             if (st.traffic) trafficSnap = st.traffic;
-            renderDiag();
+            renderDiagBody();
           })
           .catch(() => {});
       },
     });
     dropBtn.classList.add("diag-drop-icon-btn");
+    dropBtn.dataset.dropFlowId = String(f.id);
 
     const rowCls = [
       "diag-flow-row",
@@ -552,11 +565,38 @@ function renderLogsTab(body: HTMLElement) {
   body.append(box);
 }
 
+function renderDiagBody() {
+  if (!diagDialog.open) return;
+  if (!diagBodyEl || !diagDialog.contains(diagBodyEl)) {
+    renderDiag();
+    return;
+  }
+  const prevBodyScroll = diagBodyEl.scrollTop;
+  const prevLogScroll = diagBodyEl.querySelector<HTMLElement>(".diag-log-list")?.scrollTop ?? 0;
+  const focusedDropId = document.activeElement instanceof HTMLButtonElement
+    ? document.activeElement.dataset.dropFlowId
+    : undefined;
+  diagBodyEl.replaceChildren();
+  if (activeTab === "traffic") {
+    renderTrafficTab(diagBodyEl);
+  } else {
+    renderLogsTab(diagBodyEl);
+  }
+  if (prevBodyScroll) diagBodyEl.scrollTop = prevBodyScroll;
+  const list = diagBodyEl.querySelector<HTMLElement>(".diag-log-list");
+  if (list && prevLogScroll) list.scrollTop = prevLogScroll;
+  if (focusedDropId) {
+    diagBodyEl
+      .querySelector<HTMLButtonElement>(`button[data-drop-flow-id="${focusedDropId}"]`)
+      ?.focus({ preventScroll: true });
+  }
+}
+
 function renderDiag() {
   if (!diagDialog.open) return;
 
-  const prevBodyScroll = diagDialog.querySelector<HTMLElement>(".diag-body")?.scrollTop ?? 0;
-  const prevLogScroll = diagDialog.querySelector<HTMLElement>(".diag-log-list")?.scrollTop ?? 0;
+  const prevBodyScroll = diagBodyEl?.scrollTop ?? 0;
+  const prevLogScroll = diagBodyEl?.querySelector<HTMLElement>(".diag-log-list")?.scrollTop ?? 0;
 
   const title = el("h2", "", t("diag_title"));
   title.id = "diag-title";
@@ -566,6 +606,7 @@ function renderDiag() {
     const btn = button(t(key), () => {
       if (activeTab === id) return;
       activeTab = id;
+      trafficError = "";
       if (activeTab === "traffic") {
         startTrafficPolling();
       } else {
@@ -587,6 +628,7 @@ function renderDiag() {
   });
   const header = el("div", "dialog-header diag-header", el("div", "diag-head-left", title, tabs), closeBtn);
   const body = el("div", "dialog-body diag-body");
+  diagBodyEl = body;
 
   if (activeTab === "traffic") {
     renderTrafficTab(body);
@@ -598,6 +640,10 @@ function renderDiag() {
   if (prevBodyScroll) body.scrollTop = prevBodyScroll;
   const list = body.querySelector<HTMLElement>(".diag-log-list");
   if (list && prevLogScroll) list.scrollTop = prevLogScroll;
+}
+
+export function refreshDiagI18n() {
+  if (diagDialog.open) renderDiag();
 }
 
 export function openDiagnostics(tab: DiagTab = "logs") {

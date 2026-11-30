@@ -1,5 +1,5 @@
 import { createIconButton } from "../../../../packages/ui/icons.js";
-import { t } from "../i18n";
+import { failure, t } from "../i18n";
 import {
   cancelUpdateDownload,
   checkForUpdates,
@@ -285,7 +285,7 @@ function renderUpdateDialog(forceRebuild = false) {
   }
 
   if (u.status === "error") {
-    const msg = t(u.message as Parameters<typeof t>[0]);
+    const msg = failure(u.message);
     const alert = el("p", "feedback error", msg);
     alert.setAttribute("role", "alert");
     body.append(alert);
@@ -331,7 +331,13 @@ function renderUpdateDialog(forceRebuild = false) {
   } else if (u.status === "error") {
     footer.append(button(t("close"), () => updateDialog.close(), "button"));
     if (u.stage === "install" && u.version) {
-      footer.append(button(t("update_retry"), () => void confirmInstallUpdate(), "button primary"));
+      if (u.message === "update_verify_failed" || u.message === "update_not_ready") {
+        footer.append(button(t("update_redownload"), () => void startUpdateDownload(), "button primary"));
+      } else if (u.message === "install_permission" && !desktop) {
+        footer.append(button(t("update_install_android"), () => void confirmInstallUpdate(), "button primary"));
+      } else {
+        footer.append(button(t("update_retry"), () => void confirmInstallUpdate(), "button primary"));
+      }
     } else if (u.stage === "download" && u.version) {
       footer.append(button(t("update_retry"), () => void startUpdateDownload(), "button primary"));
     } else {
@@ -397,7 +403,7 @@ export function syncUpdateUi() {
   } else if (u.status === "installing") {
     ariaLabel = t("update_installing_title");
   } else if (u.status === "error") {
-    ariaLabel = t(u.message as Parameters<typeof t>[0]);
+    ariaLabel = failure(u.message);
   }
   updateTrigger.setAttribute("aria-label", ariaLabel);
   updateTrigger.title = ariaLabel;
@@ -459,10 +465,14 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): {
     btnText = t("update_installing_title");
     disabled = true;
   } else if (u.status === "error") {
-    statusText = t(u.message as Parameters<typeof t>[0]);
-    btnText = t("update_retry");
+    statusText = failure(u.message);
+    const needsRedownload = u.stage === "install"
+      && !!u.version
+      && (u.message === "update_verify_failed" || u.message === "update_not_ready");
+    btnText = t(needsRedownload ? "update_redownload" : "update_retry");
     onClick = () => {
-      if (u.stage === "install" && u.version) void confirmInstallUpdate();
+      if (needsRedownload) void startUpdateDownload();
+      else if (u.stage === "install" && u.version) void confirmInstallUpdate();
       else if (u.stage === "download" && u.version) void startUpdateDownload();
       else void checkForUpdates(false);
       redrawSettings();

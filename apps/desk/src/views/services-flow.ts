@@ -151,7 +151,7 @@ function restorePromptCard(profile: DeviceProfile) {
   const bodyText = t("restore_banner_body")
     .replace("{shares}", String(profile.shares.length))
     .replace("{forwards}", String(profile.forwards.length));
-  const osEl = osBadge(profile.os, "device");
+  const osEl = osBadge(profile.os, { fallback: "device", local: true, prefix: t("badge_local") });
   return el(
     "div",
     "restore-card",
@@ -345,12 +345,9 @@ export function updateServicesFlow(data: Status) {
         el("span", "count", String(totalSelfServices)),
       ),
     );
-    const localActive = localShares.some((s) => data.active.includes(s.id));
     const localBucket = hasLocal ? [renderLocalBucket(localShares, localEntries, data, false, searching)] : [];
     const remoteBuckets = selfRemoteBuckets.map((bucket) => renderDeviceBucket(bucket, data, routing, false, searching));
-    const bodyChildren: HTMLElement[] = localActive
-      ? [...localBucket, ...remoteBuckets]
-      : [...remoteBuckets, ...localBucket];
+    const bodyChildren: HTMLElement[] = [...localBucket, ...remoteBuckets];
     const body = el("div", "account-body", ...bodyChildren);
     body.hidden = !acctExpanded;
     listNodes.push(el("div", "account-group", head, body));

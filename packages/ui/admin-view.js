@@ -36,6 +36,7 @@ function el(tag, cls = "", ...children) {
  *     deviceId?: string | null,
  *   },
  *   onData?: (data: any) => void,
+ *   onPasswordChanged?: () => void,
  *   onUnauthorized?: () => void,
  * }} opts
  */
@@ -208,12 +209,18 @@ export function createAdminWorkspace(opts) {
         passInput.value = "";
       }
       submitting = true;
+      dialog.dataset.busy = "1";
       submitBtn.disabled = true;
       cancelBtn.disabled = true;
       errBox.hidden = true;
       try {
         await transport.action(payload);
         dialog.close();
+        if (key === "change_password" && opts.onPasswordChanged) {
+          data = null;
+          opts.onPasswordChanged();
+          return;
+        }
         await refresh();
       } catch (err) {
         if (err === "unauthorized" || err?.status === 401) {
@@ -226,6 +233,7 @@ export function createAdminWorkspace(opts) {
         errBox.hidden = false;
       } finally {
         submitting = false;
+        delete dialog.dataset.busy;
         submitBtn.disabled = false;
         cancelBtn.disabled = false;
       }
@@ -365,16 +373,24 @@ export function createAdminWorkspace(opts) {
     if (tab >= keys.length) tab = 0;
     navEl.setAttribute("role", "tablist");
     navEl.setAttribute("aria-label", t("workspace"));
-    navEl.replaceChildren(...keys.map((key, idx) => {
+    const tabBtns = keys.map((key, idx) => {
       const b = el("button", "", t(key));
       b.type = "button";
       b.setAttribute("role", "tab");
       b.setAttribute("aria-selected", String(idx === tab));
-      b.setAttribute("aria-current", idx === tab ? "page" : "false");
+      b.tabIndex = idx === tab ? 0 : -1;
       b.append(el("span", "count", String(counts[idx])));
       b.addEventListener("click", () => setTabIndex(idx));
+      b.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+        event.preventDefault();
+        const next = (idx + (event.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length;
+        setTabIndex(next);
+        tabBtns[next]?.focus();
+      });
       return b;
-    }));
+    });
+    navEl.replaceChildren(...tabBtns);
   }
 
   function buildToolbarButtons() {
@@ -429,7 +445,14 @@ export function createAdminWorkspace(opts) {
       body.append(err);
     }
     if (!data) {
-      body.append(el("p", "loading", loading ? t("loading") : (errorText || t("loading"))));
+      if (loading || !errorText) {
+        body.append(el("p", "loading", t("loading")));
+      } else {
+        const retryBtn = el("button", "button", t("refresh"));
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", () => void refresh());
+        body.append(el("div", "empty", retryBtn));
+      }
       panel.append(body);
       return panel;
     }

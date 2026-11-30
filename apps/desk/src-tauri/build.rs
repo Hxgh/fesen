@@ -1,6 +1,6 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../tauri.conf.json");
-    if let Ok(raw) = std::fs::read_to_string("../tauri.conf.json")
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+    if let Ok(raw) = std::fs::read_to_string("tauri.conf.json")
         && let Some(ver) = raw.lines().find_map(|line| {
             let trimmed = line.trim();
             let rest = trimmed.strip_prefix("\"version\"")?;
@@ -16,11 +16,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let host = "../native/macos/Host.swift";
-        let accessory = "../native/macos/Accessory.swift";
         let preference = "../native/macos/MenuBarPreference.swift";
         let physical = "../../core/native/macos/PhysicalNetwork.swift";
         let header = "../../core/native/macos/Core.h";
-        for input in [host, accessory, preference, physical, header] {
+        for input in [host, preference, physical, header] {
             println!("cargo:rerun-if-changed={input}");
         }
         let out =
@@ -43,7 +42,6 @@ fn main() {
                 header,
                 "-emit-object",
                 host,
-                accessory,
                 preference,
                 physical,
                 "-o",

@@ -172,6 +172,28 @@ async fn add_quick_tile(window: tauri::Webview, app: tauri::AppHandle) -> Result
 }
 
 #[cfg(target_os = "android")]
+#[tauri::command]
+async fn sync_android_theme(
+    window: tauri::Webview,
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    tauri_plugin_fesen::set_theme(&app, &mode).await
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn android_move_to_back(window: tauri::Webview, app: tauri::AppHandle) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    tauri_plugin_fesen::move_to_back(&app).await
+}
+
+#[cfg(target_os = "android")]
 async fn call(app: &tauri::AppHandle, request: Value, launch: bool) -> Result<Value, String> {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -300,7 +322,9 @@ pub fn run() {
         cancel_update_download,
         install_update,
         open_release_url,
-        add_quick_tile
+        add_quick_tile,
+        sync_android_theme,
+        android_move_to_back
     ]);
     #[cfg(windows)]
     let app = app.invoke_handler(tauri::generate_handler![
@@ -365,6 +389,16 @@ pub fn run() {
             } else {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
+                    #[cfg(windows)]
+                    if !fesen_core::platform::windows::should_autostart_connect() {
+                        if !handle
+                            .get_webview_window("main")
+                            .is_some_and(|w| w.is_visible().unwrap_or(false))
+                        {
+                            handle.exit(0);
+                        }
+                        return;
+                    }
                     let show_window = || {
                         if let Some(window) = handle.get_webview_window("main") {
                             let _ = window.unminimize();

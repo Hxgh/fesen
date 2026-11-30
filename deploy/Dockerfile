@@ -1,12 +1,15 @@
-FROM --platform=$BUILDPLATFORM rust:1.90-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1.90.0-bookworm AS build
 ARG TARGETARCH
 ARG BUILDARCH
 WORKDIR /src
 RUN if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
-      apt-get update && apt-get install -y --no-install-recommends \
-        $([ "$TARGETARCH" = "arm64" ] && echo "gcc-aarch64-linux-gnu libc6-dev-arm64-cross" || echo "gcc-x86-64-linux-gnu libc6-dev-amd64-cross") \
-      && rm -rf /var/lib/apt/lists/*; \
-      rustup target add $([ "$TARGETARCH" = "arm64" ] && echo "aarch64-unknown-linux-gnu" || echo "x86_64-unknown-linux-gnu"); \
+      case "$TARGETARCH" in \
+        arm64) pkg="gcc-aarch64-linux-gnu libc6-dev-arm64-cross"; tgt="aarch64-unknown-linux-gnu" ;; \
+        amd64) pkg="gcc-x86-64-linux-gnu libc6-dev-amd64-cross"; tgt="x86_64-unknown-linux-gnu" ;; \
+        *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+      esac; \
+      apt-get update && apt-get install -y --no-install-recommends $pkg && rm -rf /var/lib/apt/lists/*; \
+      rustup target add "$tgt"; \
     fi
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
@@ -24,12 +27,14 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},sharing=locked,target=/us
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       cargo build --locked --release -p fesen-server --target aarch64-unknown-linux-gnu && \
       cp target/aarch64-unknown-linux-gnu/release/fesen-server /tmp/fesen-server; \
-    else \
+    elif [ "$TARGETARCH" = "amd64" ]; then \
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
       CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
       AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
       cargo build --locked --release -p fesen-server --target x86_64-unknown-linux-gnu && \
       cp target/x86_64-unknown-linux-gnu/release/fesen-server /tmp/fesen-server; \
+    else \
+      echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1; \
     fi && \
     install -d -m 0700 -o 10001 -g 10001 /tmp/state
 

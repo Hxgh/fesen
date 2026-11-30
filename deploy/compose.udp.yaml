@@ -2,5 +2,6 @@ services:
   server:
     environment:
       FESEN_UDP: 0.0.0.0:4455
+      FESEN_PUBLIC_UDP_PORT: ${FESEN_PUBLIC_UDP_PORT:-4455}
     ports:
-      - "4455:4455/udp"
+      - "${FESEN_PUBLIC_UDP_PORT:-4455}:4455/udp"
