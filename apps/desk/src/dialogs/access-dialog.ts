@@ -117,6 +117,7 @@ export function customize(
           variant: "ghost",
           size: "sm",
           onClick: () => {
+            if (state.busy) return;
             void switchForwardPort(f.service, f.target_ip, f.target_port, 0).then(() => {
               if (dialogOpen && editor.open) {
                 customize(service, labelFor(service.id, state.status), routing, focusPort, onDone);
@@ -124,6 +125,7 @@ export function customize(
             });
           },
         });
+        rm.disabled = state.busy;
         return el(
           "div",
           "fwd-chip",
@@ -172,12 +174,14 @@ export function customize(
       syncForwardStatus();
     });
     const suggestBtn = button(t("local_port_suggest"), () => {
+      if (state.busy) return;
       const p = Number(localPortVal) || Number(targetPortVal) || undefined;
       void suggestFree(p);
     }, "button");
+    suggestBtn.disabled = state.busy;
     const portRow = el("div", "host-ip-row", localPortInput, suggestBtn);
     if (single && firstFwd) {
-      portRow.append(button(t("access_turn_off"), () => {
+      const turnOffBtn = button(t("access_turn_off"), () => {
         if (state.busy) return;
         clearPortErr();
         void switchForwardPort(firstFwd.service, firstFwd.target_ip, firstFwd.target_port, 0).then(() => {
@@ -185,7 +189,9 @@ export function customize(
             customize(service, labelFor(service.id, state.status), routing, focusPort, onDone);
           }
         });
-      }, "button"));
+      }, "button");
+      turnOffBtn.disabled = state.busy;
+      portRow.append(turnOffBtn);
     }
     forwardChildren.push(portRow);
     body.append(el("div", "access-card", ...forwardChildren));

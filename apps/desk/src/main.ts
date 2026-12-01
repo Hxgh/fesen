@@ -24,7 +24,7 @@ import {
   theme,
 } from "./app/runtime";
 import { openSettings, refreshSettingsIfOpen } from "./dialogs/settings-dialog";
-import { openDiagnostics, refreshDiagI18n } from "./dialogs/diag-dialog";
+import { openDiagnostics, refreshDiagI18n, syncDiagDialog } from "./dialogs/diag-dialog";
 import { addShare } from "./dialogs/share-dialog";
 import { checkSiteDialog, refreshSiteDialogI18n } from "./dialogs/site-dialog";
 import { initUpdateUi, syncUpdateUi, updateTrigger } from "./dialogs/update-dialog";
@@ -117,7 +117,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (mod && event.shiftKey && key === "m") {
-    if (!state.status?.member || !state.status.admin_ready) return;
+    if (!state.status?.member || !state.status.admin_ready || anyDialogOpen()) return;
     event.preventDefault();
     selectTab(state.tab === "admin" ? "services" : "admin");
     return;
@@ -184,6 +184,8 @@ function buildConnectionControl(data: Status): HTMLElement {
     tone: online ? "accent" : "muted",
     spinning: connecting,
     onClick: () => {
+      if (state.busy) return;
+      closePopoverMenu();
       if (online) {
         confirmDisconnect(data);
       } else {
@@ -191,6 +193,7 @@ function buildConnectionControl(data: Status): HTMLElement {
       }
     },
   });
+  b.disabled = state.busy;
   b.setAttribute("data-connect-btn", "1");
   b.setAttribute("aria-pressed", String(running));
   return b;
@@ -212,14 +215,22 @@ for (const dlg of [editor, settingsDialog, diagDialog]) {
   dialogActiveObserver.observe(dlg, { attributes: true, attributeFilter: ["open", "data-mode"] });
 }
 
-function buildTrafficControl(): HTMLElement {
+function buildTrafficControl(data: Status): HTMLElement {
+  const online = !!data.online;
+  const tip = online
+    ? t("diag_live_traffic")
+    : `${t("diag_live_traffic")} · ${t(data.running ? "status_connecting" : "status_disconnected")}`;
   const b = createIconButton({
     icon: "activity",
-    title: t("diag_live_traffic"),
+    title: tip,
     variant: "solid",
     size: "lg",
-    onClick: () => openDiagnostics("traffic"),
+    onClick: () => {
+      if (!state.status?.online) return;
+      openDiagnostics("traffic");
+    },
   });
+  b.disabled = !online;
   b.setAttribute("data-traffic-btn", "1");
   b.setAttribute("aria-haspopup", "dialog");
   return b;
@@ -227,6 +238,7 @@ function buildTrafficControl(): HTMLElement {
 
 function renderApp(force = false) {
   checkSiteDialog();
+  syncDiagDialog();
   showError();
   const data = state.status;
   const blocked = !!data?.auto_share_blocked;
@@ -402,7 +414,7 @@ function renderApp(force = false) {
     ...(adminBtn && adminSep ? [adminBtn, adminSep] : []),
     ...(state.tab === "services" ? [addShare()] : []),
     buildConnectionControl(data),
-    buildTrafficControl(),
+    buildTrafficControl(data),
   );
   syncTopbarDialogButtons();
   if (restoreAdminBtnFocus && adminBtn) {

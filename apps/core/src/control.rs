@@ -303,13 +303,84 @@ fn candidates(host: &[SocketAddrV4], observed: &[SocketAddrV4], ipv6: &[SocketAd
     }
 }
 
+const WAKE_WALL_JUMP: Duration = Duration::from_secs(15);
+const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickDecision {
+    Reconnect,
+    Active {
+        refresh_candidates: bool,
+        send_ping: bool,
+    },
+}
+
+struct ControlHealth {
+    last_ping: Instant,
+    last_ping_wall: SystemTime,
+    last_wall: SystemTime,
+    last_view_wall: SystemTime,
+    wake_probe_deadline: Option<Instant>,
+}
+
+impl ControlHealth {
+    fn new(now_mono: Instant, now_wall: SystemTime) -> Self {
+        Self {
+            last_ping: now_mono - HEARTBEAT,
+            last_ping_wall: now_wall.checked_sub(HEARTBEAT).unwrap_or(now_wall),
+            last_wall: now_wall,
+            last_view_wall: now_wall,
+            wake_probe_deadline: None,
+        }
+    }
+
+    fn on_view(&mut self, now_wall: SystemTime) {
+        self.last_view_wall = now_wall;
+        self.last_wall = now_wall;
+        self.wake_probe_deadline = None;
+    }
+
+    fn on_result(&mut self) {
+        self.wake_probe_deadline = None;
+    }
+
+    fn on_tick(&mut self, now_mono: Instant, now_wall: SystemTime) -> TickDecision {
+        let wall_jump = now_wall.duration_since(self.last_wall).unwrap_or_default();
+        let view_stale = now_wall
+            .duration_since(self.last_view_wall)
+            .unwrap_or_default();
+        self.last_wall = now_wall;
+        if view_stale > LEASE {
+            return TickDecision::Reconnect;
+        }
+        let woke = wall_jump > WAKE_WALL_JUMP;
+        if woke && self.wake_probe_deadline.is_none() {
+            self.wake_probe_deadline = Some(now_mono + WAKE_PROBE_TIMEOUT);
+        }
+        let ping_due = woke
+            || now_mono.saturating_duration_since(self.last_ping) >= HEARTBEAT
+            || now_wall
+                .duration_since(self.last_ping_wall)
+                .unwrap_or_default()
+                >= HEARTBEAT;
+        if ping_due {
+            self.last_ping = now_mono;
+            self.last_ping_wall = now_wall;
+        }
+        TickDecision::Active {
+            refresh_candidates: woke,
+            send_ping: ping_due,
+        }
+    }
+}
+
 impl Worker {
     async fn run(mut self, core: Arc<Core>, link: Arc<Link>) {
         link.direct.set_log(core.log.clone());
         let mut pending: HashMap<u64, (Instant, Reply)> = HashMap::new();
         let mut seq = 1u64;
         let mut registered = interval(HEARTBEAT / 2);
-        let mut last_ping = Instant::now() - HEARTBEAT;
+        registered.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut expiry = Instant::now() + LEASE;
         let mut host = link.direct.candidates(core.network().addresses);
         let mut local_ipv6 = link.direct.candidates6();
@@ -319,8 +390,7 @@ impl Worker {
             .into_iter()
             .filter(|ip| (ip.octets()[0] & 0xe0) == 0x20)
             .collect();
-        let mut last_wall = SystemTime::now();
-        let mut last_view_wall = SystemTime::now();
+        let mut health = ControlHealth::new(Instant::now(), SystemTime::now());
         let mut candidate_ticks: u8 = 0;
         let (observed, mut observations) = mpsc::channel(1);
         if let Some(stun) = self.stun.take() {
@@ -371,6 +441,15 @@ impl Worker {
                     biased;
                     _ = link.direct.cancel.cancelled() => return Ok(()),
                     _ = tokio::time::sleep_until(expiry) => return Err(Code::NotConnected),
+                    _ = async {
+                        match health.wake_probe_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        core.log.record("WARN", "ctl", "system wake or control stall detected; reconnecting");
+                        return Err(Code::NotConnected);
+                    }
                     data = self.ws.next() => {
                         let Some(Ok(message)) = data else { return Err(Code::NotConnected) };
                         match message {
@@ -379,15 +458,18 @@ impl Worker {
                                 match serde_json::from_str::<Event>(&text).map_err(|_| Code::Invalid)? {
                                 Event::View { view } => {
                                     expiry = Instant::now() + LEASE;
-                                    last_view_wall = SystemTime::now();
+                                    health.on_view(SystemTime::now());
                                     core.update_view(&link, view);
                                 }
                                 Event::Sync { prefs, profiles } => {
                                     core.update_sync(&link, prefs, profiles);
                                 }
-                                Event::Result { seq, error } => if let Some((_, ret)) = pending.remove(&seq) {
-                                    let _ = ret.send(error.map_or(Ok(()), Err));
-                                },
+                                Event::Result { seq, error } => {
+                                    health.on_result();
+                                    if let Some((_, ret)) = pending.remove(&seq) {
+                                        let _ = ret.send(error.map_or(Ok(()), Err));
+                                    }
+                                }
                                 Event::Punch { peer, candidates, ipv6 } => {
                                     if candidates.len() <= MAX_CANDIDATES + 1
                                         && ipv6.len() <= MAX_IPV6_CANDIDATES
@@ -424,19 +506,21 @@ impl Worker {
                         }
                     }
                     _ = registered.tick() => {
-                        let now_wall = SystemTime::now();
-                        let wall_jump = now_wall.duration_since(last_wall).unwrap_or_default();
-                        let view_stale = now_wall.duration_since(last_view_wall).unwrap_or_default();
-                        last_wall = now_wall;
-                        if wall_jump > Duration::from_secs(20) || view_stale > LEASE {
-                            core.log.record("WARN", "ctl", "system wake or control stall detected; reconnecting");
-                            return Err(Code::NotConnected);
-                        }
+                        let (refresh_candidates, send_ping) = match health.on_tick(Instant::now(), SystemTime::now()) {
+                            TickDecision::Reconnect => {
+                                core.log.record("WARN", "ctl", "system wake or control stall detected; reconnecting");
+                                return Err(Code::NotConnected);
+                            }
+                            TickDecision::Active {
+                                refresh_candidates,
+                                send_ping,
+                            } => (refresh_candidates, send_ping),
+                        };
                         if let Some((server, probe)) = &self.probe {
                             link.direct.probe(probe, *server);
                         }
                         candidate_ticks = candidate_ticks.wrapping_add(1);
-                        if candidate_ticks >= 6 {
+                        if refresh_candidates || candidate_ticks >= 6 {
                             candidate_ticks = 0;
                             let next_host = link.direct.candidates(core.network().addresses);
                             let platform_v6: Vec<_> = core
@@ -460,8 +544,7 @@ impl Worker {
                                 core.traffic.add_control_tx(n);
                             }
                         }
-                        if last_ping.elapsed() >= HEARTBEAT {
-                            last_ping = Instant::now();
+                        if send_ping {
                             let n = send(&mut self.ws, &Request { seq: 0, call: Call::Ping }).await?;
                             core.traffic.add_control_tx(n);
                         }
@@ -479,5 +562,102 @@ impl Worker {
         }.await;
         link.direct.close();
         core.link_ended(&link, result.err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wall_jump_triggers_wake_probe_and_recovers_on_pong_without_disconnect() {
+        let t0 = Instant::now();
+        let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut health = ControlHealth::new(t0, w0);
+
+        // Simulated 28s Android background CPU freeze where monotonic clock barely ticked.
+        let t1 = t0 + Duration::from_secs(2);
+        let w1 = w0 + Duration::from_secs(28);
+        assert_eq!(
+            health.on_tick(t1, w1),
+            TickDecision::Active {
+                refresh_candidates: true,
+                send_ping: true,
+            }
+        );
+        assert_eq!(health.wake_probe_deadline, Some(t1 + WAKE_PROBE_TIMEOUT));
+
+        // Server answers Ping (Event::Result) -> clears wake probe without reconnecting.
+        health.on_result();
+        assert_eq!(health.wake_probe_deadline, None);
+    }
+
+    #[test]
+    fn frozen_monotonic_clock_still_pings_on_wall_heartbeat_and_expires_past_lease() {
+        let t0 = Instant::now();
+        let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
+        let mut health = ControlHealth::new(t0, w0);
+        assert_eq!(
+            health.on_tick(t0, w0),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true,
+            }
+        );
+
+        // Two consecutive 12s sleeps (< WAKE_WALL_JUMP) with frozen monotonic clock (1s each):
+        let t1 = t0 + Duration::from_secs(1);
+        let w1 = w0 + Duration::from_secs(12);
+        assert_eq!(
+            health.on_tick(t1, w1),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true,
+            }
+        );
+        assert_eq!(health.wake_probe_deadline, None);
+
+        // Receiving Event::View right after wake resets last_wall and view freshness.
+        let w2 = w1 + Duration::from_secs(2);
+        health.on_view(w2);
+        assert_eq!(
+            health.on_tick(t1 + Duration::from_secs(1), w2),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: false,
+            }
+        );
+
+        // Sleeping past LEASE (60s) with no View must reconnect immediately.
+        assert_eq!(
+            health.on_tick(t1 + Duration::from_secs(2), w2 + LEASE + Duration::from_secs(1)),
+            TickDecision::Reconnect
+        );
+    }
+
+    #[test]
+    fn backwards_wall_clock_jump_falls_back_to_monotonic_heartbeat() {
+        let t0 = Instant::now();
+        let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000_000);
+        let mut health = ControlHealth::new(t0, w0);
+        assert_eq!(
+            health.on_tick(t0, w0),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true,
+            }
+        );
+
+        // NTP step backwards by 5 minutes: no false wake, still pings when monotonic >= HEARTBEAT.
+        let t1 = t0 + HEARTBEAT;
+        let w_back = w0 - Duration::from_secs(300);
+        assert_eq!(
+            health.on_tick(t1, w_back),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true,
+            }
+        );
+        assert_eq!(health.wake_probe_deadline, None);
     }
 }

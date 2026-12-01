@@ -1,6 +1,8 @@
 import { createIconButton } from "../../../../packages/ui/icons.js";
+import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import { failure, isZh, t } from "../i18n";
 import { request } from "../app/runtime";
+import { state } from "../model/state";
 import type { FlowKind, LogEntry, TrafficSnapshot } from "../model/types";
 import { button, el, notify } from "../ui/dom";
 
@@ -459,6 +461,7 @@ function renderTrafficTab(body: HTMLElement) {
     });
     dropBtn.classList.add("diag-drop-icon-btn");
     dropBtn.dataset.dropFlowId = String(f.id);
+    dropBtn.disabled = !state.status?.online;
 
     const rowCls = [
       "diag-flow-row",
@@ -601,9 +604,12 @@ function renderDiag() {
   const title = el("h2", "", t("diag_title"));
   title.id = "diag-title";
 
+  const online = !!state.status?.online;
+  const offlineTip = state.status?.running ? t("status_connecting") : t("status_disconnected");
   const tabs = el("div", "segmented diag-head-tabs");
   for (const [id, key] of [["traffic", "diag_live_traffic"], ["logs", "diag_view_logs"]] as const) {
     const btn = button(t(key), () => {
+      if (id === "traffic" && !state.status?.online) return;
       if (activeTab === id) return;
       activeTab = id;
       trafficError = "";
@@ -615,7 +621,12 @@ function renderDiag() {
       }
       renderDiag();
     }, id === activeTab ? "active" : "");
+    btn.dataset.diagTab = id;
     btn.setAttribute("aria-pressed", String(id === activeTab));
+    if (id === "traffic") {
+      btn.disabled = !online;
+      if (!online) btn.title = `${t(key)} · ${offlineTip}`;
+    }
     tabs.append(btn);
   }
 
@@ -646,7 +657,29 @@ export function refreshDiagI18n() {
   if (diagDialog.open) renderDiag();
 }
 
+export function syncDiagDialog() {
+  if (!diagDialog.open) return;
+  const online = !!state.status?.online;
+  if (!online && activeTab === "traffic") {
+    stopTrafficPolling(true);
+    diagDialog.close();
+    return;
+  }
+  const trafficTabBtn = diagDialog.querySelector<HTMLButtonElement>('button[data-diag-tab="traffic"]');
+  if (trafficTabBtn) {
+    trafficTabBtn.disabled = !online;
+    trafficTabBtn.title = online
+      ? ""
+      : `${t("diag_live_traffic")} · ${t(state.status?.running ? "status_connecting" : "status_disconnected")}`;
+  }
+}
+
 export function openDiagnostics(tab: DiagTab = "logs") {
+  closePopoverMenu();
+  const online = !!state.status?.online;
+  if (tab === "traffic" && !online) {
+    return;
+  }
   if (!initialized) {
     initialized = true;
     diagDialog.addEventListener("click", (event) => {

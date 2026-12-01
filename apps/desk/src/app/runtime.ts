@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { failure, t } from "../i18n";
 import { createTrigram } from "../../../../packages/ui/icons.js";
+import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import { createScale, createTheme } from "../../../../packages/ui/theme.js";
 import { desktop, mac, persistViewMode, state, toggleCollapsedKey } from "../model/state";
 import type { BrandState, Reply, Request, Status, ViewMode } from "../model/types";
@@ -131,6 +132,10 @@ export function syncBrand(instant = false) {
     lastBrandTip = tip;
     brandBadge.title = tip;
   }
+  const connectBtn = actions.querySelector<HTMLButtonElement>('[data-connect-btn="1"]');
+  if (connectBtn) connectBtn.disabled = state.busy;
+  const trafficBtn = actions.querySelector<HTMLButtonElement>('[data-traffic-btn="1"]');
+  if (trafficBtn) trafficBtn.disabled = !state.status?.online;
 }
 
 syncBrand(true);
@@ -198,6 +203,7 @@ export function showDialog(
   footerNodes: HTMLElement[] = [],
   coreErrors = true,
 ) {
+  closePopoverMenu();
   editor.classList.remove("dialog-wide");
   const header = dialogHeader(title, () => { if (!state.busy) editor.close(); });
   const body = el("div", "dialog-body", ...bodyNodes);
@@ -223,6 +229,7 @@ export function edit(
   handler: (data: FormData) => void,
   ...inputs: HTMLElement[]
 ) {
+  closePopoverMenu();
   editor.classList.remove("dialog-wide");
   const header = dialogHeader(title, () => { if (!state.busy) editor.close(); });
   const warning = el("p", "feedback error");

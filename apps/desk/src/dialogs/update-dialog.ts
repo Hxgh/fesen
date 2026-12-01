@@ -1,4 +1,5 @@
 import { createIconButton } from "../../../../packages/ui/icons.js";
+import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import { failure, t } from "../i18n";
 import {
   cancelUpdateDownload,
@@ -351,6 +352,7 @@ function renderUpdateDialog(forceRebuild = false) {
 }
 
 export function openUpdateDialog() {
+  closePopoverMenu();
   updateDialog.tabIndex = -1;
   if (!updateDialog.open) {
     updateDialog.showModal();

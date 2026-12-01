@@ -1,6 +1,7 @@
 import { failure, t } from "../i18n";
 import { createIconButton, targetOsPill } from "../../../../packages/ui/icons.js";
 import { meaningfulHostName, singleIp, singlePort } from "../../../../packages/ui/host-card.js";
+import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import { act, applyJoinLink, edit, editor, render, request, showDialog, showError, syncBrand } from "../app/runtime";
 import { effectiveKind, endpoint, inferDefaultKind, inputRanges, isUsableHostIp, parsePortEntries, ranges } from "../model/net";
 import { isActiveShare, state } from "../model/state";
@@ -183,6 +184,7 @@ type DraftPort = {
 };
 
 export function openAddShare(prefill?: { ip?: string; name?: string }) {
+  closePopoverMenu();
   state.message = "";
   if (!prefill) editor.dataset.mode = "new_share";
   else delete editor.dataset.mode;
@@ -485,7 +487,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     if (emptyDetect && !items.length) portsBox.append(el("div", "ports-empty-note", t("host_none_open")));
     for (const item of items) {
       const cb = el("input");
-      Object.assign(cb, { type: "checkbox", checked: item.checked });
+      Object.assign(cb, { type: "checkbox", checked: item.checked, disabled: probingAll || state.busy });
       const rowCls = `host-service-item${item.checked ? " checked" : item.saved ? " removing" : ""}`;
       const row = el("div", rowCls);
       const detailEl = el("span", "host-service-detail", itemMetaText(item));
@@ -513,6 +515,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
         else if (k !== "ssh") item.osHint = undefined;
         syncHeaderMeta();
       });
+      kindSel.disabled = probingAll || state.busy;
       const removeBtn = createIconButton({
         icon: item.saved && !item.checked ? "refresh" : "close",
         title: t(item.saved && !item.checked ? "save" : "remove"),
@@ -529,6 +532,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
           }
         },
       });
+      removeBtn.disabled = probingAll || state.busy;
 
       const httpCode = item.httpStatus !== undefined
         ? el("span", item.httpStatus >= 400 ? "http-code bad" : "http-code", String(item.httpStatus))
@@ -659,10 +663,14 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     syncHeaderMeta();
     updateSubmit();
 
+    const removeHostBtn = manageMode
+      ? button(t("remove_host"), () => confirmRemoveHost(initialIp, meaningfulHostName(oldHostName, initialIp, null), initialExisting), "button ghost text-danger leading")
+      : null;
+    if (removeHostBtn) removeHostBtn.disabled = probingAll || state.busy;
     const footer = el(
       "div",
       "dialog-footer",
-      ...(manageMode ? [button(t("remove_host"), () => confirmRemoveHost(initialIp, meaningfulHostName(oldHostName, initialIp, null), initialExisting), "button ghost text-danger leading")] : []),
+      ...(removeHostBtn ? [removeHostBtn] : []),
       button(t("cancel"), () => { if (!state.busy) editor.close(); }, "button"),
       saveBtn,
     );

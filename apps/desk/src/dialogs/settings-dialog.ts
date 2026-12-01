@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { failure, i18n, t } from "../i18n";
 import { osBadge } from "../../../../packages/ui/icons.js";
 import { groupByHost, singleIp } from "../../../../packages/ui/host-card.js";
+import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import { createGeneralSettingsItems, createSettingsItem, openSettingsModal } from "../../../../packages/ui/settings.js";
 import { act, edit, editor, render, request, scale, serverHost, settingsDialog, showDialog, syncBrand, theme } from "../app/runtime";
 import { desktop, mac, state } from "../model/state";
@@ -89,14 +90,23 @@ function openRuleBackupsDialog() {
         }).catch((err) => notify(failure(err), true));
       }, "button");
       const delBtn = tool("close", t("delete_backup"), () => {
+        if (!state.status?.online || state.busy) return;
+        delBtn.disabled = true;
         void request({ op: "delete_profile", machine_id: p.machine_id }, false)
           .then((next) => {
             state.status = next;
             render(true);
             if (editor.open) draw();
           })
-          .catch((err) => notify(failure(err), true));
+          .catch((err) => {
+            delBtn.disabled = !state.status?.online || state.busy;
+            notify(failure(err), true);
+          });
       });
+      if (!state.status?.online) {
+        delBtn.disabled = true;
+        delBtn.title = `${t("delete_backup")} · ${t("status_disconnected")}`;
+      }
       const chips = backupRuleChips(p, true);
       return el(
         "div",
@@ -122,6 +132,7 @@ function openRuleBackupsDialog() {
 }
 
 export function openSettings() {
+  closePopoverMenu();
   let currentBehavior = getCloseBehavior();
   let saveError = false;
   let prefAutoStart: boolean | null = null;
@@ -306,7 +317,7 @@ export function openSettings() {
         const connSeg = el("div", "segmented");
         for (const [val, key] of [[true, "connect_auto"], [false, "connect_manual"]] as const) {
           const btn = button(t(key), () => {
-            if (prefAutoConnect === val) return;
+            if (pendingAutoConnect !== null || prefAutoConnect === val) return;
             pendingAutoConnect = val;
             redraw();
             void request({ op: "set_preferences", auto_connect: val }, false)
@@ -316,6 +327,7 @@ export function openSettings() {
                 if (settingsDialog.open) redraw();
               });
           }, val === prefAutoConnect ? "active" : "");
+          btn.disabled = pendingAutoConnect !== null;
           btn.setAttribute("aria-pressed", String(val === prefAutoConnect));
           connSeg.append(btn);
         }
@@ -324,7 +336,7 @@ export function openSettings() {
         const shareSeg = el("div", "segmented");
         for (const [val, key] of [[true, "restore_same_net"], [false, "restore_off"]] as const) {
           const btn = button(t(key), () => {
-            if (prefAutoShare === val) return;
+            if (pendingAutoShare !== null || prefAutoShare === val) return;
             pendingAutoShare = val;
             redraw();
             void request({ op: "set_preferences", auto_share: val }, false)
@@ -334,6 +346,7 @@ export function openSettings() {
                 if (settingsDialog.open) redraw();
               });
           }, val === prefAutoShare ? "active" : "");
+          btn.disabled = pendingAutoShare !== null;
           btn.setAttribute("aria-pressed", String(val === prefAutoShare));
           shareSeg.append(btn);
         }
@@ -342,7 +355,7 @@ export function openSettings() {
         const backupSeg = el("div", "segmented");
         for (const [val, key] of [[true, "backup_on"], [false, "backup_off"]] as const) {
           const btn = button(t(key), () => {
-            if (prefCloudBackup === val) return;
+            if (pendingCloudBackup !== null || prefCloudBackup === val) return;
             pendingCloudBackup = val;
             redraw();
             void request({ op: "set_preferences", cloud_backup: val }, false)
@@ -352,6 +365,7 @@ export function openSettings() {
                 if (settingsDialog.open) redraw();
               });
           }, val === prefCloudBackup ? "active" : "");
+          btn.disabled = pendingCloudBackup !== null;
           btn.setAttribute("aria-pressed", String(val === prefCloudBackup));
           backupSeg.append(btn);
         }
