@@ -589,7 +589,6 @@ impl Core {
         self.changed();
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) async fn check_network(&self) {
         let _ = self.refresh_network().await;
     }

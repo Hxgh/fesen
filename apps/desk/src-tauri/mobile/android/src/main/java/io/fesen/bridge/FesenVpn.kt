@@ -42,6 +42,7 @@ class FesenVpn : VpnService() {
     private external fun nativeStart(path: String): Long
     private external fun nativeRequest(engine: Long, request: String): String
     private external fun nativeRunning(engine: Long): Boolean
+    private external fun nativeNetworkChanged(engine: Long)
     private external fun nativeHalt(engine: Long)
     private external fun nativeDrop(engine: Long)
 
@@ -66,9 +67,31 @@ class FesenVpn : VpnService() {
     @Volatile private var physical: Network? = null
     @Volatile private var cachedUnderlying: List<Pair<Network, LinkProperties>>? = null
     private val physicalChanges = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(net: Network) { physical = net; cachedUnderlying = null }
-        override fun onLost(net: Network) { if (physical == net) physical = null; cachedUnderlying = null }
-        override fun onLinkPropertiesChanged(net: Network, linkProperties: LinkProperties) { cachedUnderlying = null }
+        override fun onAvailable(net: Network) {
+            physical = net
+            cachedUnderlying = null
+            notifyNetworkChanged()
+        }
+        override fun onLost(net: Network) {
+            if (physical == net) physical = null
+            cachedUnderlying = null
+            notifyNetworkChanged()
+        }
+        override fun onLinkPropertiesChanged(net: Network, linkProperties: LinkProperties) {
+            cachedUnderlying = null
+            notifyNetworkChanged()
+        }
+        override fun onCapabilitiesChanged(net: Network, capabilities: NetworkCapabilities) {
+            cachedUnderlying = null
+            notifyNetworkChanged()
+        }
+    }
+
+    private fun notifyNetworkChanged() {
+        val currentEngine = engine
+        // Core owns the Direct/session lifecycle. The callback only reports
+        // the device's physical underlay change and does not inspect group traffic.
+        if (!stopping && currentEngine != 0L) nativeNetworkChanged(currentEngine)
     }
 
     override fun onCreate() {

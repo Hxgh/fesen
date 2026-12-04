@@ -355,6 +355,9 @@ impl Core {
                 Ok(())
             }
             Command::Start => {
+                // A manual reconnect is also a network refresh. This closes a
+                // stale link when the platform callback was delayed or missed.
+                self.refresh_network().await;
                 {
                     let mut state = self.state.lock().unwrap();
                     state.auto_share_blocked = false;

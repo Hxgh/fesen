@@ -408,6 +408,15 @@ impl Engine {
     pub fn halt(&self) {
         self.core.stop();
     }
+
+    pub fn network_changed(&self) {
+        let core = self.core.clone();
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.spawn(async move {
+                core.check_network().await;
+            });
+        }
+    }
 }
 
 impl Drop for Engine {

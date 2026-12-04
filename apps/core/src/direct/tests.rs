@@ -38,10 +38,12 @@ async fn alternate_candidates_advertise_and_accept_on_their_own_socket() {
     receiver.renew(vec![Peer {
         id: "sender".into(),
         certificate: origin.cert,
+        generation: 0,
     }]);
     sender.renew(vec![Peer {
         id: "receiver".into(),
         certificate: target.cert,
+        generation: 0,
     }]);
     let candidates = receiver.candidates(vec![Ipv4Addr::new(10, 1, 0, 1)]);
     assert_eq!(candidates.len(), 2);
@@ -82,10 +84,12 @@ async fn ipv6_transport_authenticates_and_carries_an_ipv4_target() {
     sender.renew(vec![Peer {
         id: "publisher".into(),
         certificate: publisher.cert,
+        generation: 0,
     }]);
     receiver.renew(vec![Peer {
         id: "caller".into(),
         certificate: caller.cert,
+        generation: 0,
     }]);
     let advertised = receiver.candidates6();
     assert_eq!(advertised.len(), 1);
@@ -134,6 +138,7 @@ fn expired_roster_cannot_authorize_new_traffic() {
     membership.renew(vec![Peer {
         id: "member".into(),
         certificate: cert.clone(),
+        generation: 0,
     }]);
     let allowed = membership.certificate(&cert).unwrap();
     membership.expire_now();
@@ -141,6 +146,29 @@ fn expired_roster_cannot_authorize_new_traffic() {
     assert!(membership.peer("member").is_none());
     membership.invalidate();
     assert!(allowed.cancel.is_cancelled());
+}
+
+#[test]
+fn peer_session_generation_invalidates_the_previous_membership() {
+    let membership = Membership::default();
+    let cert = vec![1, 2, 3];
+    assert!(membership
+        .renew(vec![Peer {
+            id: "member".into(),
+            certificate: cert.clone(),
+            generation: 1,
+        }])
+        .is_empty());
+    let previous = membership.peer("member").unwrap();
+
+    let changed = membership.renew(vec![Peer {
+        id: "member".into(),
+        certificate: cert,
+        generation: 2,
+    }]);
+    assert_eq!(changed, vec!["member"]);
+    assert!(previous.cancel.is_cancelled());
+    assert_eq!(membership.peer("member").unwrap().generation, 2);
 }
 
 #[tokio::test]
@@ -155,6 +183,7 @@ async fn quic_bulk_stream_throughput_and_o1_membership_lookup() {
     peers.push(Peer {
         id: "sender".into(),
         certificate: sender_id.cert.clone(),
+        generation: 0,
     });
     for i in 1..128u16 {
         let mut fake = vec![0u8; 128];
@@ -162,12 +191,14 @@ async fn quic_bulk_stream_throughput_and_o1_membership_lookup() {
         peers.push(Peer {
             id: format!("peer-{i}"),
             certificate: fake,
+            generation: 0,
         });
     }
     receiver.renew(peers);
     sender.renew(vec![Peer {
         id: "receiver".into(),
         certificate: receiver_id.cert,
+        generation: 0,
     }]);
     assert!(receiver.membership.certificate(&sender_id.cert).is_some());
 
@@ -253,10 +284,12 @@ async fn auxiliary_path_close_and_drop_connection_keep_primary_alive() {
     receiver.renew(vec![Peer {
         id: "sender".into(),
         certificate: origin.cert,
+        generation: 0,
     }]);
     sender.renew(vec![Peer {
         id: "receiver".into(),
         certificate: target.cert,
+        generation: 0,
     }]);
 
     let updated = receiver.refresh_ipv6(vec!["2001:db8::42".parse().unwrap()]);

@@ -233,6 +233,9 @@ pub struct DeviceProfile {
 pub struct Peer {
     pub id: String,
     pub certificate: Vec<u8>,
+    /// Changes whenever the peer creates a new control session.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -105,6 +105,17 @@ extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeRunning(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeNetworkChanged(
+    _env: JNIEnv<'_>,
+    _object: JObject<'_>,
+    engine: jlong,
+) {
+    if let Some(engine) = get_engine(engine) {
+        engine.network_changed();
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeDrop(
     _env: JNIEnv<'_>,
     _object: JObject<'_>,

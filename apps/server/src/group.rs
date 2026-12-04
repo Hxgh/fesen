@@ -284,6 +284,7 @@ pub struct Session {
     pub cancel: CancellationToken,
     pub close_reason: AtomicU8,
     pub probe: String,
+    pub generation: u64,
 }
 
 pub struct Device {
@@ -326,6 +327,9 @@ impl Group {
             return Err(Code::Limit);
         }
         self.remove(&dev.id, false);
+        // The device certificate is stable across reconnects, so the session
+        // generation is the signal peers use to discard cached QUIC paths.
+        let generation = rand::random::<u64>().max(1);
         let session = Arc::new(Session {
             cancel: CancellationToken::new(),
             close_reason: AtomicU8::new(CLOSE_NORMAL),
@@ -334,6 +338,7 @@ impl Group {
             } else {
                 String::new()
             },
+            generation,
         });
         if self.probe_udp {
             self.probes.insert(session.probe.clone(), dev.id.clone());
@@ -438,6 +443,7 @@ impl Group {
             peers.push(Peer {
                 id: id.clone(),
                 certificate: d.cert.clone(),
+                generation: d.session.generation,
             });
             services.extend(d.publications.iter().map(|s| Offering {
                 owner: id.clone(),

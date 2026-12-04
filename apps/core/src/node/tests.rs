@@ -117,6 +117,7 @@ async fn peer_leaving_the_directory_is_not_a_global_connection_failure() {
         peers: vec![Peer {
             id: "peer".into(),
             certificate: Identity::new().unwrap().cert,
+            generation: 0,
         }],
         services: vec![Offering {
             owner: "peer".into(),
@@ -168,11 +169,13 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
     server.renew(vec![Peer {
         id: "reader".into(),
         certificate: member.cert,
+        generation: 0,
     }]);
     for node in [&verified, &rogue] {
         node.renew(vec![Peer {
             id: link.id.clone(),
             certificate: owner.cert.clone(),
+            generation: 0,
         }]);
     }
     let service = Publication {

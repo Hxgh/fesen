@@ -144,6 +144,46 @@ fn tcp_only_center_exchanges_bounded_ipv6_candidates() {
     );
 }
 
+#[test]
+fn reconnecting_a_device_changes_its_peer_session_generation() {
+    let app = App::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+        origin("http://127.0.0.1:8080").unwrap(),
+        0,
+        None,
+    )
+    .unwrap();
+    let mut group = app.inner.lock().unwrap();
+    let (first_out, _) = mpsc::channel(1);
+    group
+        .connect(crate::group::ConnectDevice {
+            id: "phone".into(),
+            member: "member".into(),
+            label: "Phone".into(),
+            os: Some(DeviceOs::Android),
+            machine_id: None,
+            cert: vec![1],
+            outgoing: first_out,
+        })
+        .unwrap();
+    let first = group.view().peers[0].generation;
+
+    let (second_out, _) = mpsc::channel(1);
+    group
+        .connect(crate::group::ConnectDevice {
+            id: "phone".into(),
+            member: "member".into(),
+            label: "Phone".into(),
+            os: Some(DeviceOs::Android),
+            machine_id: None,
+            cert: vec![1],
+            outgoing: second_out,
+        })
+        .unwrap();
+    let second = group.view().peers[0].generation;
+    assert_ne!(first, second);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_account_devices_exchange_published_sites_and_verify_real_http() {

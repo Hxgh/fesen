@@ -488,8 +488,19 @@ impl Direct {
     }
 
     pub fn renew(&self, peers: Vec<Peer>) {
-        self.membership.renew(peers);
-        self.connections.lock().unwrap().retain(|id, slot| {
+        // A device can keep its certificate while replacing its underlay socket.
+        // Never carry a cached QUIC path across that control-session boundary.
+        let changed = self.membership.renew(peers);
+        let mut connections = self.connections.lock().unwrap();
+        for id in changed {
+            if let Some(slot) = connections.remove(&id)
+                && let Ok(mut guard) = slot.try_lock()
+                && let Some(conn) = guard.take()
+            {
+                conn.close(0u32.into(), b"session changed");
+            }
+        }
+        connections.retain(|id, slot| {
             if self.membership.peer(id).is_some() {
                 return true;
             }

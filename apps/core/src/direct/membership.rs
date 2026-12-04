@@ -24,6 +24,7 @@ pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub struct Allowed {
     pub certificate: Arc<[u8]>,
     pub cancel: CancellationToken,
+    pub generation: u64,
 }
 
 #[derive(Debug, Default)]
@@ -37,9 +38,10 @@ struct Lease {
 pub struct Membership(RwLock<Lease>);
 
 impl Membership {
-    pub fn renew(&self, peers: Vec<Peer>) {
+    pub fn renew(&self, peers: Vec<Peer>) -> Vec<String> {
         let mut lease = self.0.write().unwrap();
         let mut old = std::mem::take(&mut lease.peers);
+        let mut changed = Vec::new();
         lease.by_cert.clear();
         lease.peers.reserve(peers.len());
         lease.by_cert.reserve(peers.len());
@@ -48,19 +50,25 @@ impl Membership {
             let valid = match prior {
                 Some(v)
                     if v.certificate.as_ref() == p.certificate.as_slice()
+                        && v.generation == p.generation
                         && !v.cancel.is_cancelled() =>
                 {
                     v
                 }
-                stale => {
-                    if let Some(v) = stale {
-                        v.cancel.cancel();
-                    }
+                Some(stale) => {
+                    stale.cancel.cancel();
+                    changed.push(p.id.clone());
                     Allowed {
                         certificate: Arc::from(p.certificate),
                         cancel: CancellationToken::new(),
+                        generation: p.generation,
                     }
                 }
+                None => Allowed {
+                    certificate: Arc::from(p.certificate),
+                    cancel: CancellationToken::new(),
+                    generation: p.generation,
+                },
             };
             lease.by_cert.insert(valid.certificate.clone(), p.id.clone());
             lease.peers.insert(p.id, valid);
@@ -70,6 +78,7 @@ impl Membership {
         for p in old.into_values() {
             p.cancel.cancel();
         }
+        changed
     }
 
     pub fn invalidate(&self) {
