@@ -905,12 +905,23 @@ async fn route_worker_retries_transient_apply_failures_and_clears_conflict() {
         }],
     };
     core.update_view(&link, view);
+    // Repeated change notifications with the same failing TUN config must not bypass backoff.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    core.changed();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(platform.calls.load(Ordering::Acquire), 1);
 
     // Wait up to 8s for retry loop (2s + 4s) to recover from 2 consecutive apply() failures.
+    let mut saw_internal = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         let st = core.status();
+        if st.error == Some(Code::Internal) {
+            saw_internal = true;
+        }
+        assert_ne!(st.error, Some(Code::Conflict));
         if st.routes_ready {
+            assert!(saw_internal);
             assert_eq!(st.error, None);
             break;
         }

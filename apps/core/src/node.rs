@@ -589,6 +589,7 @@ impl Core {
         self.changed();
     }
 
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     pub(crate) async fn check_network(&self) {
         let _ = self.refresh_network().await;
     }
@@ -657,6 +658,8 @@ impl Core {
         let mut applied = Tun::default();
         let mut failures: u8 = 0;
         let mut last_build_err: Option<Code> = None;
+        let mut reported_apply_err = false;
+        let mut retry_state: Option<(Tun, Instant)> = None;
         let mut empty_deadline: Option<Instant> = None;
         loop {
             let (network, view, labels, control, wanted, local_shares) = {
@@ -737,83 +740,107 @@ impl Core {
             *self.routes.write().unwrap() = next;
             self.bump_status();
             let retry_at = if tun != applied {
-                let p = self.platform.clone();
-                let update = tun.clone();
-                let apply_res = tokio::task::spawn_blocking(move || p.apply(&update)).await;
-                match apply_res {
-                    Ok(Ok(())) => {
-                        if failures > 0 || tun.address.is_some() {
-                            self.log.record_info("tun", || {
-                                format!(
-                                    "applied addr={:?} routes={} dns={:?}",
-                                    tun.address,
-                                    tun.routes.len(),
-                                    tun.dns
-                                )
-                            });
-                        }
-                        applied = tun;
-                        failures = 0;
-                        self.routes.write().unwrap().installed = true;
-                        {
+                let now = Instant::now();
+                if let Some((failed_tun, deadline)) = &retry_state
+                    && *failed_tun == tun
+                    && now < *deadline
+                {
+                    Some(*deadline)
+                } else {
+                    let p = self.platform.clone();
+                    let update = tun.clone();
+                    let apply_res = tokio::task::spawn_blocking(move || p.apply(&update)).await;
+                    match apply_res {
+                        Ok(Ok(())) => {
+                            if failures > 0 || tun.address.is_some() {
+                                self.log.record_info("tun", || {
+                                    format!(
+                                        "applied addr={:?} routes={} dns={:?}",
+                                        tun.address,
+                                        tun.routes.len(),
+                                        tun.dns
+                                    )
+                                });
+                            }
+                            applied = tun;
+                            failures = 0;
+                            retry_state = None;
+                            self.routes.write().unwrap().installed = true;
                             let mut state = self.state.lock().unwrap();
-                            if state.error == Some(Code::Conflict) {
+                            if state.error == Some(Code::Conflict)
+                                || (reported_apply_err && state.error == Some(Code::Internal))
+                            {
                                 state.error = None;
                             }
+                            drop(state);
+                            reported_apply_err = false;
+                            self.bump_status();
+                            None
                         }
-                        self.bump_status();
-                        None
-                    }
-                    Ok(Err(err)) => {
-                        failures = failures.saturating_add(1);
-                        self.log.record(
-                            "ERR",
-                            "tun",
-                            &format!("apply failed attempt={failures}: {err}"),
-                        );
-                        if failures >= 2 {
-                            self.report(Code::Conflict);
+                        Ok(Err(err)) => {
+                            failures = failures.saturating_add(1);
+                            self.log.record(
+                                "ERR",
+                                "tun",
+                                &format!("apply failed attempt={failures}: {err}"),
+                            );
+                            if failures >= 2 {
+                                self.report(Code::Internal);
+                                reported_apply_err = true;
+                            }
+                            let delay = Duration::from_secs(match failures {
+                                0 | 1 => 2,
+                                2 => 4,
+                                3 => 8,
+                                _ => 15,
+                            });
+                            let p = self.platform.clone();
+                            let _ =
+                                tokio::task::spawn_blocking(move || p.apply(&Tun::default())).await;
+                            applied = Tun::default();
+                            let cleared = self.routes.read().unwrap().cleared();
+                            *self.routes.write().unwrap() = cleared;
+                            self.bump_status();
+                            let deadline = Instant::now() + delay;
+                            retry_state = Some((tun, deadline));
+                            Some(deadline)
                         }
-                        let delay = Duration::from_secs(match failures {
-                            0 | 1 => 2,
-                            2 => 4,
-                            3 => 8,
-                            _ => 15,
-                        });
-                        let p = self.platform.clone();
-                        let _ = tokio::task::spawn_blocking(move || p.apply(&Tun::default())).await;
-                        applied = Tun::default();
-                        let cleared = self.routes.read().unwrap().cleared();
-                        *self.routes.write().unwrap() = cleared;
-                        self.bump_status();
-                        Some(Instant::now() + delay)
-                    }
-                    Err(err) => {
-                        failures = failures.saturating_add(1);
-                        self.log.record("ERR", "tun", &format!("apply panicked: {err}"));
-                        if failures >= 2 {
-                            self.report(Code::Conflict);
+                        Err(err) => {
+                            failures = failures.saturating_add(1);
+                            self.log
+                                .record("ERR", "tun", &format!("apply panicked: {err}"));
+                            if failures >= 2 {
+                                self.report(Code::Internal);
+                                reported_apply_err = true;
+                            }
+                            let p = self.platform.clone();
+                            let _ =
+                                tokio::task::spawn_blocking(move || p.apply(&Tun::default())).await;
+                            applied = Tun::default();
+                            let cleared = self.routes.read().unwrap().cleared();
+                            *self.routes.write().unwrap() = cleared;
+                            self.bump_status();
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            retry_state = Some((tun, deadline));
+                            Some(deadline)
                         }
-                        let p = self.platform.clone();
-                        let _ = tokio::task::spawn_blocking(move || p.apply(&Tun::default())).await;
-                        applied = Tun::default();
-                        let cleared = self.routes.read().unwrap().cleared();
-                        *self.routes.write().unwrap() = cleared;
-                        self.bump_status();
-                        Some(Instant::now() + Duration::from_secs(2))
                     }
                 }
             } else {
                 failures = 0;
+                retry_state = None;
                 if build_ok {
                     let mut cleared = false;
                     {
                         let mut state = self.state.lock().unwrap();
-                        if state.error == Some(Code::Conflict) {
+                        if state.error == Some(Code::Conflict)
+                            || (reported_apply_err && state.error == Some(Code::Internal))
+                        {
                             state.error = None;
                             cleared = true;
                         }
                     }
+                    reported_apply_err = false;
                     if cleared {
                         self.bump_status();
                     }

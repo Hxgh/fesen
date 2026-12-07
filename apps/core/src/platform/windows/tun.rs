@@ -17,7 +17,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OBJECT_ALREADY_EXISTS},
+    Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS,
+    },
     NetworkManagement::IpHelper::*,
     Networking::WinSock::*,
     System::{
@@ -186,30 +188,38 @@ pub(super) fn nrpt(dns: Option<Ipv4Addr>) -> io::Result<()> {
     }
 }
 
-fn configure_interface(index: u32, mtu: u32) -> io::Result<()> {
-    let mut row = MIB_IPINTERFACE_ROW::default();
-    for attempt in 0..5 {
-        unsafe {
-            InitializeIpInterfaceEntry(&mut row);
-            row.Family = AF_INET;
-            row.InterfaceIndex = index;
-            match GetIpInterfaceEntry(&mut row) {
-                0 => {
-                    row.SitePrefixLength = 0;
-                    row.NlMtu = mtu;
-                    row.UseAutomaticMetric = false;
-                    row.Metric = TUN_METRIC;
-                    return check(SetIpInterfaceEntry(&mut row));
-                }
-                err if attempt < 4 => {
-                    let _ = err;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                err => return check(err),
-            }
+fn retry_not_found(mut op: impl FnMut() -> u32) -> io::Result<()> {
+    // Windows tcpip.sys binds IPv4 to a freshly created Wintun adapter asynchronously;
+    // wait briefly for ERROR_NOT_FOUND (1168) instead of tearing down and recreating the adapter.
+    for attempt in 0..30 {
+        let rc = op();
+        if rc == 0 {
+            return Ok(());
         }
+        if rc != ERROR_NOT_FOUND || attempt == 29 {
+            return check(rc);
+        }
+        std::thread::sleep(Duration::from_millis(if attempt < 5 { 20 } else { 50 }));
     }
     unreachable!()
+}
+
+fn configure_interface(index: u32, mtu: u32) -> io::Result<()> {
+    let mut row = MIB_IPINTERFACE_ROW::default();
+    retry_not_found(|| unsafe {
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceIndex = index;
+        let rc = GetIpInterfaceEntry(&mut row);
+        if rc != 0 {
+            return rc;
+        }
+        row.SitePrefixLength = 0;
+        row.NlMtu = mtu;
+        row.UseAutomaticMetric = false;
+        row.Metric = TUN_METRIC;
+        SetIpInterfaceEntry(&mut row)
+    })
 }
 
 pub(super) struct Adapter {
@@ -256,6 +266,7 @@ impl Adapter {
         let index = adapter.get_adapter_index().map_err(io::Error::other)?;
         own_index.store(index, Ordering::Release);
         let setup = (|| -> io::Result<Self> {
+            configure_interface(index, MTU as u32)?;
             let mut row = MIB_UNICASTIPADDRESS_ROW::default();
             unsafe {
                 InitializeUnicastIpAddressEntry(&mut row);
@@ -263,11 +274,14 @@ impl Adapter {
             row.InterfaceIndex = index;
             row.Address = address(ip);
             row.OnLinkPrefixLength = 32;
-            let ip_rc = unsafe { CreateUnicastIpAddressEntry(&row) };
-            if ip_rc != 0 && ip_rc != ERROR_OBJECT_ALREADY_EXISTS {
-                check(ip_rc)?;
-            }
-            configure_interface(index, MTU as u32)?;
+            retry_not_found(|| {
+                let ip_rc = unsafe { CreateUnicastIpAddressEntry(&row) };
+                if ip_rc == ERROR_OBJECT_ALREADY_EXISTS {
+                    0
+                } else {
+                    ip_rc
+                }
+            })?;
             let session = Arc::new(
                 adapter
                     .start_session(4 * 1024 * 1024)
@@ -312,10 +326,14 @@ impl Adapter {
         let mut installed: HashSet<Cidr> = self.config.routes.iter().copied().collect();
         for route in &tun.routes {
             if installed.insert(*route) {
-                let rc = unsafe { CreateIpForwardEntry2(&route_row(self.index, *route)) };
-                if rc != 0 && rc != ERROR_OBJECT_ALREADY_EXISTS {
-                    check(rc)?;
-                }
+                retry_not_found(|| {
+                    let rc = unsafe { CreateIpForwardEntry2(&route_row(self.index, *route)) };
+                    if rc == ERROR_OBJECT_ALREADY_EXISTS {
+                        0
+                    } else {
+                        rc
+                    }
+                })?;
                 self.config.routes.push(*route);
             }
         }
@@ -352,5 +370,32 @@ impl Drop for Adapter {
         if let Some(t) = self.reader.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn retry_not_found_recovers_from_transient_1168_and_stops_on_other_errors() {
+        let attempts = Cell::new(0u32);
+        let res = retry_not_found(|| {
+            let n = attempts.get() + 1;
+            attempts.set(n);
+            if n < 3 { ERROR_NOT_FOUND } else { 0 }
+        });
+        assert!(res.is_ok());
+        assert_eq!(attempts.get(), 3);
+
+        let other_attempts = Cell::new(0u32);
+        let err = retry_not_found(|| {
+            other_attempts.set(other_attempts.get() + 1);
+            5 // ERROR_ACCESS_DENIED
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(other_attempts.get(), 1);
     }
 }
