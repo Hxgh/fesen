@@ -1,12 +1,12 @@
 use crate::{
-    direct::Direct,
+    direct::{self, Allowed, Direct},
     local::Identity,
     node::Core,
     platform::{self, Platform},
 };
 use futures_util::{SinkExt, StreamExt};
 use fesen_proto::{
-    Call, Code, Credential, Event, HEARTBEAT, Hello, LEASE, MAX_CANDIDATES, MAX_FRAME,
+    Call, Code, Credential, Event, HEARTBEAT, Hello, LEASE, MAX_CANDIDATES, MAX_DEVICES, MAX_FRAME,
     MAX_IPV6_CANDIDATES, PROBE_PREFIX, PROTOCOL, Request, candidate, candidate6, stun_endpoint,
 };
 use std::{
@@ -80,6 +80,47 @@ struct Worker {
     calls: mpsc::Receiver<(Call, Reply)>,
 }
 
+struct PunchBurst {
+    generation: u64,
+    addresses: Vec<SocketAddr>,
+    until: Instant,
+    cancel: CancellationToken,
+}
+
+impl PunchBurst {
+    fn begin(
+        active: &mut HashMap<String, Self>,
+        peer: &str,
+        allowed: &Allowed,
+        addresses: &[SocketAddr],
+        now: Instant,
+    ) -> Option<CancellationToken> {
+        active.retain(|_, burst| now < burst.until && !burst.cancel.is_cancelled());
+        let mut addresses = addresses.to_vec();
+        addresses.sort_unstable();
+        addresses.dedup();
+        if let Some(previous) = active.get(peer) {
+            if previous.generation == allowed.generation && previous.addresses == addresses {
+                return None;
+            }
+            previous.cancel.cancel();
+        } else if active.len() >= MAX_DEVICES {
+            return None;
+        }
+        let cancel = allowed.cancel.child_token();
+        active.insert(
+            peer.to_owned(),
+            Self {
+                generation: allowed.generation,
+                addresses,
+                until: now + direct::punch_window(),
+                cancel: cancel.clone(),
+            },
+        );
+        Some(cancel)
+    }
+}
+
 impl Link {
     #[cfg(test)]
     pub fn isolated(direct: Arc<Direct>) -> Arc<Self> {
@@ -104,8 +145,11 @@ impl Link {
     }
 
     pub async fn candidates(&self, peer: &str) -> Result<Vec<SocketAddr>, Code> {
-        let mut signals = self.signals.subscribe();
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if attempt != 0 {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+            let mut signals = self.signals.subscribe();
             self.call(Call::Punch {
                 peer: peer.to_owned(),
             })
@@ -126,7 +170,6 @@ impl Link {
                     return Ok(addresses);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(1200)).await;
         }
         Err(Code::DirectFailed)
     }
@@ -150,17 +193,11 @@ impl Session {
         })
         .map_err(|_| Code::Invalid)?;
         let (mut ws, server_ip) = timeout(Duration::from_secs(11), async {
-            let addresses = tokio::net::lookup_host((host, port))
+            let addresses = platform::resolve_ipv4(platform, host, port)
                 .await
                 .map_err(|_| Code::NotConnected)?;
             let mut connected = None;
-            for target in addresses
-                .filter_map(|a| match a {
-                    SocketAddr::V4(a) => Some(a),
-                    _ => None,
-                })
-                .take(4)
-            {
+            for target in addresses.into_iter().take(4) {
                 if let Ok(conn) =
                     timeout(Duration::from_secs(3), platform::tcp(platform, target)).await
                     && let Ok(conn) = conn
@@ -378,6 +415,7 @@ impl Worker {
     async fn run(mut self, core: Arc<Core>, link: Arc<Link>) {
         link.direct.set_log(core.log.clone());
         let mut pending: HashMap<u64, (Instant, Reply)> = HashMap::new();
+        let mut punches = HashMap::new();
         let mut seq = 1u64;
         let mut registered = interval(HEARTBEAT / 2);
         registered.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -392,34 +430,40 @@ impl Worker {
             .collect();
         let mut health = ControlHealth::new(Instant::now(), SystemTime::now());
         let mut candidate_ticks: u8 = 0;
+        let mut last_observation = Instant::now();
         let (observed, mut observations) = mpsc::channel(1);
+        let (refresh, mut refreshes) = mpsc::channel(1);
         if let Some(stun) = self.stun.take() {
             let direct = link.direct.clone();
+            let platform = core.platform.clone();
             tokio::spawn(async move {
-                let mut tick = interval(HEARTBEAT);
-                let mut steady_ticks: u8 = 0;
-                let mut known = false;
+                let mut next = Instant::now();
+                let mut earliest = next;
                 loop {
                     tokio::select! {
                         _ = direct.cancel.cancelled() => break,
-                        _ = tick.tick() => {}
+                        _ = tokio::time::sleep_until(next) => {}
+                        Some(()) = refreshes.recv() => {}
                     }
-                    if known {
-                        steady_ticks = steady_ticks.wrapping_add(1);
-                        if steady_ticks < 2 {
-                            continue;
-                        }
-                        steady_ticks = 0;
+                    // New punches may follow a NAT rebind. Coalesce concurrent
+                    // requests and bound the extra work for a busy publisher.
+                    tokio::select! {
+                        _ = direct.cancel.cancelled() => break,
+                        _ = tokio::time::sleep_until(earliest) => {}
                     }
+                    let started = Instant::now();
+                    earliest = started + Duration::from_secs(1);
                     let result = tokio::select! {
                         _ = direct.cancel.cancelled() => break,
-                        result = direct.discover(&stun) => result,
+                        result = direct.discover(&*platform, &stun) => result,
                     };
-                    if !result.is_empty() {
-                        known = true;
-                        steady_ticks = 0;
-                    }
-                    if observed.send(result).await.is_err() {
+                    next = started
+                        + if result.is_empty() {
+                            HEARTBEAT
+                        } else {
+                            HEARTBEAT * 2
+                        };
+                    if observed.send((started, result)).await.is_err() {
                         break;
                     }
                 }
@@ -470,10 +514,11 @@ impl Worker {
                                         let _ = ret.send(error.map_or(Ok(()), Err));
                                     }
                                 }
-                                Event::Punch { peer, candidates, ipv6 } => {
+                                Event::Punch { peer, generation, candidates, ipv6 } => {
                                     if candidates.len() <= MAX_CANDIDATES + 1
                                         && ipv6.len() <= MAX_IPV6_CANDIDATES
-                                        && link.direct.membership.peer(&peer).is_some()
+                                        && let Some(allowed) = link.direct.membership.peer(&peer)
+                                        && generation.is_none_or(|g| g == allowed.generation)
                                     {
                                         let addresses: Vec<_> = candidates.into_iter().filter(|&a| candidate(a)
                                             || (self.probe.is_some() && link.server_ip.is_loopback()
@@ -481,10 +526,19 @@ impl Worker {
                                             .map(SocketAddr::V4)
                                             .chain(ipv6.into_iter().filter(|&a| candidate6(a)).map(SocketAddr::V6))
                                             .collect();
-                                        core.log.record_info("direct", || {
-                                            format!("punch peer={} addrs={:?}", &peer[..peer.len().min(8)], addresses)
-                                        });
-                                        link.direct.punch(&addresses);
+                                        if let Some(cancel) = PunchBurst::begin(
+                                            &mut punches, &peer, &allowed, &addresses, Instant::now(),
+                                        ) {
+                                            if let Some((server, probe)) = &self.probe {
+                                                link.direct.probe(probe, *server);
+                                            }
+                                            let _ = refresh.try_send(());
+                                            core.log.record_info("direct", || {
+                                                format!("punch peer={:.8} generation={generation:?} addrs={addresses:?}", peer)
+                                            });
+                                            link.direct.punch(&addresses, cancel);
+                                        }
+                                        // Every caller still receives its signaling reply.
                                         let _ = link.signals.send((peer, addresses));
                                     }
                                 },
@@ -497,8 +551,12 @@ impl Worker {
                             _ => return Err(Code::NotConnected),
                         }
                     }
-                    Some(result) = observations.recv() => {
-                        if !result.is_empty() && mapped != result {
+                    Some((started, result)) = observations.recv() => {
+                        if !result.is_empty() && started >= last_observation {
+                            last_observation = started;
+                            if mapped == result {
+                                continue;
+                            }
                             mapped = result;
                             core.log.record_info("ctl", || format!("stun observed={mapped:?}"));
                             let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, &local_ipv6) }).await?;
@@ -519,8 +577,18 @@ impl Worker {
                         if let Some((server, probe)) = &self.probe {
                             link.direct.probe(probe, *server);
                         }
+                        let secondary_changed = link.direct.refresh_alternate(&*core.platform);
+                        let expired = !mapped.is_empty() && last_observation.elapsed() >= HEARTBEAT * 4;
+                        if secondary_changed || expired {
+                            mapped.clear();
+                            last_observation = Instant::now();
+                            core.log.record_info("ctl", || format!("cleared mappings secondary_changed={secondary_changed} expired={expired}"));
+                        }
+                        if secondary_changed || expired || refresh_candidates {
+                            let _ = refresh.try_send(());
+                        }
                         candidate_ticks = candidate_ticks.wrapping_add(1);
-                        if refresh_candidates || candidate_ticks >= 6 {
+                        if secondary_changed || expired || refresh_candidates || candidate_ticks >= 6 {
                             candidate_ticks = 0;
                             let next_host = link.direct.candidates(core.network().addresses);
                             let platform_v6: Vec<_> = core
@@ -537,7 +605,7 @@ impl Worker {
                             } else {
                                 Vec::new()
                             };
-                            if next_host != host || next_v6 != local_ipv6 {
+                            if secondary_changed || expired || next_host != host || next_v6 != local_ipv6 {
                                 host = next_host;
                                 local_ipv6 = next_v6;
                                 let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, &local_ipv6) }).await?;
@@ -568,6 +636,38 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punch_bursts_coalesce_only_for_the_same_peer_session_and_candidates() {
+        let mut active = HashMap::new();
+        let mut peer = Allowed {
+            certificate: Arc::from([1]),
+            generation: 1,
+            cancel: CancellationToken::new(),
+        };
+        let now = Instant::now();
+        let a = "192.0.2.1:4040".parse().unwrap();
+        let b = "198.51.100.2:5050".parse().unwrap();
+        let first = PunchBurst::begin(&mut active, "phone", &peer, &[a, b], now).unwrap();
+        let other = PunchBurst::begin(&mut active, "other", &peer, &[a, b], now).unwrap();
+        let retry = now + direct::punch_window();
+        let before = retry - Duration::from_millis(1);
+        assert!(PunchBurst::begin(&mut active, "phone", &peer, &[b, a, b], before).is_none());
+        assert!(!first.is_cancelled());
+        let changed = PunchBurst::begin(&mut active, "phone", &peer, &[b], before).unwrap();
+        assert!(first.is_cancelled());
+        assert!(!other.is_cancelled());
+        peer.generation += 1;
+        let next = PunchBurst::begin(&mut active, "phone", &peer, &[b], before).unwrap();
+        assert!(changed.is_cancelled());
+        assert!(!next.is_cancelled());
+        assert!(PunchBurst::begin(&mut active, "other", &peer, &[], retry).is_some());
+        assert!(PunchBurst::begin(&mut active, "other", &peer, &[], retry).is_none());
+        assert!(PunchBurst::begin(&mut active, "other", &peer, &[], retry + direct::punch_window()).is_some());
+        assert_eq!(active.len(), 1);
+        peer.cancel.cancel();
+        assert!(next.is_cancelled());
+    }
 
     #[test]
     fn wall_jump_triggers_wake_probe_and_recovers_on_pong_without_disconnect() {

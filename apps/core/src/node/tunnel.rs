@@ -78,7 +78,9 @@ impl Core {
             .sharing
             .get(&request.service)
             .ok_or(Code::Unauthorized)?;
-        if !share
+        if (share.publication.follow_local
+            && state.network.unique_local_ipv4() != Some(*request.target.ip()))
+            || !share
             .publication
             .rules
             .allows(*request.target.ip(), request.target.port())
@@ -105,6 +107,8 @@ impl Core {
             _ = link.direct.cancel.cancelled() => None,
             result = async {
                 let request = timeout(Duration::from_secs(4), direct::frame_in::<Open>(&mut rx)).await.ok()?.ok()?;
+                // Validate local ownership against the current underlay, not a stale lease.
+                if self.refresh_network().await { return None; }
                 let share = match self.grant(link, &request) {
                     Ok(v) => v,
                     Err(e) => {
@@ -113,8 +117,6 @@ impl Core {
                         return Some(());
                     }
                 };
-                // Recheck the underlay before connecting, not just on the periodic heartbeat.
-                if self.refresh_network().await { return None; }
                 let flow_cancel = share.child_token();
                 let is_local_target = request.target.ip().is_loopback()
                     || self.network().addresses.contains(request.target.ip());
@@ -419,50 +421,43 @@ impl Core {
             state.link.clone().ok_or(Code::Offline)?
         };
         let _slot = link.direct.slots.try_acquire().map_err(|_| Code::Busy)?;
-        let (conn, peer) = link
-            .direct
-            .connect(owner, || link.candidates(owner))
-            .await?;
-        let opened = tokio::select! {
-            biased;
-            _ = peer.cancel.cancelled() => Err(Code::Offline),
-            _ = link.direct.cancel.cancelled() => Err(Code::NotConnected),
-            result = async {
-                let open_started = Instant::now();
-                let (tx, rx) = direct::open(
-                    &conn,
-                    Open {
-                        service: request.service.clone(),
-                        target: request.target,
-                    },
-                )
+        let mut retried = false;
+        let (peer, tx, rx, open_rtt_ms) = loop {
+            let (conn, peer) = link
+                .direct
+                .connect(owner, || link.candidates(owner))
                 .await?;
-                let open_rtt_ms = open_started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
-                Ok((tx, rx, open_rtt_ms))
-            } => result,
-        };
-        let (tx, rx, open_rtt_ms) = match opened {
-            Ok(v) => v,
-            Err(Code::DirectFailed) => {
-                // Evict stale cached QUIC connection and re-dial once cleanly.
-                link.direct.drop_connection(owner, &conn);
-                let (conn, peer) = link
-                    .direct
-                    .connect(owner, || link.candidates(owner))
-                    .await?;
-                tokio::select! {
-                    biased;
-                    _ = peer.cancel.cancelled() => return Err(Code::Offline),
-                    _ = link.direct.cancel.cancelled() => return Err(Code::NotConnected),
-                    result = async {
-                        let open_started = Instant::now();
-                        let (tx, rx) = direct::open(&conn, request).await?;
-                        let open_rtt_ms = open_started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
-                        Ok((tx, rx, open_rtt_ms))
-                    } => result?,
+            let started = Instant::now();
+            let opened = tokio::select! {
+                biased;
+                _ = peer.cancel.cancelled() => return Err(Code::Offline),
+                _ = link.direct.cancel.cancelled() => return Err(Code::NotConnected),
+                result = direct::open(&conn, &request) => result,
+            };
+            match opened {
+                Ok((tx, rx)) => {
+                    let rtt = started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+                    break (peer, tx, rx, rtt);
+                }
+                Err(error) => {
+                    let stage = match error {
+                        Code::TargetTimeout | Code::TargetUnavailable => "target",
+                        _ => "open",
+                    };
+                    self.log.record_info("direct", || {
+                        format!("stage={stage} peer={owner:.8} generation={} retried={retried} err={error:?}", peer.generation)
+                    });
+                    if error != Code::DirectFailed {
+                        return Err(error);
+                    }
+                    // Only evict the failed path. Do not interrupt other live streams.
+                    link.direct.drop_connection(owner, &conn);
+                    if retried {
+                        return Err(error);
+                    }
+                    retried = true;
                 }
             }
-            Err(e) => return Err(e),
         };
         self.clear_flow_error();
         tokio::select! {

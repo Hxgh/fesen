@@ -230,6 +230,50 @@ fn response(query: &[u8], q: &Question, rcode: u8, answer: Option<Ipv4Addr>) -> 
     bytes
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+pub(crate) struct ResolverHealth {
+    failures: u8,
+    backoff: Duration,
+    retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl ResolverHealth {
+    pub(crate) fn ready(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|retry| now >= retry)
+    }
+
+    fn record(&mut self, now: std::time::Instant, answered: bool) {
+        if !self.ready(now) {
+            return;
+        }
+        if answered {
+            *self = Self::default();
+            return;
+        }
+        self.failures += 1;
+        if self.failures >= 3 {
+            self.failures = 0;
+            self.backoff =
+                (self.backoff * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
+            self.retry_at = Some(now + self.backoff);
+        }
+    }
+}
+
+fn upstream_answer(query: &[u8], q: &Question, tcp: bool, answer: Vec<u8>) -> Option<Vec<u8>> {
+    if answer.len() < 12 || answer[..2] != query[..2] || answer[2] & 0x80 == 0 {
+        return None;
+    }
+    if !tcp && answer.len() > MTU - 28 {
+        let mut truncated = response(query, q, 0, None);
+        truncated[2] |= 2;
+        return Some(truncated);
+    }
+    Some(answer)
+}
+
 async fn dns(core: &Core, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
     let q = question(query)?;
     if q.name == "fesen" || q.name.ends_with(".fesen") {
@@ -241,7 +285,24 @@ async fn dns(core: &Core, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
             ip.filter(|_| matches!(q.kind, 1 | 255)),
         ));
     }
-    // Android may send non-fesen DNS to the VPN; preserve the selected network's resolver.
+    // Android's VPN resolver receives ordinary lookups too. Use the physical
+    // network's resolver, including its Private DNS policy and IPv6 servers.
+    #[cfg(target_os = "android")]
+    if let Some(resolver) = core.platform.physical_dns() {
+        let health = resolver.health.clone();
+        let input = query.to_vec();
+        let answer = tokio::task::spawn_blocking(move || resolver.query(&input))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|answer| upstream_answer(query, &q, tcp, answer));
+        // Any valid DNS response (including NXDOMAIN) proves the resolver is alive.
+        health
+            .lock()
+            .unwrap()
+            .record(std::time::Instant::now(), answer.is_some());
+        return Some(answer.unwrap_or_else(|| response(query, &q, 2, None)));
+    }
     for ip in core.dns_servers().into_iter().take(3) {
         let result = timeout(Duration::from_millis(1800), async {
             let address = SocketAddrV4::new(ip, 53);
@@ -265,18 +326,11 @@ async fn dns(core: &Core, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
             let mut answer = vec![0; 4096];
             let len = socket.recv(&mut answer).await?;
             answer.truncate(len);
-            if len > MTU - 28 {
-                let mut truncated = response(query, &q, 0, None);
-                truncated[2] |= 2;
-                return Ok(truncated);
-            }
             Ok(answer)
         })
         .await;
         if let Ok(Ok(answer)) = result
-            && answer.len() >= 12
-            && answer[..2] == query[..2]
-            && answer[2] & 0x80 != 0
+            && let Some(answer) = upstream_answer(query, &q, tcp, answer)
         {
             return Some(answer);
         }
@@ -287,6 +341,49 @@ async fn dns(core: &Core, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_failures_back_off_and_a_valid_negative_answer_resets_the_counter() {
+        let mut health = ResolverHealth::default();
+        let now = std::time::Instant::now();
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+        let q = question(query).unwrap();
+        health.record(now, false);
+        health.record(now, false);
+        let nxdomain = upstream_answer(query, &q, false, response(query, &q, 3, None));
+        health.record(now, nxdomain.is_some());
+        health.record(now, false);
+        health.record(now, false);
+        assert!(health.ready(now));
+        health.record(now, false);
+        assert!(!health.ready(now));
+        let retry = now + Duration::from_secs(30);
+        assert!(health.ready(retry));
+        for _ in 0..3 {
+            health.record(retry, false);
+        }
+        assert!(!health.ready(retry + Duration::from_secs(30)));
+        assert!(health.ready(retry + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn validates_resolver_answers_and_allows_tcp_retry_when_udp_is_too_large() {
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+        let q = question(query).unwrap();
+        let mut answer = response(query, &q, 0, Some("192.0.2.3".parse().unwrap()));
+        assert!(upstream_answer(query, &q, false, vec![]).is_none());
+        assert!(upstream_answer(query, &q, false, query.to_vec()).is_none());
+        answer.resize(MTU, 0);
+        let truncated = upstream_answer(query, &q, false, answer.clone()).unwrap();
+        assert_ne!(truncated[2] & 2, 0);
+        assert_eq!(truncated[6..8], [0, 0]);
+        assert_eq!(
+            upstream_answer(query, &q, true, answer.clone()).unwrap(),
+            answer
+        );
+        answer[1] ^= 1;
+        assert!(upstream_answer(query, &q, true, answer).is_none());
+    }
 
     #[test]
     fn answers_are_real_dns_records() {

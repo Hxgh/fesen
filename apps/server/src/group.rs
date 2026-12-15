@@ -295,7 +295,7 @@ pub struct Device {
     cert: Vec<u8>,
     local: Vec<SocketAddrV4>,
     ipv6: Vec<SocketAddrV6>,
-    observed: Option<SocketAddrV4>,
+    observed: Option<(SocketAddrV4, Instant)>,
     publications: Vec<Publication>,
     pub session: Arc<Session>,
     outgoing: mpsc::Sender<Utf8Bytes>,
@@ -304,11 +304,46 @@ pub struct Device {
 impl Device {
     fn candidates(&self) -> Vec<SocketAddrV4> {
         let mut result = self.local.clone();
-        if let Some(observed) = self.observed.filter(|a| !result.contains(a)) {
+        // UDP probes run twice per heartbeat. A live control link alone does
+        // not keep a previously observed NAT mapping valid.
+        if let Some((observed, seen)) = self.observed
+            && seen.elapsed() < fesen_proto::HEARTBEAT * 3
+            && !result.contains(&observed)
+        {
             result.push(observed);
         }
         result
     }
+}
+
+#[test]
+fn expired_udp_observation_is_omitted_while_control_session_stays_online() {
+    let app = App::new(
+        Connection::open_in_memory().unwrap(),
+        Url::parse("http://127.0.0.1:8080").unwrap(),
+        4455,
+        None,
+    )
+    .unwrap();
+    let mut group = app.inner.lock().unwrap();
+    let session = group
+        .connect(ConnectDevice {
+            id: "phone".into(),
+            member: "member".into(),
+            label: "Phone".into(),
+            os: Some(DeviceOs::Android),
+            machine_id: None,
+            cert: vec![1],
+            outgoing: mpsc::channel(1).0,
+        })
+        .unwrap();
+    let addr = "192.0.2.9:4567".parse().unwrap();
+    group.observe(&session.probe, addr);
+    let device = group.online.get_mut("phone").unwrap();
+    assert_eq!(device.candidates(), vec![addr]);
+    device.observed.as_mut().unwrap().1 -= fesen_proto::HEARTBEAT * 3;
+    assert!(device.candidates().is_empty());
+    assert!(group.current("phone", &session));
 }
 
 pub struct ConnectDevice {
@@ -403,7 +438,7 @@ impl Group {
                 .get(probe)
                 .and_then(|id| self.online.get_mut(id))
         {
-            device.observed = Some(addr);
+            device.observed = Some((addr, Instant::now()));
         }
     }
 
@@ -555,12 +590,14 @@ impl Group {
                 let a = &self.online[id];
                 let to_b = serde_json::to_string(&Event::Punch {
                     peer: id.to_owned(),
+                    generation: Some(a.session.generation),
                     candidates: a.candidates(),
                     ipv6: a.ipv6.clone(),
                 })
                 .map_err(|_| Code::Internal)?;
                 let to_a = serde_json::to_string(&Event::Punch {
                     peer,
+                    generation: Some(b.session.generation),
                     candidates: b.candidates(),
                     ipv6: b.ipv6.clone(),
                 })

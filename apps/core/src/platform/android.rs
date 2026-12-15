@@ -1,9 +1,9 @@
 use super::{DeviceInfo, Network, Platform, Tun, datagram, datagram6, hash_machine_id};
-use crate::{Core, ipc, local::Local};
+use crate::{Core, ipc, local::Local, packets::ResolverHealth};
 use fesen_proto::DeviceOs;
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JObject, JString, JValue},
 };
 use serde::Deserialize;
 use socket2::Socket;
@@ -14,7 +14,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -65,7 +65,7 @@ fn wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 struct Phone {
-    vm: JavaVM,
+    vm: Arc<JavaVM>,
     service: GlobalRef,
     input: OnceLock<mpsc::Sender<Vec<u8>>>,
     device: RwLock<Option<Device>>,
@@ -73,9 +73,57 @@ struct Phone {
     info: OnceLock<DeviceInfo>,
 }
 
+// Owned JNI handles let blocking system resolver calls run off the core's workers.
+pub struct PhysicalDns {
+    vm: Arc<JavaVM>,
+    service: GlobalRef,
+    pub(crate) health: Arc<Mutex<ResolverHealth>>,
+}
+
+impl PhysicalDns {
+    pub(super) fn lookup(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
+        let mut env = self.vm.attach_current_thread().map_err(Phone::error)?;
+        let host = env.new_string(host).map_err(Phone::error)?;
+        let ips = env
+            .call_method(
+                self.service.as_obj(),
+                "resolveIpv4",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&host)],
+            )
+            .and_then(|r| r.l())
+            .map_err(Phone::error)?;
+        let ips: String = env
+            .get_string(&JString::from(ips))
+            .map_err(Phone::error)?
+            .into();
+        Ok(ips.split(',').filter_map(|ip| ip.parse().ok()).collect())
+    }
+
+    pub(crate) fn query(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+        let mut env = self.vm.attach_current_thread().map_err(Phone::error)?;
+        let query = env.byte_array_from_slice(query).map_err(Phone::error)?;
+        let result = env
+            .call_method(
+                self.service.as_obj(),
+                "resolveDns",
+                "([B)[B",
+                &[JValue::Object(&query)],
+            )
+            .and_then(|r| r.l())
+            .map_err(Phone::error)?;
+        env.convert_byte_array(JByteArray::from(result))
+            .map_err(Phone::error)
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct Underlay {
     handle: String,
+    #[serde(default)]
+    resolver: String,
+    #[serde(skip)]
+    health: Arc<Mutex<ResolverHealth>>,
     alternate: Option<Alternate>,
     #[serde(default)]
     ipv6: Vec<Ipv6Addr>,
@@ -128,7 +176,38 @@ impl Platform for Phone {
         true
     }
     fn access_ready(&self) -> bool {
-        self.device.read().unwrap().is_some()
+        self.device
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|device| device.reader.as_ref())
+            .is_some_and(|reader| !reader.is_finished())
+    }
+    fn same_transport(&self, before: &Network, after: &Network) -> bool {
+        let default_route = |r: &&super::Underlay| r.cidr.prefix == 0;
+        before.marker == after.marker
+            && before.addresses == after.addresses
+            && before
+                .routes
+                .iter()
+                .filter(default_route)
+                .eq(after.routes.iter().filter(default_route))
+    }
+    fn physical_dns(&self) -> Option<PhysicalDns> {
+        Some(PhysicalDns {
+            vm: self.vm.clone(),
+            service: self.service.clone(),
+            health: self.underlay.read().unwrap().health.clone(),
+        })
+    }
+    fn alias_dns_ready(&self) -> bool {
+        let underlay = self.underlay.read().unwrap();
+        !underlay.resolver.is_empty()
+            && underlay
+                .health
+                .lock()
+                .unwrap()
+                .ready(std::time::Instant::now())
     }
     fn device_info(&self) -> DeviceInfo {
         self.info
@@ -200,8 +279,15 @@ impl Platform for Phone {
             #[serde(flatten)]
             underlay: Underlay,
         }
-        let snapshot: Snapshot = serde_json::from_str(&text).map_err(Self::error)?;
-        *self.underlay.write().unwrap() = snapshot.underlay;
+        let mut snapshot: Snapshot = serde_json::from_str(&text).map_err(Self::error)?;
+        let mut current = self.underlay.write().unwrap();
+        // Late answers on the previous physical network must not affect its replacement.
+        if current.handle == snapshot.underlay.handle
+            && current.resolver == snapshot.underlay.resolver
+        {
+            snapshot.underlay.health = current.health.clone();
+        }
+        *current = snapshot.underlay;
         Ok(snapshot.network)
     }
 
@@ -213,6 +299,15 @@ impl Platform for Phone {
         let alternate = self.underlay.read().unwrap().alternate.clone()?;
         let socket = datagram(|socket| self.bind(socket, None, &alternate.handle)).ok()?;
         Some((socket, alternate.addresses))
+    }
+
+    fn alternate_identity(&self) -> Option<(String, Vec<Ipv4Addr>)> {
+        self.underlay
+            .read()
+            .unwrap()
+            .alternate
+            .as_ref()
+            .map(|a| (a.handle.clone(), a.addresses.clone()))
     }
 
     fn ipv6_addresses(&self) -> Vec<Ipv6Addr> {
@@ -368,7 +463,7 @@ impl Engine {
         let vm = env.get_java_vm().ok()?;
         let service = env.new_global_ref(service).ok()?;
         let host = Arc::new(Phone {
-            vm,
+            vm: Arc::new(vm),
             service,
             input: OnceLock::new(),
             device: RwLock::new(None),

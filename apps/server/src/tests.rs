@@ -252,6 +252,7 @@ async fn echo(ip: Ipv4Addr, tag: u8) -> (u16, JoinHandle<()>) {
 
 async fn preset(core: &Arc<Core>, name: &str, ip: Ipv4Addr, port: u16, http: bool) -> String {
     core.execute(Command::Save {
+        follow_local: false,
         id: None,
         name: name.into(),
         ips: ip.to_string(),

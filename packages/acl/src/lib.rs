@@ -126,6 +126,10 @@ impl Rules {
     }
 }
 
+pub fn valid_target_ip(ip: Ipv4Addr) -> bool {
+    !RESERVED.iter().any(|range| range.contains(ip))
+}
+
 const RESERVED: [Range<Ipv4Addr>; 5] = [
     Range {
         start: Ipv4Addr::new(0, 0, 0, 0),

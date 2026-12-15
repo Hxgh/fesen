@@ -96,6 +96,7 @@ pub fn db(path: &Path) -> anyhow::Result<Connection> {
            remark TEXT NOT NULL DEFAULT '',
            alias TEXT,
            ip TEXT,
+           binding TEXT,
            updated_at INTEGER NOT NULL,
            PRIMARY KEY(member, service)
          );
@@ -124,6 +125,13 @@ pub fn db(path: &Path) -> anyhow::Result<Connection> {
         "CREATE INDEX IF NOT EXISTS device_member_machine ON devices(member, machine_id)",
         [],
     )?;
+    let pref_cols: Vec<String> = db
+        .prepare("PRAGMA table_info(member_prefs)")?
+        .query_map([], |r| r.get(1))?
+        .collect::<Result<_, _>>()?;
+    if !pref_cols.iter().any(|c| c == "binding") {
+        db.execute("ALTER TABLE member_prefs ADD COLUMN binding TEXT", [])?;
+    }
     let session_cols: Vec<String> = db
         .prepare("PRAGMA table_info(admin_sessions)")?
         .query_map([], |r| r.get(1))?
@@ -515,12 +523,14 @@ pub fn rename_device(db: &Connection, id: &str, label: &str) -> Result<String, C
 
 pub fn list_prefs(db: &Connection, member: &str) -> Result<Vec<MemberPref>, Code> {
     db.prepare_cached(
-        "SELECT service,remark,alias,ip FROM member_prefs WHERE member=?1 ORDER BY updated_at DESC",
+        "SELECT service,remark,alias,ip,binding FROM member_prefs WHERE member=?1 ORDER BY updated_at DESC",
     )
     .map_err(sql_code)?
     .query_map([member], |r| {
         let ip_raw: Option<String> = r.get(3)?;
         Ok(MemberPref {
+            binding: r.get::<_, Option<String>>(4)?.map(|s| serde_json::from_str(&s)
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
             service: r.get(0)?,
             remark: r.get(1)?,
             alias: r.get(2)?,
@@ -578,12 +588,17 @@ pub fn save_pref(db: &Connection, member: &str, pref: &MemberPref) -> Result<(),
         return Err(Code::Limit);
     }
     let ip_str = alias.as_ref().and(pref.ip).map(|ip| ip.to_string());
+    let binding = alias.as_ref().and(pref.binding.as_ref());
+    if binding.is_some_and(|b| !valid_id(&b.owner) || b.port == 0 || ip_str.is_none()) {
+        return Err(Code::Invalid);
+    }
+    let binding = binding.map(serde_json::to_string).transpose().map_err(|_| Code::Invalid)?;
     db.execute(
-        "INSERT INTO member_prefs(member,service,remark,alias,ip,updated_at)
-         VALUES(?1,?2,?3,?4,?5,unixepoch())
+        "INSERT INTO member_prefs(member,service,remark,alias,ip,binding,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,unixepoch())
          ON CONFLICT(member,service) DO UPDATE
-         SET remark=excluded.remark,alias=excluded.alias,ip=excluded.ip,updated_at=excluded.updated_at",
-        params![member, &pref.service, remark, alias, ip_str],
+         SET remark=excluded.remark,alias=excluded.alias,ip=excluded.ip,binding=excluded.binding,updated_at=excluded.updated_at",
+        params![member, &pref.service, remark, alias, ip_str, binding],
     )
     .map_err(sql_code)?;
     Ok(())
@@ -630,7 +645,9 @@ pub fn save_profile(
     }
     let mut seen_ports = HashSet::new();
     for f in &profile.forwards {
-        if !valid_id(&f.service) || f.target_port == 0 || f.local_port == 0 {
+        if !valid_id(&f.service) || f.target_port == 0 || f.local_port == 0
+            || f.binding.as_ref().is_some_and(|b| !valid_id(&b.owner) || b.port != f.target_port)
+        {
             return Err(Code::Invalid);
         }
         if !seen_ports.insert(f.local_port) {

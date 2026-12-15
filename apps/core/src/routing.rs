@@ -1,20 +1,12 @@
 use crate::platform::{Network, Tun};
 use fesen_acl::{Cidr, Range, VIRTUAL, difference, union};
-pub use fesen_proto::alias_name;
+pub use fesen_proto::{MemberPref as Label, alias_name};
 use fesen_proto::{Code, Offering};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{Ipv4Addr, SocketAddrV4},
 };
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Label {
-    pub service: String,
-    pub remark: String,
-    pub alias: Option<String>,
-    pub ip: Option<Ipv4Addr>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Mapping {
@@ -241,14 +233,14 @@ impl Routes {
         let dns_slot = free.find(|n| used.insert(*n)).ok_or(Code::Conflict)?;
         let active_labels: Vec<_> = labels
             .iter()
-            .filter(|l| {
-                l.alias.is_some()
-                    && l.ip.is_some_and(|ip| {
-                        directory.iter().any(|s| {
-                            s.service.id == l.service
-                                && s.service.rules.ips.iter().any(|r| r.contains(ip))
-                        })
-                    })
+            .filter_map(|l| {
+                let alias = l.alias.as_ref()?;
+                let offer = directory.iter().find(|s| s.service.id == l.service)?;
+                let ip = match &l.binding {
+                    Some(binding) => offer.bound_ip(binding)?,
+                    None => l.ip.filter(|ip| offer.service.rules.ips.iter().any(|r| r.contains(*ip)))?,
+                };
+                Some((alias, &l.service, ip))
             })
             .collect();
         let dns = (!active_labels.is_empty()).then_some(dns_slot);
@@ -376,10 +368,9 @@ impl Routes {
         }
         let aliases = active_labels
             .into_iter()
-            .map(|l| {
-                let ip = l.ip.expect("checked label");
+            .map(|(alias, service, ip)| {
                 let resolved = service_mappings
-                    .get(&l.service)
+                    .get(service)
                     .map(|m| access_ip(m, ip))
                     .filter(|&v| v != ip)
                     .unwrap_or_else(|| {
@@ -388,7 +379,7 @@ impl Routes {
                             .copied()
                             .map_or(ip, Into::into)
                     });
-                (l.alias.as_ref().unwrap().clone(), resolved)
+                (alias.clone(), resolved)
             })
             .collect();
         Ok(Self {
@@ -502,6 +493,7 @@ mod tests {
             device: None,
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: id.into(),
                 name: id.into(),
                 rules: Rules::parse(ips, ports).unwrap(),
@@ -530,6 +522,7 @@ mod tests {
             offer("b", "203.0.113.5", "81"),
         ];
         let labels = [Label {
+            binding: None,
             service: "a".into(),
             remark: "备注".into(),
             alias: Some("app.fesen".into()),
@@ -596,6 +589,7 @@ mod tests {
             device: Some(owner.into()),
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: id.into(),
                 name: id.into(),
                 rules: Rules::parse(ips, ports).unwrap(),
@@ -687,6 +681,7 @@ mod tests {
             device: Some(owner.into()),
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: id.into(),
                 name: id.into(),
                 rules: Rules::parse(ips, ports).unwrap(),
@@ -737,6 +732,7 @@ mod tests {
             device: Some("peer-a".into()),
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: "00000000000000000000000000000010".into(),
                 name: "web".into(),
                 rules: Rules::parse("203.0.113.10", "80").unwrap(),
@@ -751,6 +747,7 @@ mod tests {
             device: Some("peer-b".into()),
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: "00000000000000000000000000000011".into(),
                 name: "ssh".into(),
                 rules: Rules::parse("192.0.2.20", "22").unwrap(),

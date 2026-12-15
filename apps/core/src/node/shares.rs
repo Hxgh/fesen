@@ -2,7 +2,7 @@ use super::{
     Core,
     types::{HostUpdate, Sharing},
 };
-use crate::{control::Link, platform::Network, probe, routing::Label};
+use crate::{control::Link, platform::Network, probe};
 use fesen_acl::Rules;
 use fesen_proto::{
     Call, Code, DeviceProfile, HostOs, MemberPref, Publication, ServiceKind, View, valid_id,
@@ -10,95 +10,25 @@ use fesen_proto::{
 };
 use std::{collections::HashSet, net::Ipv4Addr, sync::Arc};
 
+fn publication_for_network(saved: &Publication, network: &Network) -> Result<Publication, Code> {
+    let mut service = saved.clone();
+    if service.follow_local {
+        let (old, port) = saved.single_target().ok_or(Code::Invalid)?;
+        let current = network.unique_local_ipv4().ok_or(Code::NetworkChanged)?;
+        if old != current {
+            if service.name == old.to_string() {
+                service.name = current.to_string();
+            }
+            service.rules = Rules::parse(&current.to_string(), &port.to_string())
+                .map_err(|_| Code::Invalid)?;
+        }
+    }
+    Ok(service)
+}
+
 impl Core {
     pub(super) async fn share(&self, id: String, enabled: bool) -> Result<(), Code> {
-        if !enabled {
-            let (link, had_share) = {
-                let mut state = self.state.lock().unwrap();
-                let removed = state.sharing.remove(&id);
-                if let Some(share) = removed {
-                    share.cancel.cancel();
-                    (state.link.clone(), true)
-                } else {
-                    (None, false)
-                }
-            };
-            let _ = self.edit(|local| {
-                local.record_share_active(&id, false, "");
-                Ok(())
-            });
-            if !had_share {
-                return Ok(());
-            }
-            self.changed();
-            if let Some(link) = link
-                && link.call(Call::Unpublish { id: id.clone() }).await.is_err()
-            {
-                self.disconnect(true);
-                return Err(Code::NotConnected);
-            }
-            return Ok(());
-        }
-        if self.refresh_network().await {
-            return Err(Code::NetworkChanged);
-        }
-        let (link, net, service) = {
-            let state = self.state.lock().unwrap();
-            if state.sharing.contains_key(&id) {
-                return Ok(());
-            }
-            if !state.network.known() {
-                return Err(Code::NetworkChanged);
-            }
-            let link = state.link.clone().ok_or(Code::NotConnected)?;
-            if !link.direct.membership.is_fresh() {
-                return Err(Code::NotConnected);
-            }
-            let service = state
-                .local
-                .shares()
-                .iter()
-                .find(|s| s.id == id)
-                .cloned()
-                .ok_or(Code::Invalid)?;
-            (link, state.network.clone(), service)
-        };
-        if let Err(e) = link
-            .call(Call::Publish {
-                service: service.clone(),
-            })
-            .await
-        {
-            if e == Code::NotConnected {
-                self.disconnect(true);
-            }
-            return Err(e);
-        }
-        let mut state = self.state.lock().unwrap();
-        if !state.network.same_underlay(&net)
-            || !Self::is_link(&state, &link)
-            || link.direct.cancel.is_cancelled()
-        {
-            drop(state);
-            link.direct.close();
-            return Err(Code::NetworkChanged);
-        }
-        let mut next = state.local.clone();
-        next.record_share_active(&id, true, &net.marker);
-        let _ = next.save(&self.dir);
-        state.local = next;
-        state.auto_share_blocked = false;
-        state.sharing.insert(
-            id,
-            Sharing {
-                publication: service,
-                cancel: link.direct.cancel.child_token(),
-            },
-        );
-        state.error = None;
-        drop(state);
-        self.changed();
-        Ok(())
+        self.share_many(vec![id], enabled).await
     }
 
     pub(super) async fn share_many(&self, ids: Vec<String>, enabled: bool) -> Result<(), Code> {
@@ -115,9 +45,6 @@ impl Core {
         if unique.is_empty() || unique.len() > 32 {
             return Err(Code::Invalid);
         }
-        if unique.len() == 1 {
-            return self.share(unique.pop().unwrap(), enabled).await;
-        }
         if !enabled {
             {
                 let state = self.state.lock().unwrap();
@@ -130,11 +57,22 @@ impl Core {
             }
             return self.unpublish_many(&unique).await;
         }
+        self.publish_shares(unique, None).await
+    }
+
+    async fn publish_shares(&self, mut unique: Vec<String>, restore: Option<&Arc<Link>>) -> Result<(), Code> {
         if self.refresh_network().await {
             return Err(Code::NetworkChanged);
         }
         let (link, net, to_publish) = {
             let state = self.state.lock().unwrap();
+            if let Some(link) = restore {
+                if !Self::is_link(&state, link) || !state.local.auto_share {
+                    return Ok(());
+                }
+                let allowed = state.local.restorable_share_ids(&state.network);
+                unique.retain(|id| allowed.contains(id));
+            }
             let shares = state.local.shares();
             if unique.iter().any(|id| !shares.iter().any(|s| &s.id == id)) {
                 return Err(Code::Invalid);
@@ -142,8 +80,9 @@ impl Core {
             let pending: Vec<Publication> = unique
                 .iter()
                 .filter(|id| !state.sharing.contains_key(*id))
-                .filter_map(|id| shares.iter().find(|s| &s.id == id).cloned())
-                .collect();
+                .filter_map(|id| shares.iter().find(|s| &s.id == id))
+                .map(|s| publication_for_network(s, &state.network))
+                .collect::<Result<_, _>>()?;
             if pending.is_empty() {
                 return Ok(());
             }
@@ -190,7 +129,7 @@ impl Core {
         }
         if !published.is_empty() {
             let mut state = self.state.lock().unwrap();
-            if !state.network.same_underlay(&net)
+            if !state.network.same_underlay(&net) || state.network.marker != net.marker
                 || !Self::is_link(&state, &link)
                 || link.direct.cancel.is_cancelled()
             {
@@ -200,7 +139,10 @@ impl Core {
             }
             let mut next = state.local.clone();
             for service in published {
-                next.record_share_active(&service.id, true, &net.marker);
+                if let Some(saved) = next.shares_mut()?.iter_mut().find(|s| s.id == service.id) {
+                    saved.clone_from(&service);
+                }
+                next.record_share_active(&service.id, Some(&net));
                 state.sharing.insert(
                     service.id.clone(),
                     Sharing {
@@ -211,7 +153,9 @@ impl Core {
             }
             let _ = next.save(&self.dir);
             state.local = next;
-            state.auto_share_blocked = false;
+            if restore.is_none() {
+                state.auto_share_blocked = false;
+            }
             if first_error.is_none() {
                 state.error = None;
             }
@@ -238,7 +182,7 @@ impl Core {
         };
         let _ = self.edit(|local| {
             for id in ids {
-                local.record_share_active(id, false, "");
+                local.record_share_active(id, None);
             }
             Ok(())
         });
@@ -279,7 +223,7 @@ impl Core {
         let id_set: HashSet<&str> = unique.iter().map(String::as_str).collect();
         self.edit(|l| {
             for id in &unique {
-                l.record_share_active(id, false, "");
+                l.record_share_active(id, None);
             }
             let shares = l.shares_mut()?;
             let mut touched_ips = HashSet::new();
@@ -303,6 +247,7 @@ impl Core {
     pub(super) async fn save_host(&self, update: HostUpdate) -> Result<(), Code> {
         let HostUpdate {
             ip,
+            follow_local,
             old_ip,
             name,
             host_os,
@@ -316,6 +261,9 @@ impl Core {
         }
         let ip_text = ip.to_string();
         Rules::parse(&ip_text, "80").map_err(|_| Code::Invalid)?;
+        if follow_local && self.network().unique_local_ipv4() != Some(ip) {
+            return Err(Code::NetworkChanged);
+        }
         let source_ip = old_ip.unwrap_or(ip);
         let migrating_ip = source_ip != ip;
         let source_ip_text = source_ip.to_string();
@@ -385,6 +333,7 @@ impl Core {
                             None
                         };
                         if migrating_ip
+                            || follow_local != share.follow_local
                             || next_name != &share.name
                             || share.effective_kind() != svc.kind
                             || share.host_os != next_os
@@ -419,10 +368,11 @@ impl Core {
                 stop_before_update_ids.iter().map(String::as_str).collect();
             let mut next = state.local.clone();
             for id in &remove_ids {
-                next.record_share_active(id, false, "");
+                next.record_share_active(id, None);
             }
             let mut publish_ids = Vec::new();
             let mut republish_ids = Vec::new();
+            let mut changed_targets = Vec::new();
             let mut new_entries = Vec::new();
             {
                 let shares = next.shares_mut()?;
@@ -438,6 +388,10 @@ impl Core {
                             )
                     });
                     if let Some(share) = existing {
+                        if migrating_ip || share.follow_local != follow_local {
+                            changed_targets.push(share.id.clone());
+                        }
+                        share.follow_local = follow_local;
                         if migrating_ip {
                             share.rules = Rules::parse(&ip_text, &svc.port.to_string())
                                 .map_err(|_| Code::Invalid)?;
@@ -464,6 +418,7 @@ impl Core {
                     } else {
                         let id = hex::encode(rand::random::<[u8; 16]>());
                         let rule = Publication {
+                            follow_local,
                             id: id.clone(),
                             name: label.clone(),
                             rules: Rules::parse(&ip_text, &svc.port.to_string())
@@ -489,6 +444,9 @@ impl Core {
                     normalize_ip_host_os(shares, source_ip);
                 }
                 normalize_ip_host_os(shares, ip);
+            }
+            for id in changed_targets {
+                next.record_share_active(&id, None);
             }
             next.save(&self.dir)?;
             state.local = next;
@@ -585,27 +543,23 @@ impl Core {
             };
             let dirty: HashSet<String> = state.local.dirty_prefs().iter().cloned().collect();
             let before = state.local.labels().to_vec();
-            let mut merged: Vec<Label> = Vec::new();
-            for p in &prefs {
-                if !dirty.contains(&p.service) {
-                    merged.push(Label {
-                        service: p.service.clone(),
-                        remark: p.remark.clone(),
-                        alias: p.alias.clone(),
-                        ip: p.ip,
-                    });
+            let mut merged: Vec<_> = prefs.into_iter().filter(|p| !dirty.contains(&p.service)).collect();
+            // Older servers omit binding. Keep the locally confirmed publisher
+            // only for the same alias and target; never infer one for a new rule.
+            for pref in &mut merged {
+                if pref.binding.is_none() && pref.alias.is_some() && pref.ip.is_some()
+                    && let Some(saved) = before.iter().find(|l| {
+                        l.service == pref.service && l.alias == pref.alias && l.ip == pref.ip
+                    })
+                {
+                    pref.binding.clone_from(&saved.binding);
                 }
             }
             let mut to_push: Vec<MemberPref> = Vec::new();
             for l in &before {
                 if dirty.contains(&l.service) {
                     merged.push(l.clone());
-                    to_push.push(MemberPref {
-                        service: l.service.clone(),
-                        remark: l.remark.clone(),
-                        alias: l.alias.clone(),
-                        ip: l.ip,
-                    });
+                    to_push.push(l.clone());
                 }
             }
             for svc in &dirty {
@@ -615,16 +569,11 @@ impl Core {
                         remark: String::new(),
                         alias: None,
                         ip: None,
+                        binding: None,
                     });
                 }
             }
-            let same = merged.len() == before.len()
-                && merged.iter().zip(&before).all(|(a, b)| {
-                    a.service == b.service
-                        && a.remark == b.remark
-                        && a.alias == b.alias
-                        && a.ip == b.ip
-                });
+            let same = merged == before;
             if !same {
                 let mut next = state.local.clone();
                 if let Ok(labels) = next.labels_mut() {
@@ -671,6 +620,7 @@ impl Core {
             if !Self::is_link(&state, link) {
                 return;
             }
+            let first_view = !link.direct.membership.is_fresh();
             link.direct.renew(view.peers);
             let services = view
                 .services
@@ -691,7 +641,7 @@ impl Core {
                 }
             }
             state.latest = services.iter().map(|o| o.service.id.clone()).collect();
-            let changed = services != state.view;
+            let changed = first_view || services != state.view;
             if changed {
                 state.view = services;
             }
@@ -699,20 +649,9 @@ impl Core {
             if state.restore_pending {
                 state.restore_pending = false;
                 if state.local.auto_share {
-                    let net_known = state.network.known();
-                    let net_marker = state.network.marker.clone();
-                    let (active, share_net) = state.local.active_shares();
-                    if !active.is_empty() {
-                        if net_known
-                            && !share_net.is_empty()
-                            && Network::same_marker(&net_marker, share_net)
-                        {
-                            restore_ids = Some(active.to_vec());
-                            state.auto_share_blocked = false;
-                        } else {
-                            state.auto_share_blocked = true;
-                        }
-                    }
+                    let ids = state.local.restorable_share_ids(&state.network);
+                    state.auto_share_blocked = ids.len() < state.local.active_share_count();
+                    restore_ids = (!ids.is_empty()).then_some(ids);
                 }
             }
             (changed, state.auto_share_blocked != prev_blocked)
@@ -727,21 +666,8 @@ impl Core {
             let link = link.clone();
             tokio::spawn(async move {
                 let _lock = core.operations.lock().await;
-                let valid_ids: Vec<String> = {
-                    let state = core.state.lock().unwrap();
-                    if !Self::is_link(&state, &link) || core.quit.is_cancelled() {
-                        return;
-                    }
-                    state
-                        .local
-                        .shares()
-                        .iter()
-                        .filter(|s| ids.contains(&s.id))
-                        .map(|s| s.id.clone())
-                        .collect()
-                };
-                if !valid_ids.is_empty() {
-                    let _ = core.share_many(valid_ids, true).await;
+                if !core.quit.is_cancelled() {
+                    let _ = core.publish_shares(ids, Some(&link)).await;
                     core.changed();
                 }
             });

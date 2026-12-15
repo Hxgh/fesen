@@ -7,6 +7,7 @@ export type DeviceOs = "macos" | "windows" | "android" | "linux";
 
 export type Share = {
   id: string;
+  follow_local?: boolean;
   name: string;
   http?: boolean;
   kind?: ServiceKind;
@@ -130,6 +131,7 @@ export type TrafficSnapshot = {
 };
 
 export type Status = {
+  local_ipv4?: string;
   version?: number;
   server: string;
   member: string | null;

@@ -44,14 +44,26 @@ impl Core {
     pub(super) async fn reconcile_forwards(self: &Arc<Self>) {
         let mut listeners = self.forwards_lock.lock().await;
         let (online, configured, view) = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             let online = !self.quit.is_cancelled()
                 && state.wanted
                 && state
                     .link
                     .as_ref()
                     .is_some_and(|l| l.direct.membership.is_fresh());
-            (online, state.local.forwards().to_vec(), state.view.clone())
+            let view = state.view.clone();
+            if online && let Ok(mappings) = state.local.forwards_mut() {
+                for mapping in mappings {
+                    if let Some(binding) = &mapping.binding
+                        && binding.port == mapping.target_port
+                        && let Some(offer) = view.iter().find(|o| o.service.id == mapping.service)
+                        && let Some(ip) = offer.bound_ip(binding)
+                    {
+                        mapping.target_ip = ip;
+                    }
+                }
+            }
+            (online, state.local.forwards().to_vec(), view)
         };
         if !online {
             let drained: Vec<_> = listeners.drain().map(|(_, h)| h).collect();
@@ -78,6 +90,7 @@ impl Core {
             used_ports.insert(m.local_port);
             if let Some(o) = view.iter().find(|o| {
                 o.service.id == m.service && o.service.rules.allows(m.target_ip, m.target_port)
+                    && m.binding.as_ref().is_none_or(|b| b.port == m.target_port && o.bound_ip(b) == Some(m.target_ip))
             }) {
                 desired.insert(
                     (m.service.clone(), m.target_ip, m.target_port),

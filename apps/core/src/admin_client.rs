@@ -14,7 +14,6 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::Value;
 use std::{
-    net::SocketAddr,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -103,16 +102,10 @@ async fn open_conn(platform: &dyn Platform, base: &Url, origin_key: String) -> R
     let port = base.port_or_known_default().ok_or(Code::Invalid)?;
 
     let tcp = timeout(Duration::from_secs(10), async {
-        let addrs = tokio::net::lookup_host((host, port))
+        let addrs = platform::resolve_ipv4(platform, host, port)
             .await
             .map_err(|_| Code::NotConnected)?;
-        for addr in addrs
-            .filter_map(|a| match a {
-                SocketAddr::V4(v4) => Some(v4),
-                _ => None,
-            })
-            .take(4)
-        {
+        for addr in addrs.into_iter().take(4) {
             if let Ok(Ok(stream)) =
                 timeout(Duration::from_secs(3), platform::tcp(platform, addr)).await
             {

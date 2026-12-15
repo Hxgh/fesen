@@ -56,6 +56,8 @@ pub enum Command {
     Logout,
     Save {
         id: Option<String>,
+        #[serde(default)]
+        follow_local: bool,
         name: String,
         ips: String,
         ports: String,
@@ -70,6 +72,8 @@ pub enum Command {
     },
     SaveHost {
         ip: Ipv4Addr,
+        #[serde(default)]
+        follow_local: bool,
         #[serde(default)]
         old_ip: Option<Ipv4Addr>,
         name: String,
@@ -194,6 +198,8 @@ pub struct Status {
     pub device_os: DeviceOs,
     #[serde(default)]
     pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ipv4: Option<Ipv4Addr>,
     pub online: bool,
     pub running: bool,
     pub background: bool,
@@ -284,6 +290,7 @@ pub(super) struct State {
 
 pub(super) struct HostUpdate {
     pub(super) ip: Ipv4Addr,
+    pub(super) follow_local: bool,
     pub(super) old_ip: Option<Ipv4Addr>,
     pub(super) name: String,
     pub(super) host_os: Option<HostOs>,

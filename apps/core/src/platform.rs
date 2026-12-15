@@ -48,6 +48,19 @@ impl Network {
         !self.marker.is_empty() && !self.addresses.is_empty()
     }
 
+    pub fn unique_local_ipv4(&self) -> Option<Ipv4Addr> {
+        let [ip] = self.addresses.as_slice() else { return None };
+        (self.known() && fesen_acl::valid_target_ip(*ip)).then_some(*ip)
+    }
+
+    pub(crate) fn can_restore_shares(&self) -> bool {
+        // A missing gateway MAC can hide a move between two networks using the
+        // same gateway address. ARP tolerance is only for live transport checks.
+        self.known() && self.marker.split_once('/').is_none_or(|(_, mac)| {
+            !mac.is_empty() && !Self::marker_without_mac(mac)
+        })
+    }
+
     fn marker_without_mac(part: &str) -> bool {
         part == "[]" || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     }
@@ -174,6 +187,9 @@ pub(crate) fn unix_hostname() -> String {
 }
 
 pub trait Platform: Send + Sync + 'static {
+    fn same_transport(&self, before: &Network, after: &Network) -> bool {
+        before.same_underlay(after) && before.bind_index(None) == after.bind_index(None)
+    }
     fn keep_empty_tun(&self) -> bool {
         false
     }
@@ -234,6 +250,16 @@ pub trait Platform: Send + Sync + 'static {
     fn alternate_udp(&self) -> Option<(UdpSocket, Vec<Ipv4Addr>)> {
         None
     }
+    fn alternate_identity(&self) -> Option<(String, Vec<Ipv4Addr>)> {
+        None
+    }
+    fn alias_dns_ready(&self) -> bool {
+        true
+    }
+    #[cfg(target_os = "android")]
+    fn physical_dns(&self) -> Option<android::PhysicalDns> {
+        None
+    }
     fn ipv6_addresses(&self) -> Vec<Ipv6Addr> {
         Vec::new()
     }
@@ -243,6 +269,34 @@ pub trait Platform: Send + Sync + 'static {
     fn apply(&self, tun: &Tun) -> io::Result<()>;
     fn write_packet(&self, packet: &[u8]);
     fn set_input(&self, input: mpsc::Sender<Vec<u8>>);
+}
+
+pub(crate) async fn resolve_ipv4(
+    platform: &dyn Platform,
+    host: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddrV4>> {
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![SocketAddrV4::new(ip, port)]);
+    }
+    #[cfg(target_os = "android")]
+    if let Some(resolver) = platform.physical_dns() {
+        let name = host.to_owned();
+        let ips = tokio::task::spawn_blocking(move || resolver.lookup(&name)).await??;
+        return Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddrV4::new(ip, port))
+            .collect());
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = platform;
+    Ok(tokio::net::lookup_host((host, port))
+        .await?
+        .filter_map(|addr| match addr {
+            SocketAddr::V4(v4) => Some(v4),
+            SocketAddr::V6(_) => None,
+        })
+        .collect())
 }
 
 #[cfg(target_os = "linux")]

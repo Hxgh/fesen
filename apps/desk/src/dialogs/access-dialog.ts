@@ -25,8 +25,8 @@ export function customize(
   const fixedIp = singleIp(service);
   const single = fixedIp !== null && singleSpan(service.rules.ports);
   let remarkVal = label?.remark ?? "";
-  let targetIpVal = firstFwd?.target_ip ?? service.rules.ips[0]?.start ?? "";
-  let targetPortVal = String(firstFwd?.target_port ?? service.rules.ports[0]?.start ?? "");
+  let targetIpVal = fixedIp ?? firstFwd?.target_ip ?? service.rules.ips[0]?.start ?? "";
+  let targetPortVal = String(single ? service.rules.ports[0]!.start : firstFwd?.target_port ?? service.rules.ports[0]?.start ?? "");
   let localPortVal = firstFwd ? String(firstFwd.local_port) : "";
   let aliasVal = label?.alias ?? "";
   let aliasIpVal = fixedIp ?? label?.ip ?? service.rules.ips[0]?.start ?? "";
@@ -318,6 +318,7 @@ export function customize(
     draw();
     try {
       const needForwardChange = forceClearForward
+        || (single && !!matchingFwd)
         || (lPort > 0 && (!matchingFwd || matchingFwd.local_port !== lPort))
         || (lPort === 0 && !!matchingFwd);
 
@@ -354,7 +355,7 @@ export function customize(
       }
 
       const alias = routing ? aliasVal.trim() : (label?.alias ?? "");
-      const ip = routing ? (fixedIp ?? aliasIpVal.trim()) : (label?.ip ?? null);
+      const ip = fixedIp ?? (routing ? aliasIpVal.trim() : (label?.ip ?? null));
       state.status = await request({
         op: "customize",
         id: service.id,

@@ -7,12 +7,14 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.DnsResolver
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -27,6 +29,8 @@ import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 class FesenVpn : VpnService() {
     companion object {
@@ -55,6 +59,7 @@ class FesenVpn : VpnService() {
     private val ipcPool = java.util.concurrent.Executors.newFixedThreadPool(4)
     @Volatile private var engine = 0L
     @Volatile private var stopping = false
+    @Volatile private var revoked = false
     private var starting = false
     private var running = false
     @Volatile private var tunnel = false
@@ -66,6 +71,7 @@ class FesenVpn : VpnService() {
     private val networks by lazy { getSystemService(ConnectivityManager::class.java) }
     @Volatile private var physical: Network? = null
     @Volatile private var cachedUnderlying: List<Pair<Network, LinkProperties>>? = null
+    private var declaredUnderlying: Network? = null
     private val physicalChanges = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(net: Network) {
             physical = net
@@ -162,6 +168,7 @@ class FesenVpn : VpnService() {
         if (intent?.action !in listOf(ARM, START) || prepare(this) != null) {
             ready?.send(Activity.RESULT_CANCELED, null); stopSelf(startId); return START_NOT_STICKY
         }
+        revoked = false
         if (stopping) {
             stopping = false
             tunnel = false
@@ -216,7 +223,10 @@ class FesenVpn : VpnService() {
             .addAction(Notification.Action.Builder(null, getString(R.string.fesen_disconnect), stop).build()).build()
     }
 
-    override fun onRevoke() { display.post { halt() } }
+    override fun onRevoke() {
+        revoked = true
+        display.post { if (revoked) halt() }
+    }
 
     internal fun halt() {
         if (stopping) return
@@ -259,19 +269,69 @@ class FesenVpn : VpnService() {
     @Suppress("DEPRECATION")
     private fun underlying(): List<Pair<Network, LinkProperties>> {
         val active = networks.activeNetwork
-        val cap = active?.let(networks::getNetworkCapabilities)
-        val primary = physical ?: active?.takeIf { cap?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true }
-        return networks.allNetworks.mapNotNull { net ->
+        val best = physical
+        val internet = mutableSetOf<Network>()
+        val validated = mutableSetOf<Network>()
+        val candidates = networks.allNetworks.mapNotNull { net ->
             val capabilities = networks.getNetworkCapabilities(net) ?: return@mapNotNull null
             if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@mapNotNull null
-            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            val online = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (!online && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return@mapNotNull null
             val props = networks.getLinkProperties(net) ?: return@mapNotNull null
-            if (props.linkAddresses.none { it.address is Inet4Address }) return@mapNotNull null
+            if (props.linkAddresses.isEmpty()) return@mapNotNull null
+            if (online) {
+                internet += net
+                if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) validated += net
+            }
             net to props
+        }
+        // Never promote a LAN-only interface simply because it has the lowest handle.
+        val primary = best?.takeIf { it in internet } ?: active?.takeIf { it in internet }
+            ?: validated.minByOrNull { it.networkHandle } ?: return emptyList()
+        return candidates.filter { (net, props) ->
+            net == primary || props.linkAddresses.any { it.address is Inet4Address }
         }.sortedWith(compareBy<Pair<Network, LinkProperties>> { it.first != primary }.thenBy { it.first.networkHandle })
     }
+
+    @Synchronized
+    private fun updateUnderlying(network: Network?) {
+        if (!tunnel || stopping || revoked || network == declaredUnderlying) return
+        // null follows Android's default. An empty array declares the VPN offline.
+        if (runCatching { setUnderlyingNetworks(network?.let { arrayOf(it) }) }.getOrDefault(false)) {
+            declaredUnderlying = network
+        } else if (network != null && runCatching { setUnderlyingNetworks(null) }.getOrDefault(false)) {
+            declaredUnderlying = null
+        }
+    }
+
+    private fun currentNetwork() = (cachedUnderlying ?: underlying()).firstOrNull()?.first
+
+    @Suppress("unused")
+    fun resolveIpv4(host: String): String = runCatching {
+        val network = currentNetwork() ?: return ""
+        val result = network.getAllByName(host).filterIsInstance<Inet4Address>()
+        if (currentNetwork() != network) return ""
+        result.joinToString(",") { it.hostAddress.orEmpty() }
+    }.getOrDefault("")
+
+    @Suppress("unused")
+    fun resolveDns(query: ByteArray): ByteArray = runCatching {
+        val network = currentNetwork() ?: return byteArrayOf()
+        val result = CompletableFuture<ByteArray>()
+        val cancel = CancellationSignal()
+        try {
+            DnsResolver.getInstance().rawQuery(network, query, DnsResolver.FLAG_EMPTY, { it.run() }, cancel,
+                object : DnsResolver.Callback<ByteArray> {
+                    override fun onAnswer(answer: ByteArray, rcode: Int) { result.complete(answer) }
+                    override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
+                })
+            val answer = result.get(3, TimeUnit.SECONDS)
+            if (currentNetwork() == network) answer else byteArrayOf()
+        } finally {
+            if (!result.isDone) cancel.cancel()
+        }
+    }.getOrElse { byteArrayOf() }
 
     private fun addresses(props: LinkProperties?) = props?.linkAddresses.orEmpty()
         .map { it.address }.filterIsInstance<Inet4Address>().map { it.hostAddress }.sortedBy { it }
@@ -312,6 +372,7 @@ class FesenVpn : VpnService() {
         val list = underlying()
         cachedUnderlying = list
         val active = list.firstOrNull()
+        updateUnderlying(active?.first)
         val alternate = list.getOrNull(1)
         val routes = JSONArray()
         list.forEachIndexed { i, (_, props) ->
@@ -321,18 +382,27 @@ class FesenVpn : VpnService() {
             }
         }
         JSONObject()
-            .put("marker", list.take(2).joinToString(";") { (net, props) ->
-                "${net.networkHandle}/${props.interfaceName}/${addresses(props)}/${globalIpv6(props)}/${props.routes.filter { it.isDefaultRoute }}"
-            })
+            .put("marker", active?.let { (net, props) ->
+                val gateways = props.routes.filter { it.isDefaultRoute }.mapNotNull { it.gateway?.hostAddress }.sorted()
+                "${net.networkHandle}/${props.interfaceName}/$gateways"
+            }.orEmpty())
             .put("handle", active?.first?.networkHandle?.toString() ?: "")
             .put("addresses", JSONArray(addresses(active?.second)))
             .put("ipv6", JSONArray(globalIpv6(active?.second)))
             .put("routes", routes)
             .put("dns", JSONArray(active?.second?.dnsServers.orEmpty().filterIsInstance<Inet4Address>().map { it.hostAddress }))
+            .put("resolver", active?.second?.takeIf { it.dnsServers.isNotEmpty() || it.isPrivateDnsActive }?.let {
+                "${it.dnsServers}/${it.isPrivateDnsActive}/${it.privateDnsServerName}"
+            }.orEmpty())
             .put("alternate", alternate?.let { (net, props) -> JSONObject()
                 .put("handle", net.networkHandle.toString()).put("addresses", JSONArray(addresses(props))) })
             .toString()
-    }.getOrElse { """{"marker":"","handle":"","addresses":[],"routes":[],"dns":[]}""" }
+    }.getOrElse {
+        // An incomplete framework sample is not evidence of disconnection.
+        // Rust rejects it and samples again. A real loss returns a valid empty snapshot.
+        cachedUnderlying = null
+        ""
+    }
 
     @Suppress("unused")
     fun protectSocket(fd: Int, expected: String, target: String, alternate: String): Boolean = runCatching {
@@ -359,12 +429,14 @@ class FesenVpn : VpnService() {
     }.getOrDefault(false)
 
     @Suppress("unused")
+    @Synchronized
     fun configureTun(json: String): Int = runCatching {
         val config = JSONObject(json)
-        if (config.isNull("address") || stopping) {
+        if (config.isNull("address") || stopping || revoked) {
             tunnel = false; refreshAccess(); display.post { FesenTile.refresh() }; return -1
         }
-        check(prepare(this) == null)
+        // Only a user-initiated start may prepare the VPN. If the OS revoked it,
+        // establish() returns null instead of reclaiming another app's VPN slot.
         val builder = Builder().setSession("Fesen").setMtu(1500).setBlocking(false)
             .addAddress(config.getString("address"), 32)
         packageManager.getLaunchIntentForPackage(packageName)?.let {
@@ -381,8 +453,10 @@ class FesenVpn : VpnService() {
             builder.addDnsServer(config.getString("dns")).addSearchDomain("fesen")
         }
         builder.allowFamily(android.system.OsConstants.AF_INET6)
-        builder.setUnderlyingNetworks(underlying().take(1).map { it.first }.toTypedArray())
+        val network = currentNetwork()
+        builder.setUnderlyingNetworks(network?.let { arrayOf(it) })
         val fd = checkNotNull(builder.establish()).detachFd()
+        declaredUnderlying = network
         tunnel = true
         display.post { FesenTile.refresh() }
         fd

@@ -567,26 +567,6 @@ impl Platform for Apple {
         routes.dedup();
         identity.sort_unstable();
         identity.dedup();
-        let mut macs = Vec::new();
-        {
-            let mut cache = self.gw_macs.lock().unwrap();
-            for (idx, if_name, gw_ip) in gateways {
-                let mac = if let Some(live) = arp_macs.get(&(idx, gw_ip)) {
-                    if cache.len() >= 32 && !cache.contains_key(&(if_name.clone(), gw_ip)) {
-                        cache.clear();
-                    }
-                    cache.insert((if_name.clone(), gw_ip), live.clone());
-                    Some(live.clone())
-                } else {
-                    cache.get(&(if_name.clone(), gw_ip)).cloned()
-                };
-                if let Some(mac) = mac {
-                    macs.push(format!("{if_name}:{gw_ip}:{mac}"));
-                }
-            }
-        }
-        macs.sort_unstable();
-        macs.dedup();
         let mut addresses: Vec<_> = ifaces
             .into_iter()
             .filter_map(|(name, ip, _)| {
@@ -603,6 +583,30 @@ impl Platform for Apple {
             .collect();
         addresses.sort_unstable();
         addresses.dedup();
+        let mut macs = Vec::new();
+        {
+            let mut cache = self.gw_macs.lock().unwrap();
+            // ARP entries are only useful within the current network attachment.
+            // A different LAN can use the very same gateway IP and interface name.
+            if self.state.read().unwrap().addresses != addresses || gateways.is_empty() {
+                cache.clear();
+            } else {
+                cache.retain(|(name, ip), _| {
+                    gateways.iter().any(|(_, iface, gw)| name == iface && ip == gw)
+                });
+            }
+            for (idx, if_name, gw_ip) in gateways {
+                let key = (if_name.clone(), gw_ip);
+                if let Some(live) = arp_macs.get(&(idx, gw_ip)) {
+                    cache.insert(key.clone(), live.clone());
+                }
+                if let Some(mac) = cache.get(&key) {
+                    macs.push(format!("{if_name}:{gw_ip}:{mac}"));
+                }
+            }
+        }
+        macs.sort_unstable();
+        macs.dedup();
         let known = !identity.is_empty() && !addresses.is_empty();
         let net = Network {
             marker: if known {

@@ -62,6 +62,7 @@ async fn same_account_supports_multiple_concurrent_devices() {
     // Mac publishes a service; same-account Phone receives it while Mac does not duplicate itself.
     let saved = mac
         .execute(Command::Save {
+            follow_local: false,
             id: None,
             name: "Office".into(),
             ips: "192.0.2.35".into(),
@@ -136,6 +137,7 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
 
     let s1 = core1
         .execute(Command::Save {
+            follow_local: false,
             id: None,
             name: "Web".into(),
             ips: "192.0.2.35".into(),
@@ -150,6 +152,7 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
     let keep_on = s1.shares[0].id.clone();
     let s2 = core1
         .execute(Command::Save {
+            follow_local: false,
             id: None,
             name: "SSH".into(),
             ips: "192.0.2.35".into(),
@@ -202,9 +205,15 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
     assert!(!core2.status().auto_share_blocked);
     // Transient control-link drop on the same network auto-restores shares on reconnect.
     let dev_id = core2.status().device_id.unwrap();
+    let generation = || {
+        app_handle.inner.lock().unwrap().online.get(&dev_id).map(|d| d.session.generation)
+    };
+    let previous = generation().unwrap();
     app_handle.inner.lock().unwrap().remove(&dev_id, false);
-    eventually(|| !core2.status().online).await;
-    eventually(|| core2.status().online && core2.status().active.contains(&keep_on)).await;
+    eventually(|| {
+        generation().is_some_and(|g| g != previous)
+            && core2.status().online && core2.status().active.contains(&keep_on)
+    }).await;
     assert!(!core2.status().active.contains(&keep_off));
     core2.execute(Command::Quit).await.unwrap();
     core2.wait_stopped().await;
@@ -215,6 +224,14 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
     core3.execute(Command::Start).await.unwrap();
     eventually(|| core3.status().online && core3.status().auto_share_blocked).await;
     assert!(core3.status().active.is_empty());
+
+    // Activating another rule here must not grant this network the first rule.
+    core3.execute(Command::Share { id: keep_off.clone(), enabled: true }).await.unwrap();
+    core3.execute(Command::Stop).await.unwrap();
+    core3.execute(Command::Start).await.unwrap();
+    eventually(|| core3.status().active.contains(&keep_off)).await;
+    assert!(!core3.status().active.contains(&keep_on));
+    assert!(core3.status().auto_share_blocked);
 
     // Disabling preferences persists across restarts.
     let updated = core3
@@ -239,6 +256,102 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
 
     core4.stop();
     core4.wait_stopped().await;
+    web.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dhcp_rebinds_only_explicit_local_targets_and_their_access_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store::db(&dir.path().join("db")).unwrap();
+    let hash = store::password_hash(PASSWORD).unwrap();
+    for user in ["publisher", "reader"] {
+        store::create(&db, user, &hash, false).unwrap();
+    }
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", http.local_addr().unwrap());
+    let app = App::new(db, origin(&base).unwrap(), 0, None).unwrap();
+    let web = tokio::spawn(axum::serve(http, router(app.clone())).into_future());
+    let old = Ipv4Addr::new(192, 0, 2, 20);
+    let new = Ipv4Addr::new(192, 0, 2, 21);
+    let next = Ipv4Addr::new(192, 0, 2, 22);
+    let net = Adapter::new("office", old, None);
+    let publisher = Core::new(dir.path().join("publisher"), net.clone(), false).unwrap();
+    let reader = Core::new(
+        dir.path().join("reader"),
+        Adapter::new("home", Ipv4Addr::new(203, 0, 113, 30), None),
+        false,
+    ).unwrap();
+    for (core, username) in [(&publisher, "publisher"), (&reader, "reader")] {
+        core.execute(Command::Join { address: base.clone() }).await.unwrap();
+        core.execute(Command::Login {
+            username: username.into(), password: PASSWORD.into(), label: username.into(),
+        }).await.unwrap();
+        eventually(|| core.status().online).await;
+    }
+    let save = |follow_local, port: u16| Command::Save {
+        id: None, follow_local, name: old.to_string(), ips: old.to_string(),
+        ports: port.to_string(), http: false, kind: None, host_os: None, republish: false,
+    };
+    let service = publisher.execute(save(true, 8080)).await.unwrap().shares[0].id.clone();
+    let fixed = publisher.execute(save(false, 8081)).await.unwrap().shares[1].id.clone();
+    publisher.execute(Command::ShareMany {
+        ids: vec![service.clone(), fixed.clone()], enabled: true,
+    }).await.unwrap();
+    eventually(|| reader.status().services.len() == 2).await;
+    reader.execute(Command::Customize {
+        id: service.clone(), remark: String::new(), alias: "office".into(), ip: Some(old),
+    }).await.unwrap();
+    // Other concurrent tests exercise the same preferred local port pool.
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap().local_addr().unwrap().port();
+    reader.execute(Command::SetLocalForward {
+        service: service.clone(), target_ip: old, target_port: 8080, local_port: port,
+    }).await.unwrap();
+    let reachable = |ip| {
+        let status = reader.status();
+        status.aliases.get("office.fesen") == Some(&ip)
+            && status.forwards.iter().any(|f| f.service == service && f.active
+                && f.target_ip == ip && f.target_port == 8080 && f.local_port == port)
+    };
+    eventually(|| reachable(old)).await;
+    // Simulate a legacy server returning an alias with no publisher binding.
+    let original = reader.status().labels[0].clone();
+    assert!(original.binding.is_some());
+    let sync_legacy = |ip, remark: &str| {
+        let mut pref = original.clone();
+        pref.binding = None;
+        pref.ip = Some(ip);
+        pref.remark = remark.to_owned();
+        let group = app.inner.lock().unwrap();
+        store::save_pref(&group.db, "reader", &pref).unwrap();
+        group.sync_member("reader");
+    };
+    sync_legacy(old, "unchanged target");
+    eventually(|| reader.status().labels.iter().any(|l| l.remark == "unchanged target")).await;
+    assert_eq!(reader.status().labels[0].binding, original.binding);
+    publisher.stop();
+    publisher.wait_stopped().await;
+    net.network.lock().unwrap().addresses = vec![new];
+    let restarted = Core::new(dir.path().join("publisher"), net.clone(), false).unwrap();
+    restarted.execute(Command::Start).await.unwrap();
+    eventually(|| reachable(new)).await;
+    assert_eq!(restarted.status().active, vec![service.clone()]);
+    assert!(restarted.status().auto_share_blocked);
+    assert_eq!(restarted.status().shares[1].single_ip(), Some(old));
+    assert_eq!(reader.status().services.len(), 1);
+    net.network.lock().unwrap().addresses = vec![next];
+    eventually(|| reachable(next)).await;
+    sync_legacy(new, "different target");
+    eventually(|| reader.status().labels.iter().any(|l| l.remark == "different target")).await;
+    assert!(reader.status().labels[0].binding.is_none());
+    eventually(|| !reader.status().aliases.contains_key("office.fesen")).await;
+    net.network.lock().unwrap().addresses.push(new);
+    eventually(|| restarted.status().online && restarted.status().active.is_empty()
+        && restarted.status().auto_share_blocked && reader.status().services.is_empty()).await;
+    assert_eq!(restarted.execute(Command::Share { id: service.clone(), enabled: true }).await.err(), Some(Code::NetworkChanged));
+    reader.stop();
+    restarted.stop();
+    reader.wait_stopped().await;
+    restarted.wait_stopped().await;
     web.abort();
 }
 
@@ -587,6 +700,7 @@ async fn device_identity_os_reinstall_restore_and_cloud_sync() {
     // Phone publishes a service; Mac renames itself and customizes remark on Phone's service.
     let phone_share = phone
         .execute(Command::Save {
+            follow_local: false,
             id: None,
             name: "NAS".into(),
             ips: "192.0.2.30".into(),
@@ -654,6 +768,7 @@ async fn device_identity_os_reinstall_restore_and_cloud_sync() {
     // Mac also creates a local share rule (kept OFF) so cloud backup holds 1 share + 1 forward.
     let mac_share = mac
         .execute(Command::Save {
+            follow_local: false,
             id: None,
             name: "Mac-SSH".into(),
             ips: "192.0.2.40".into(),

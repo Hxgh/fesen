@@ -41,7 +41,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-type ConnectionSlot = Arc<tokio::sync::Mutex<Option<Connection>>>;
+type ConnectionSlot = Arc<tokio::sync::Mutex<Option<(Connection, u64)>>>;
 
 fn tune_quic_udp(raw: &UdpSocket) {
     let sock = socket2::SockRef::from(raw);
@@ -105,6 +105,11 @@ fn is_transient_send_error(err: &io::Error) -> bool {
 
 const PUNCH_MAGIC: &[u8] = b"fesen-hole/1";
 const PUNCH_TTL: Duration = Duration::from_secs(15);
+const PUNCH_DELAYS_MS: &[u64] = &[80, 100, 140, 200, 280, 380, 520];
+
+pub(crate) fn punch_window() -> Duration {
+    Duration::from_millis(PUNCH_DELAYS_MS.iter().sum())
+}
 
 #[derive(Debug)]
 struct PunchInbox {
@@ -271,10 +276,16 @@ impl Path {
     }
 }
 
+struct Alternate {
+    path: Arc<Path>,
+    identity: (String, Vec<Ipv4Addr>),
+}
+
 pub struct Direct {
-    primary: Path,
-    alternate: Option<(Path, Vec<Ipv4Addr>)>,
-    ipv6: Option<(Path, RwLock<Vec<SocketAddrV6>>)>,
+    primary: Arc<Path>,
+    alternate: watch::Sender<Option<Arc<Alternate>>>,
+    server_config: quinn::ServerConfig,
+    ipv6: Option<(Arc<Path>, RwLock<Vec<SocketAddrV6>>)>,
     punches: Arc<PunchInbox>,
     identity: Identity,
     pub membership: Arc<Membership>,
@@ -338,22 +349,18 @@ impl Direct {
             observe,
             punches.clone(),
         )?;
-        let alternate = platform.alternate_udp().and_then(|(raw, addresses)| {
-            Path::new(raw, config.clone(), observe, punches.clone())
-                .ok()
-                .map(|path| (path, addresses))
-        });
         let ipv6 = platform.ipv6_udp().and_then(|(raw, addresses)| {
-            let path = Path::new(raw, config, false, punches.clone()).ok()?;
+            let path = Path::new(raw, config.clone(), false, punches.clone()).ok()?;
             let bound = format_ipv6_candidates(addresses, path.port());
             if bound.is_empty() {
                 return None;
             }
-            Some((path, RwLock::new(bound)))
+            Some((Arc::new(path), RwLock::new(bound)))
         });
-        Ok(Arc::new(Self {
-            primary,
-            alternate,
+        let direct = Arc::new(Self {
+            primary: Arc::new(primary),
+            alternate: watch::channel(None).0,
+            server_config: config,
             ipv6,
             punches,
             identity,
@@ -361,7 +368,9 @@ impl Direct {
             cancel,
             slots: Semaphore::new(256),
             connections: Mutex::new(HashMap::new()),
-        }))
+        });
+        direct.refresh_alternate(platform);
+        Ok(direct)
     }
 
     #[cfg(test)]
@@ -370,10 +379,16 @@ impl Direct {
     }
 
     pub fn candidates(&self, primary: Vec<Ipv4Addr>) -> Vec<SocketAddrV4> {
-        let alternate = self
-            .alternate
+        let current = self.alternate.borrow();
+        let alternate = current
             .iter()
-            .flat_map(|(path, ips)| ips.iter().map(|&ip| SocketAddrV4::new(ip, path.port())));
+            .filter(|alt| alt.path.alive.load(Ordering::Acquire))
+            .flat_map(|alt| {
+                alt.identity
+                    .1
+                    .iter()
+                    .map(move |&ip| SocketAddrV4::new(ip, alt.path.port()))
+            });
         let port = self.primary.port();
         primary
             .into_iter()
@@ -382,6 +397,47 @@ impl Direct {
             .filter(|&addr| candidate(addr))
             .take(MAX_CANDIDATES)
             .collect()
+    }
+
+    // A secondary network may change while the primary stays usable. Swap
+    // only that endpoint and wake the accept loop to listen on its successor.
+    pub fn refresh_alternate(&self, platform: &dyn Platform) -> bool {
+        let identity = platform.alternate_identity();
+        let current = self.alternate.borrow().clone();
+        if current.as_ref().map(|alt| &alt.identity) == identity.as_ref()
+            && current
+                .as_ref()
+                .is_none_or(|alt| alt.path.alive.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        let next = identity.and_then(|identity| {
+            let (raw, ips) = platform.alternate_udp()?;
+            if ips != identity.1 || Some(&identity) != platform.alternate_identity().as_ref() {
+                return None;
+            }
+            let path = Path::new(
+                raw,
+                self.server_config.clone(),
+                self.primary.stun.is_some(),
+                self.punches.clone(),
+            )
+            .ok()?;
+            Some(Arc::new(Alternate {
+                path: Arc::new(path),
+                identity,
+            }))
+        });
+        if current.is_none() && next.is_none() {
+            return false;
+        }
+        if let Some(old) = self.alternate.send_replace(next) {
+            old.path.alive.store(false, Ordering::Release);
+            old.path
+                .endpoint
+                .close(0u32.into(), b"secondary network changed");
+        }
+        true
     }
 
     pub fn set_log(&self, log: Arc<Log>) {
@@ -408,39 +464,42 @@ impl Direct {
         next
     }
 
-    fn paths(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(&self.primary)
-            .chain(self.alternate.iter().map(|(path, _)| path))
-            .chain(self.ipv6.iter().map(|(path, _)| path))
+    fn paths(&self) -> impl Iterator<Item = Arc<Path>> {
+        std::iter::once(self.primary.clone())
+            .chain(self.alternate.borrow().as_ref().map(|alt| alt.path.clone()))
+            .chain(self.ipv6.iter().map(|(path, _)| path.clone()))
+            .filter(|path| path.alive.load(Ordering::Acquire))
     }
 
-    pub async fn discover(&self, endpoint: &str) -> Vec<SocketAddrV4> {
+    pub async fn discover(&self, platform: &dyn Platform, endpoint: &str) -> Vec<SocketAddrV4> {
         let Some((host, port)) = stun_endpoint(endpoint) else {
             return vec![];
         };
         let Ok(Ok(hosts)) = timeout(
             Duration::from_secs(2),
-            tokio::net::lookup_host((host, port)),
+            platform::resolve_ipv4(platform, host, port),
         )
         .await
         else {
             return vec![];
         };
         let servers: Vec<SocketAddrV4> = hosts
-            .filter_map(|a| match a {
-                SocketAddr::V4(a)
-                    if !a.ip().is_unspecified()
-                        && !a.ip().is_multicast()
-                        && !a.ip().is_broadcast() =>
-                {
-                    Some(a)
-                }
-                _ => None,
+            .into_iter()
+            .filter(|a| {
+                !a.ip().is_unspecified() && !a.ip().is_multicast() && !a.ip().is_broadcast()
             })
             .take(3)
             .collect();
         for server in servers {
-            let alternate = async { self.alternate.as_ref()?.0.observe(server).await };
+            let alternate = async {
+                let alt = self.alternate.borrow().clone()?;
+                let path = &alt.path;
+                if !path.alive.load(Ordering::Acquire) {
+                    return None;
+                }
+                let mapped = path.observe(server).await?;
+                path.alive.load(Ordering::Acquire).then_some(mapped)
+            };
             let (primary, alternate) = tokio::join!(self.primary.observe(server), alternate);
             let found: Vec<SocketAddrV4> = [primary, alternate].into_iter().flatten().collect();
             if !found.is_empty() {
@@ -454,16 +513,15 @@ impl Direct {
         let _ = self.primary.raw.send_to(data, to);
     }
 
-    pub fn punch(self: &Arc<Self>, candidates: &[SocketAddr]) {
+    pub fn punch(self: &Arc<Self>, candidates: &[SocketAddr], cancel: CancellationToken) {
         if candidates.is_empty() {
             return;
         }
         let candidates = candidates.to_vec();
         let this = self.clone();
         tokio::spawn(async move {
-            const DELAYS_MS: &[u64] = &[80, 100, 140, 200, 280, 380, 520];
-            for step in 0..=DELAYS_MS.len() {
-                if this.cancel.is_cancelled() {
+            for step in 0..=PUNCH_DELAYS_MS.len() {
+                if this.cancel.is_cancelled() || cancel.is_cancelled() {
                     break;
                 }
                 for path in this.paths() {
@@ -471,7 +529,7 @@ impl Direct {
                         let _ = path.raw.send_to(PUNCH_MAGIC, a);
                     }
                 }
-                if let Some(&delay) = DELAYS_MS.get(step) {
+                if let Some(&delay) = PUNCH_DELAYS_MS.get(step) {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
             }
@@ -495,7 +553,7 @@ impl Direct {
         for id in changed {
             if let Some(slot) = connections.remove(&id)
                 && let Ok(mut guard) = slot.try_lock()
-                && let Some(conn) = guard.take()
+                && let Some((conn, _)) = guard.take()
             {
                 conn.close(0u32.into(), b"session changed");
             }
@@ -505,7 +563,7 @@ impl Direct {
                 return true;
             }
             if let Ok(mut slot) = slot.try_lock()
-                && let Some(conn) = slot.take()
+                && let Some((conn, _)) = slot.take()
             {
                 conn.close(0u32.into(), b"revoked");
             }
@@ -514,7 +572,7 @@ impl Direct {
     }
 
     pub async fn accept(&self) -> Option<quinn::Incoming> {
-        async fn optional(path: Option<&Path>) -> Option<quinn::Incoming> {
+        async fn optional(path: Option<&Arc<Path>>) -> Option<quinn::Incoming> {
             match path {
                 Some(path) if path.alive.load(Ordering::Acquire) => {
                     let next = path.endpoint.accept().await;
@@ -526,11 +584,14 @@ impl Direct {
                 _ => std::future::pending().await,
             }
         }
+        let mut alternate = self.alternate.subscribe();
         loop {
+            let current = alternate.borrow_and_update().clone();
             tokio::select! {
                 _ = self.cancel.cancelled() => return None,
                 incoming = self.primary.endpoint.accept() => return incoming,
-                incoming = optional(self.alternate.as_ref().map(|(path, _)| path)) => {
+                _ = alternate.changed() => continue,
+                incoming = optional(current.as_ref().map(|alt| &alt.path)) => {
                     if let Some(inc) = incoming {
                         return Some(inc);
                     }
@@ -548,7 +609,9 @@ impl Direct {
         let slot = self.connections.lock().unwrap().get(peer).cloned();
         if let Some(slot) = slot
             && let Ok(mut guard) = slot.try_lock()
-            && guard.as_ref().is_some_and(|c| c.stable_id() == dead.stable_id())
+            && guard
+                .as_ref()
+                .is_some_and(|(c, _)| c.stable_id() == dead.stable_id())
         {
             guard.take();
         }
@@ -560,7 +623,7 @@ impl Direct {
             && let Ok(mut guard) = slot.try_lock()
             && guard
                 .as_ref()
-                .is_some_and(|c| c.remote_address() != active_remote)
+                .is_some_and(|(c, _)| c.remote_address() != active_remote)
         {
             guard.take();
         }
@@ -595,30 +658,41 @@ impl Direct {
         };
         let mut slot = slot.lock().await;
         let allowed = self.membership.peer(peer).ok_or(Code::Offline)?;
-        if let Some(existing) = slot
-            .as_ref()
-            .filter(|c| c.close_reason().is_none() && self.identify(c).is_some())
+        if let Some((existing, generation)) = slot.as_ref()
+            && *generation == allowed.generation
+            && existing.close_reason().is_none()
+            && self.identify(existing).is_some()
         {
             return Ok((existing.clone(), allowed));
         }
+        slot.take();
         let conn = tokio::select! {
+            biased;
             _ = self.cancel.cancelled() => return Err(Code::NotConnected),
             _ = allowed.cancel.cancelled() => return Err(Code::Unauthorized),
             result = async {
-                let addresses = candidates().await?;
-                let result = self.connect_candidates(&allowed.certificate, &addresses).await;
-                if matches!(result, Err(Code::DirectFailed))
-                    && (self.primary.stun.is_some() || !self.punches.snapshot().is_empty())
-                {
-                    let updated = candidates().await?;
-                    if updated != addresses || self.punches.snapshot().iter().any(|p| !addresses.contains(p)) {
-                        return self.connect_candidates(&allowed.certificate, &updated).await;
+                // A fresh exchange also reopens NAT pinholes when the advertised
+                // addresses did not change. Keep retries inside this peer's slot.
+                for attempt in 1..=2 {
+                    let addresses = candidates().await.inspect_err(|err| {
+                        if let Some(log) = self.punches.log.get() {
+                            log.record_info("direct", || format!("stage=candidates peer={peer:.8} attempt={attempt} err={err:?}"));
+                        }
+                    })?;
+                    match self.connect_candidates(&allowed.certificate, &addresses).await {
+                        Ok(conn) => return Ok(conn),
+                        Err(Code::DirectFailed) => {
+                            if let Some(log) = self.punches.log.get() {
+                                log.record_info("direct", || format!("stage=handshake peer={peer:.8} generation={} attempt={attempt} candidates={}", allowed.generation, addresses.len()));
+                            }
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
-                result
+                Err(Code::DirectFailed)
             } => result?,
         };
-        *slot = Some(conn.clone());
+        *slot = Some((conn.clone(), allowed.generation));
         Ok((conn, allowed))
     }
 
@@ -645,14 +719,14 @@ impl Direct {
         let mut punch_rx = self.punches.subscribe();
         let mut racers = FuturesUnordered::new();
         let mut tried = HashSet::new();
-        let paths: Vec<&Path> = self.paths().collect();
+        let paths: Vec<_> = self.paths().collect();
         let add_addr = |addr: SocketAddr,
                         racers: &mut FuturesUnordered<_>,
                         tried: &mut HashSet<SocketAddr>| {
             if !tried.insert(addr) {
                 return;
             }
-            for &path in &paths {
+            for path in &paths {
                 if path.matches(addr)
                     && let Ok(race) = path.endpoint.connect_with(config.clone(), addr, CERT_NAME)
                 {
@@ -666,7 +740,7 @@ impl Direct {
         for punch_addr in self.punches.snapshot() {
             add_addr(punch_addr, &mut racers, &mut tried);
         }
-        timeout(Duration::from_secs(7), async {
+        timeout(Duration::from_secs(4), async {
             loop {
                 tokio::select! {
                     biased;
@@ -752,10 +826,10 @@ pub async fn frame_out<T: Serialize>(
     stream.flush().await
 }
 
-pub async fn open(conn: &Connection, req: Open) -> Result<(SendStream, RecvStream), Code> {
+pub async fn open(conn: &Connection, req: &Open) -> Result<(SendStream, RecvStream), Code> {
     timeout(Duration::from_secs(9), async {
         let (mut tx, mut rx) = conn.open_bi().await.map_err(|_| Code::DirectFailed)?;
-        frame_out(&mut tx, &req)
+        frame_out(&mut tx, req)
             .await
             .map_err(|_| Code::DirectFailed)?;
         if let Some(error) = frame_in::<Option<Code>>(&mut rx)

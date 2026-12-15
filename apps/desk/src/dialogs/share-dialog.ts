@@ -85,6 +85,19 @@ export function editShare(share?: Share) {
     }),
     el("label", "", t("protocol_type"), protocolSelect(currentKind)),
   ];
+  const follow = el("input");
+  const localIp = state.status?.local_ipv4;
+  if (share?.follow_local || (localIp && share && singleIp(share) && singlePort(share))) {
+    Object.assign(follow, { type: "checkbox", checked: !!share?.follow_local });
+    rows.push(el("label", "check-row", follow, t("follow_local")));
+    const ipInput = rows[1]!.querySelector("input")!;
+    const syncLocalIp = () => {
+      if (follow.checked && localIp) ipInput.value = localIp;
+      ipInput.readOnly = follow.checked;
+    };
+    follow.addEventListener("change", syncLocalIp);
+    syncLocalIp();
+  }
   if (wasActive && state.status?.online) {
     const repubCheck = el("input");
     Object.assign(repubCheck, { type: "checkbox", checked: republishChecked });
@@ -95,6 +108,7 @@ export function editShare(share?: Share) {
     const kind = str(data, "kind") as ServiceKind;
     void act({
       op: "save",
+      follow_local: follow.checked,
       id: share?.id ?? null,
       name: str(data, "name"),
       ips: str(data, "ips"),
@@ -225,6 +239,9 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
   const initialExisting = ipVal ? existingForIp(ipVal) : [];
   const manageMode = initialExisting.length > 0;
   const initialIp = manageMode ? ipVal : "";
+  const localIp = state.status?.local_ipv4;
+  let followLocal = manageMode && initialExisting.every((s) => s.follow_local);
+  if (followLocal && localIp) ipVal = localIp;
   const oldHostName = manageMode ? (initialExisting[0]!.name || ipVal) : "";
 
   if (manageMode) {
@@ -436,6 +453,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       placeholder: "198.51.100.35 / 203.0.113.0/29",
       spellcheck: false,
       disabled: probingAll,
+      readOnly: followLocal,
     });
     ipInput.addEventListener("input", () => {
       ipVal = ipInput.value;
@@ -598,6 +616,17 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     );
     body.append(el("div", "field-group", portsHead, portsBox));
 
+    if (followLocal || (localIp && !items.some((item) => item.port === undefined))) {
+      const follow = el("input");
+      Object.assign(follow, { type: "checkbox", checked: followLocal, disabled: probingAll || state.busy });
+      follow.addEventListener("change", () => {
+        followLocal = follow.checked;
+        if (followLocal && localIp) ipVal = localIp;
+        draw();
+      });
+      body.append(el("label", "check-row", follow, t("follow_local")));
+    }
+
     if (items.length || portDraft.trim()) {
       if (state.status?.online && isUsableHostIp(ipVal.trim()) && items.every((i) => i.port !== undefined)) {
         const pubCheck = el("input");
@@ -621,11 +650,13 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       localError = "";
       const singleHost = isUsableHostIp(ipsText);
       const allDiscrete = chosen.every((c) => c.port !== undefined);
+      if (followLocal && !allDiscrete) { localError = t("invalid_port_input"); draw(); return; }
       if (manageMode && !singleHost) { localError = t("invalid_host_ip"); draw(); return; }
       if (singleHost && allDiscrete) {
         const os = effectiveHostOs();
         void act({
           op: "save_host",
+          follow_local: followLocal,
           ip: ipsText,
           old_ip: manageMode ? initialIp : null,
           name: nameVal.trim() || ipsText,

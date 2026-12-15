@@ -101,3 +101,100 @@ fn preferred_ipv6_excludes_deprecated_and_prioritizes_permanent_addresses() {
     }
     assert_eq!(std::mem::size_of::<In6Ifreq>(), 288);
 }
+
+#[tokio::test]
+async fn publisher_reconnects_leave_independent_sockets_open_and_limit_redials() {
+    use crate::{Command, Core};
+    use fesen_proto::{Event, View};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream, UdpSocket},
+        time::timeout,
+    };
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let listener = TcpListener::bind(local).await.unwrap();
+    let mut independent = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut receiver, _) = listener.accept().await.unwrap();
+    let sender = UdpSocket::bind(local).await.unwrap();
+    let udp = UdpSocket::bind(local).await.unwrap();
+    sender.connect(udp.local_addr().unwrap()).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let apple = Arc::new(Apple::new(None));
+    assert!(!apple.system_routing());
+    let core = Core::new(dir.path().to_owned(), apple, true).unwrap();
+    core.execute(Command::Join {
+        address: format!("http://{}/", listener.local_addr().unwrap()),
+    })
+    .await
+    .unwrap();
+    let client = core.clone();
+    let login = tokio::spawn(async move {
+        client
+            .execute(Command::Login {
+                username: "member".into(),
+                password: "test-password".into(),
+                label: "Mac".into(),
+            })
+            .await
+            .unwrap();
+    });
+    timeout(Duration::from_secs(20), async {
+        for round in 0..3u8 {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            ws.next().await.unwrap().unwrap();
+            for event in [
+                Event::Welcome {
+                    member: "member".into(),
+                    device: "mac".into(),
+                    token: Some("test-session".into()),
+                    probe: String::new(),
+                    udp_port: 0,
+                    stun: None,
+                    is_admin: false,
+                    admin_token: None,
+                },
+                Event::View {
+                    view: View::default(),
+                },
+            ] {
+                ws.send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                    .await
+                    .unwrap();
+            }
+            while !core.status().online {
+                tokio::task::yield_now().await;
+            }
+            ws.close(None).await.unwrap();
+            while core.status().online {
+                tokio::task::yield_now().await;
+            }
+            if round == 1 {
+                assert!(
+                    timeout(Duration::from_millis(500), listener.accept())
+                        .await
+                        .is_err()
+                );
+            }
+            independent.write_u8(round).await.unwrap();
+            assert_eq!(receiver.read_u8().await.unwrap(), round);
+            sender.send(&[round]).await.unwrap();
+            let mut byte = [0];
+            assert_eq!(udp.recv(&mut byte).await.unwrap(), 1);
+            assert_eq!(byte, [round]);
+        }
+    })
+    .await
+    .unwrap();
+    login.await.unwrap();
+    core.stop();
+    core.wait_stopped().await;
+}

@@ -13,8 +13,11 @@ impl Platform for DualPath {
     fn alternate_udp(&self) -> Option<(UdpSocket, Vec<Ipv4Addr>)> {
         Some((
             platform::datagram(|_| Ok(())).ok()?,
-            vec![Ipv4Addr::new(192, 168, 3, 9)],
+            self.alternate_identity()?.1,
         ))
+    }
+    fn alternate_identity(&self) -> Option<(String, Vec<Ipv4Addr>)> {
+        Some(("cellular".into(), vec![Ipv4Addr::new(192, 0, 2, 9)]))
     }
     fn ipv6_udp(&self) -> Option<(UdpSocket, Vec<std::net::Ipv6Addr>)> {
         Some((
@@ -45,10 +48,10 @@ async fn alternate_candidates_advertise_and_accept_on_their_own_socket() {
         certificate: target.cert,
         generation: 0,
     }]);
-    let candidates = receiver.candidates(vec![Ipv4Addr::new(10, 1, 0, 1)]);
+    let candidates = receiver.candidates(vec![Ipv4Addr::new(198, 51, 100, 1)]);
     assert_eq!(candidates.len(), 2);
     assert_ne!(candidates[0].port(), candidates[1].port());
-    assert_eq!(*candidates[1].ip(), Ipv4Addr::new(192, 168, 3, 9));
+    assert_eq!(*candidates[1].ip(), Ipv4Addr::new(192, 0, 2, 9));
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, candidates[1].port());
     let accepting = async {
         let connection = receiver.accept().await.unwrap().await.unwrap();
@@ -65,6 +68,49 @@ async fn alternate_candidates_advertise_and_accept_on_their_own_socket() {
         outgoing.unwrap().0.remote_address(),
         SocketAddr::V4(address)
     );
+    sender.close();
+    receiver.close();
+}
+
+#[tokio::test]
+async fn failed_handshake_retries_once_with_fresh_candidates_without_stun() {
+    let a = Identity::new().unwrap();
+    let b = Identity::new().unwrap();
+    let sender = Direct::new(a.clone(), &DualPath, CancellationToken::new(), false).unwrap();
+    let receiver = Direct::new(b.clone(), &DualPath, CancellationToken::new(), false).unwrap();
+    receiver.renew(vec![Peer {
+        id: "phone".into(),
+        certificate: a.cert,
+        generation: 1,
+    }]);
+    sender.renew(vec![Peer {
+        id: "mac".into(),
+        certificate: b.cert,
+        generation: 1,
+    }]);
+    let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, receiver.local_port()));
+    let mut attempts = 0;
+    let dialing = sender.connect("mac", || {
+        attempts += 1;
+        // No racer can start for the first list. The listener only becomes
+        // reachable after the second exchange with the signal service.
+        let candidates = if attempts == 1 {
+            vec![]
+        } else {
+            vec![destination]
+        };
+        async move { Ok(candidates) }
+    });
+    let (connected, incoming) = timeout(Duration::from_secs(4), async {
+        tokio::join!(dialing, async {
+            receiver.accept().await.unwrap().await.unwrap()
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(connected.unwrap().0.remote_address(), destination);
+    assert!(receiver.identify(&incoming).is_some());
     sender.close();
     receiver.close();
 }
@@ -113,7 +159,7 @@ async fn ipv6_transport_authenticates_and_carries_an_ipv4_target() {
         assert_eq!(conn.remote_address(), loopback);
         let (_, mut rx) = open(
             &conn,
-            Open {
+            &Open {
                 service: "test".into(),
                 target,
             },
@@ -231,7 +277,7 @@ async fn quic_bulk_stream_throughput_and_o1_membership_lookup() {
     let started = Instant::now();
     let (_, mut rx) = open(
         &conn,
-        Open {
+        &Open {
             service: "bench".into(),
             target: "198.51.100.10:80".parse().unwrap(),
         },
@@ -279,6 +325,16 @@ async fn auxiliary_path_close_and_drop_connection_keep_primary_alive() {
     let target = Identity::new().unwrap();
     let sender =
         Direct::new(origin.clone(), &PrimaryAndIpv6, CancellationToken::new(), false).unwrap();
+    let dual = Direct::new(origin.clone(), &DualPath, CancellationToken::new(), false).unwrap();
+    assert!(!dual.refresh_alternate(&DualPath));
+    assert!(dual.refresh_alternate(&PrimaryAndIpv6));
+    assert!(!dual.refresh_alternate(&PrimaryAndIpv6));
+    assert!(dual.candidates(Vec::new()).is_empty());
+    assert_eq!(dual.paths().count(), 2);
+    assert!(dual.refresh_alternate(&DualPath));
+    assert_eq!(dual.candidates(Vec::new()).len(), 1);
+    assert_eq!(dual.paths().count(), 3);
+    dual.close();
     let receiver =
         Direct::new(target.clone(), &PrimaryAndIpv6, CancellationToken::new(), false).unwrap();
     receiver.renew(vec![Peer {
@@ -355,7 +411,7 @@ async fn auxiliary_path_close_and_drop_connection_keep_primary_alive() {
                         let r = receiver.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(60)).await;
-                            r.punch(&[sender_addr]);
+                            r.punch(&[sender_addr], r.membership.peer("sender").unwrap().cancel);
                         });
                         Ok(vec![unroutable])
                     })

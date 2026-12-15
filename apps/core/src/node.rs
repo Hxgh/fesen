@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{Instant, interval},
 };
 use tokio_util::sync::CancellationToken;
@@ -43,11 +43,13 @@ pub struct Core {
     state: Mutex<State>,
     pub(crate) platform: Arc<dyn Platform>,
     pub(crate) log: Arc<Log>,
-    operations: tokio::sync::Mutex<()>,
+    operations: Arc<tokio::sync::Mutex<()>>,
     forwards_lock: tokio::sync::Mutex<HashMap<ForwardKey, ForwardHandle>>,
     host_probe_lock: tokio::sync::Mutex<()>,
     probe_cancel: Mutex<Option<CancellationToken>>,
     network_probe: tokio::sync::Mutex<Instant>,
+    network_epoch: watch::Sender<()>,
+    reconnect: Notify,
     pub(crate) routes: RwLock<Routes>,
     changes: watch::Sender<u64>,
     status_seq: AtomicU64,
@@ -96,11 +98,13 @@ impl Core {
                 is_admin: false,
                 admin_token: None,
             }),
-            operations: tokio::sync::Mutex::new(()),
+            operations: Arc::new(tokio::sync::Mutex::new(())),
             forwards_lock: tokio::sync::Mutex::new(HashMap::new()),
             host_probe_lock: tokio::sync::Mutex::new(()),
             probe_cancel: Mutex::new(None),
             network_probe: tokio::sync::Mutex::new(Instant::now() - Duration::from_secs(1)),
+            network_epoch: watch::channel(()).0,
+            reconnect: Notify::new(),
             routes: RwLock::new(Routes::default()),
             changes: watch::channel(0).0,
             status_seq: AtomicU64::new(1),
@@ -268,6 +272,7 @@ impl Core {
             server: state.local.server.clone(),
             member: state.local.session.as_ref().map(|s| s.member.clone()),
             device_id: state.link.as_ref().map(|l| l.id.clone()),
+            local_ipv4: state.network.unique_local_ipv4(),
             machine_id: self.device_info.machine_id.clone(),
             device_os: self.device_info.os,
             device_name: self.device_name(&state.local),
@@ -408,18 +413,19 @@ impl Core {
     }
 
     async fn connect(self: &Arc<Self>, credential: Credential, member: &str) -> Result<(), Code> {
-        let (address, existing_identity, net) = {
+        let (address, existing_identity, mut network_changed) = {
             let s = self.state.lock().unwrap();
             (
                 origin(&s.local.server)?,
                 s.local.identities.get(member).cloned(),
-                s.network.clone(),
+                self.network_epoch.subscribe(),
             )
         };
         let had_existing = existing_identity.is_some();
         let mut identity = existing_identity.map_or_else(Identity::new, Ok)?;
         let session = match tokio::select! {
             _ = self.quit.cancelled() => return Err(Code::NotConnected),
+            _ = network_changed.changed() => return Err(Code::NetworkChanged),
             res = Session::connect(&*self.platform, &address, identity.clone(), credential.clone(), self.quit.child_token()) => res,
         } {
             Ok(session) => session,
@@ -431,6 +437,7 @@ impl Core {
                 identity = Identity::new()?;
                 tokio::select! {
                     _ = self.quit.cancelled() => return Err(Code::NotConnected),
+                    _ = network_changed.changed() => return Err(Code::NetworkChanged),
                     res = Session::connect(&*self.platform, &address, identity.clone(), credential, self.quit.child_token()) => res?,
                 }
             }
@@ -438,7 +445,7 @@ impl Core {
         };
         {
             let mut state = self.state.lock().unwrap();
-            if !state.network.same_underlay(&net) || self.quit.is_cancelled() {
+            if network_changed.has_changed().unwrap_or(true) || self.quit.is_cancelled() {
                 session.link.direct.close();
                 return Err(Code::NetworkChanged);
             }
@@ -587,16 +594,31 @@ impl Core {
             self.report(e);
         }
         self.changed();
+        self.reconnect.notify_one();
     }
 
     #[cfg(any(target_os = "macos", target_os = "android"))]
     pub(crate) async fn check_network(&self) {
-        let _ = self.refresh_network().await;
+        // Keep a trailing sample when the OS emits several changes in a burst.
+        self.sample_network(true).await;
     }
 
     async fn refresh_network(&self) -> bool {
+        self.sample_network(false).await
+    }
+
+    async fn sample_network(&self, callback: bool) -> bool {
         let mut sampled = self.network_probe.lock().await;
-        if sampled.elapsed() < Duration::from_millis(100) {
+        let requested = Instant::now();
+        if callback && sampled.elapsed() < Duration::from_millis(100) {
+            let next = *sampled + Duration::from_millis(100);
+            drop(sampled);
+            tokio::time::sleep_until(next).await;
+            sampled = self.network_probe.lock().await;
+            if *sampled >= requested {
+                return false;
+            }
+        } else if sampled.elapsed() < Duration::from_millis(100) {
             return false;
         }
         let p = self.platform.clone();
@@ -609,10 +631,22 @@ impl Core {
             if state.network == network {
                 return false;
             }
-            if state.network.same_underlay(&network) {
+            // DNS and secondary path updates can require new split routes without
+            // invalidating a healthy primary socket. Publishers stay conservative.
+            let topology_changed = !state.network.same_underlay(&network);
+            let recheck_restore = state.auto_share_blocked && state.network.marker != network.marker;
+            if self.platform.same_transport(&state.network, &network)
+                && (!topology_changed || state.sharing.is_empty())
+                && !recheck_restore
+            {
                 state.network = network;
+                drop(state);
+                if topology_changed {
+                    self.changed();
+                }
                 return false;
             }
+            self.network_epoch.send_replace(());
             let prev_marker = state.network.marker.clone();
             let next_marker = network.marker.clone();
             let prev_addrs = state.network.addresses.clone();
@@ -625,6 +659,9 @@ impl Core {
             }
             state.view.clear();
             state.latest.clear();
+            state.profile_synced = false;
+            state.admin_token = None;
+            state.forward_states.clear();
             (
                 state.link.take(),
                 was_sharing,
@@ -661,15 +698,20 @@ impl Core {
         let mut reported_apply_err = false;
         let mut retry_state: Option<(Tun, Instant)> = None;
         let mut empty_deadline: Option<Instant> = None;
+        let mut hold_until = None;
+        let mut epoch = self.network_epoch.subscribe();
         loop {
-            let (network, view, labels, control, wanted, local_shares) = {
+            let (network, view, labels, control, wanted, awaiting_view, local_shares) = {
                 let s = self.state.lock().unwrap();
+                let same_network = !epoch.has_changed().unwrap_or(true);
+                epoch.borrow_and_update();
                 (
                     s.network.clone(),
                     s.view.clone(),
                     s.local.labels().to_vec(),
                     s.link.as_ref().map(|l| l.server_ip),
                     s.wanted,
+                    same_network && s.link.as_ref().is_none_or(|link| !link.direct.membership.is_fresh()),
                     s.sharing
                         .values()
                         .flat_map(|sh| sh.publication.rules.ips.iter().copied())
@@ -679,9 +721,29 @@ impl Core {
             if self.quit.is_cancelled() {
                 break;
             }
+            // A short control reconnect on the same network need not churn OS routes
+            // or re-establish Android's VPN. No lease or directory is retained in
+            // State: with_peer still rejects stale requests, including during this wait.
+            let dns_ready = self.platform.alias_dns_ready();
+            if wanted && awaiting_view && view.is_empty() && network.known()
+                && !applied.routes.is_empty() && self.platform.access_ready()
+                && (applied.dns.is_none() || dns_ready)
+            {
+                let now = Instant::now();
+                let grace = self.platform.tun_teardown_grace().min(Duration::from_secs(3));
+                let deadline = *hold_until.get_or_insert(now + grace);
+                if now < deadline {
+                    tokio::select! {
+                        _ = self.quit.cancelled() => break,
+                        _ = rx.changed() => continue,
+                        _ = tokio::time::sleep_until(deadline) => continue,
+                    }
+                }
+            }
+            hold_until = None;
             let keep_empty = if self.platform.keep_empty_tun() {
                 empty_deadline = None;
-                wanted
+                wanted && network.known()
             } else if wanted && view.is_empty() && applied.address.is_some() {
                 let grace = self.platform.tun_teardown_grace();
                 if grace.is_zero() {
@@ -707,7 +769,7 @@ impl Core {
                     &previous,
                     &network,
                     view,
-                    &labels,
+                    if dns_ready { &labels } else { &[] },
                     control,
                     keep_empty,
                     &local_shares,
@@ -736,10 +798,11 @@ impl Core {
                 }
             };
             let tun = next.tun.clone();
-            next.installed = tun == applied;
+            let needs_apply = tun != applied || (tun.address.is_some() && !self.platform.access_ready());
+            next.installed = !needs_apply;
             *self.routes.write().unwrap() = next;
             self.bump_status();
-            let retry_at = if tun != applied {
+            let retry_at = if needs_apply {
                 let now = Instant::now();
                 if let Some((failed_tun, deadline)) = &retry_state
                     && *failed_tun == tun
@@ -872,11 +935,17 @@ impl Core {
     async fn monitor(self: Arc<Self>) {
         let mut tick = interval(Duration::from_secs(2));
         let mut cleanup = Instant::now();
+        let mut dns_ready = self.platform.alias_dns_ready();
+        let mut epoch = self.network_epoch.subscribe();
         let mut retry = None;
         loop {
             tokio::select! {
                 _ = self.quit.cancelled() => return,
                 _ = tick.tick() => {}
+                // An immediate close after Welcome must not cause a tight dial loop.
+                // Only an actual network change invalidates the current retry delay.
+                _ = self.reconnect.notified() => {}
+                _ = epoch.changed() => { retry = None; }
             }
             {
                 let state = self.state.lock().unwrap();
@@ -892,7 +961,26 @@ impl Core {
             }
             self.traffic.expire_if_idle();
             if self.refresh_network().await {
+                epoch.borrow_and_update();
                 retry = None;
+            }
+            if self.platform.system_routing() {
+                let ready = self.platform.alias_dns_ready();
+                let reader_lost = !self.platform.access_ready() && {
+                    let routes = self.routes.read().unwrap();
+                    routes.installed && routes.tun.address.is_some()
+                };
+                if ready != dns_ready {
+                    if ready {
+                        self.log.record_info("dns", || "retrying alias DNS".into());
+                    } else {
+                        self.log.record("WARN", "dns", "resolver unavailable; suspending alias DNS");
+                    }
+                    dns_ready = ready;
+                    self.changed();
+                } else if reader_lost {
+                    self.changed();
+                }
             }
             if cleanup.elapsed() >= Duration::from_secs(30) {
                 let log = self.log.clone();
@@ -902,38 +990,30 @@ impl Core {
             let wants = {
                 let s = self.state.lock().unwrap();
                 s.wanted && s.link.is_none() && s.local.session.is_some()
+                    && (!self.platform.keep_empty_tun() || s.network.known())
             };
-            if wants && retry.is_none_or(|i: Instant| i <= Instant::now()) {
+            if wants && retry.is_none_or(|i: Instant| i <= Instant::now())
+                && let Ok(op) = self.operations.clone().try_lock_owned()
+            {
                 retry = Some(Instant::now() + Duration::from_secs(5));
                 let this = self.clone();
                 tokio::spawn(async move {
-                    if let Ok(_op) = this.operations.try_lock() {
-                        let wanted = {
-                            let mut s = this.state.lock().unwrap();
-                            if s.wanted
-                                && s.link.is_none()
-                                && s.error != Some(Code::NetworkChanged)
-                                && s.local.auto_share
-                                && s.network.known()
-                            {
-                                let (active, share_net) = s.local.active_shares();
-                                if !active.is_empty()
-                                    && !share_net.is_empty()
-                                    && Network::same_marker(&s.network.marker, share_net)
-                                {
-                                    s.restore_pending = true;
-                                }
-                            }
-                            s.wanted
-                        };
-                        if wanted && let Err(e) = this.resume().await {
-                            let mut s = this.state.lock().unwrap();
-                            s.restore_pending = false;
-                            let paused = s.error == Some(Code::NetworkChanged);
-                            drop(s);
-                            if !paused {
-                                this.report(e);
-                            }
+                    let _op = op;
+                    {
+                        let mut s = this.state.lock().unwrap();
+                        if !s.wanted || s.link.is_some() || this.quit.is_cancelled() {
+                            return;
+                        }
+                        s.restore_pending = s.local.auto_share && s.network.known()
+                            && s.local.has_active_shares();
+                    }
+                    if let Err(e) = this.resume().await {
+                        let mut s = this.state.lock().unwrap();
+                        s.restore_pending = false;
+                        let paused = s.error == Some(Code::NetworkChanged);
+                        drop(s);
+                        if !paused && e != Code::NetworkChanged {
+                            this.report(e);
                         }
                     }
                 });

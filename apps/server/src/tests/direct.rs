@@ -82,6 +82,7 @@ fn tcp_only_center_exchanges_bounded_ipv6_candidates() {
                     id: "0123456789abcdef0123456789abcdef".into(),
                     name: "HTTP".into(),
                     rules: fesen_acl::Rules::parse("198.51.100.10", "8080").unwrap(),
+                    follow_local: false,
                     http: true,
                     kind: None,
                     host_os: None,
@@ -128,20 +129,18 @@ fn tcp_only_center_exchanges_bounded_ipv6_candidates() {
             },
         )
         .unwrap();
-    assert!(
-        matches!(
-            serde_json::from_str::<Event>(owner_in.try_recv().unwrap().as_str()).unwrap(),
-            Event::Punch { peer, candidates, ipv6 }
-                if peer == "access" && candidates.is_empty() && ipv6 == vec![mobile]
-        )
-    );
-    assert!(
-        matches!(
-            serde_json::from_str::<Event>(access_in.try_recv().unwrap().as_str()).unwrap(),
-            Event::Punch { peer, candidates, ipv6 }
-                if peer == "owner" && candidates.is_empty() && ipv6 == vec![mac]
-        )
-    );
+    assert!(matches!(
+        serde_json::from_str::<Event>(owner_in.try_recv().unwrap().as_str()).unwrap(),
+        Event::Punch { peer, generation, candidates, ipv6 }
+            if peer == "access" && generation == Some(access.generation)
+                && candidates.is_empty() && ipv6 == vec![mobile]
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Event>(access_in.try_recv().unwrap().as_str()).unwrap(),
+        Event::Punch { peer, generation, candidates, ipv6 }
+            if peer == "owner" && generation == Some(owner.generation)
+                && candidates.is_empty() && ipv6 == vec![mac]
+    ));
 }
 
 #[test]
@@ -182,6 +181,106 @@ fn reconnecting_a_device_changes_its_peer_session_generation() {
         .unwrap();
     let second = group.view().peers[0].generation;
     assert_ne!(first, second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_roams_twice_without_restarting_the_publisher() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store::db(&dir.path().join("db")).unwrap();
+    store::create(
+        &db,
+        "member",
+        &store::password_hash(PASSWORD).unwrap(),
+        false,
+    )
+    .unwrap();
+    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("http://{}/", http.local_addr().unwrap());
+    let app = App::new(
+        db,
+        origin(&base).unwrap(),
+        udp.local_addr().unwrap().port(),
+        None,
+    )
+    .unwrap();
+    let discovery = tokio::spawn(discovery(udp, app.clone()));
+    let web = tokio::spawn(axum::serve(http, router(app.clone())).into_future());
+    let mac_net = Adapter::with_device("mac", Ipv4Addr::LOCALHOST, None, DeviceOs::Macos, "mac");
+    let phone_net = Adapter::with_device(
+        "office",
+        Ipv4Addr::LOCALHOST,
+        None,
+        DeviceOs::Android,
+        "phone",
+    );
+    let ip = Ipv4Addr::new(192, 0, 2, 40);
+    // Fail only the publisher's final TCP dial. The error must traverse the
+    // authenticated QUIC stream and no packet may leave the loopback fixture.
+    *mac_net.blocked_tcp_target.lock().unwrap() = Some(ip);
+    let mac = Core::new(dir.path().join("mac"), mac_net, true).unwrap();
+    let phone = Core::new(dir.path().join("phone"), phone_net.clone(), true).unwrap();
+    for (core, label) in [(&mac, "Mac"), (&phone, "Android")] {
+        core.execute(Command::Join {
+            address: base.clone(),
+        })
+        .await
+        .unwrap();
+        core.execute(Command::Login {
+            username: "member".into(),
+            password: PASSWORD.into(),
+            label: label.into(),
+        })
+        .await
+        .unwrap();
+        eventually(|| core.status().online).await;
+    }
+    let (id, published) = publish(&mac, "Office", ip, 8080).await;
+    published.unwrap();
+    let mac_id = mac.status().device_id.unwrap();
+    let phone_id = phone.status().device_id.unwrap();
+    let generation = |id: &str| {
+        app.inner
+            .lock()
+            .unwrap()
+            .online
+            .get(id)
+            .map(|d| d.session.generation)
+    };
+    let original_mac = generation(&mac_id).unwrap();
+    let mut previous = None;
+    for marker in ["office", "cellular", "home"] {
+        phone_net.network.lock().unwrap().marker = marker.into();
+        eventually(|| {
+            generation(&phone_id).is_some_and(|n| Some(n) != previous)
+                && phone.status().online
+                && phone.status().services.len() == 1
+                && !phone_net.tun.lock().unwrap().routes.is_empty()
+        })
+        .await;
+        previous = generation(&phone_id);
+        assert!(
+            matches!(
+                phone
+                    .execute(Command::TestConnection {
+                        id: id.clone(),
+                        ip,
+                        port: 8080
+                    })
+                    .await,
+                Err(Code::TargetUnavailable)
+            ),
+            "QUIC did not reach publisher on {marker}"
+        );
+        assert_eq!(generation(&mac_id), Some(original_mac));
+        assert!(mac.status().active.contains(&id));
+    }
+    for core in [phone, mac] {
+        core.stop();
+        core.wait_stopped().await;
+    }
+    discovery.abort();
+    web.abort();
 }
 
 #[cfg(target_os = "linux")]
@@ -366,6 +465,26 @@ async fn same_account_devices_exchange_published_sites_and_verify_real_http() {
             .iter()
             .any(|s| s.service.id == reverse)
     );
+    for marker in ["cellular", "home"] {
+        phone_net.network.lock().unwrap().marker = marker.into();
+        eventually(|| {
+            phone.network().marker == marker
+                && phone.status().online
+                && phone.status().services.len() == 1
+                && !phone_net.tun.lock().unwrap().routes.is_empty()
+        })
+        .await;
+        let reply = phone
+            .execute(Command::TestConnection {
+                id: error_site.clone(),
+                ip,
+                port: bad_port,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.http_status, Some(503));
+        assert!(mac.status().active.contains(&error_site));
+    }
     for core in [&mac, &phone] {
         core.stop();
         core.wait_stopped().await;
@@ -1051,6 +1170,7 @@ async fn lab_host_discovery_and_quic_tunnel() {
     assert!(!chosen.is_empty());
     let saved = publisher
         .execute(Command::SaveHost {
+            follow_local: false,
             ip: target_ip,
             old_ip: None,
             name: "LabHost".into(),

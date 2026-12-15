@@ -362,8 +362,7 @@ impl Core {
                     let mut state = self.state.lock().unwrap();
                     state.auto_share_blocked = false;
                     if state.link.is_none() && state.local.auto_share {
-                        let (active, _) = state.local.active_shares();
-                        state.restore_pending = !active.is_empty();
+                        state.restore_pending = state.local.has_active_shares();
                     }
                 }
                 let res = self.resume().await;
@@ -425,6 +424,7 @@ impl Core {
             }
             Command::Save {
                 id,
+                follow_local,
                 name,
                 ips,
                 ports,
@@ -439,6 +439,7 @@ impl Core {
                     None => http,
                 };
                 let mut rule = Publication {
+                    follow_local,
                     id: id.clone(),
                     name: name.trim().to_owned(),
                     rules: Rules::parse(&ips, &ports).map_err(|_| Code::Invalid)?,
@@ -447,6 +448,9 @@ impl Core {
                     host_os,
                 }
                 .checked()?;
+                if follow_local && rule.single_ip() != self.network().unique_local_ipv4() {
+                    return Err(Code::NetworkChanged);
+                }
                 if !matches!(rule.effective_kind(), ServiceKind::Ssh | ServiceKind::Rdp) {
                     rule.host_os = None;
                 }
@@ -469,6 +473,7 @@ impl Core {
                 }
                 let single_ip = rule.single_ip();
                 self.edit(|local| {
+                    local.record_share_active(&id, None);
                     let shares = local.shares_mut()?;
                     let old_ip = shares
                         .iter()
@@ -501,6 +506,7 @@ impl Core {
             }
             Command::SaveHost {
                 ip,
+                follow_local,
                 old_ip,
                 name,
                 host_os,
@@ -511,6 +517,7 @@ impl Core {
             } => {
                 self.save_host(HostUpdate {
                     ip,
+                    follow_local,
                     old_ip,
                     name,
                     host_os,
@@ -540,16 +547,17 @@ impl Core {
                 let alias = (!alias.trim().is_empty())
                     .then(|| alias_name(&alias))
                     .transpose()?;
-                if alias.is_some()
-                    && !self.state.lock().unwrap().view.iter().any(|s| {
+                let binding = if alias.is_some() {
+                    let state = self.state.lock().unwrap();
+                    state.view.iter().find(|s| {
                         s.service.id == id
                             && ip.is_some_and(|ip| {
                                 s.service.rules.ips.iter().any(|r| r.contains(ip))
                             })
-                    })
-                {
-                    return Err(Code::Invalid);
-                }
+                    }).ok_or(Code::Invalid)?.binding()
+                } else {
+                    None
+                };
                 self.edit(|local| {
                     let labels = local.labels_mut()?;
                     if let Some(alias) = &alias
@@ -565,6 +573,7 @@ impl Core {
                             return Err(Code::Limit);
                         }
                         labels.push(Label {
+                            binding: binding.clone(),
                             service: id.clone(),
                             remark: remark.clone(),
                             alias: alias.clone(),
@@ -578,6 +587,7 @@ impl Core {
                 if let Some(link) = link {
                     let core = self.clone();
                     let pref = MemberPref {
+                        binding,
                         service: id.clone(),
                         remark,
                         alias,
@@ -621,15 +631,16 @@ impl Core {
                     self.push_profile_bg();
                     return Ok(());
                 }
-                {
+                let binding = {
                     let listeners = self.forwards_lock.lock().await;
                     let key = (service.clone(), target_ip, target_port);
                     let already_bound = listeners
                         .get(&key)
                         .is_some_and(|h| h.local_port == local_port);
-                    {
+                    let binding = {
                         let state = self.state.lock().unwrap();
-                        if let Some(o) = state.view.iter().find(|o| o.service.id == service)
+                        let offering = state.view.iter().find(|o| o.service.id == service);
+                        if let Some(o) = offering
                             && !o.service.rules.allows(target_ip, target_port)
                         {
                             return Err(Code::Invalid);
@@ -642,7 +653,8 @@ impl Core {
                         }) {
                             return Err(Code::Conflict);
                         }
-                    }
+                        offering.and_then(|o| o.binding())
+                    };
                     if !already_bound
                         && std::net::TcpListener::bind(SocketAddrV4::new(
                             Ipv4Addr::LOCALHOST,
@@ -652,7 +664,8 @@ impl Core {
                     {
                         return Err(Code::Conflict);
                     }
-                }
+                    binding
+                };
                 self.edit(|local| {
                     let list = local.forwards_mut()?;
                     if let Some(existing) = list.iter_mut().find(|f| {
@@ -661,8 +674,12 @@ impl Core {
                             && f.target_port == target_port
                     }) {
                         existing.local_port = local_port;
+                        if binding.is_some() {
+                            existing.binding = binding;
+                        }
                     } else if list.len() < 64 {
                         list.push(LocalMapping {
+                            binding,
                             service: service.clone(),
                             target_ip,
                             target_port,
@@ -710,6 +727,9 @@ impl Core {
                                 continue;
                             }
                             let mut imported = s.clone();
+                            if !same_machine {
+                                imported.follow_local = false;
+                            }
                             if !same_machine || shares.iter().any(|cur| cur.id == imported.id) {
                                 imported.id = hex::encode(rand::random::<[u8; 16]>());
                             }

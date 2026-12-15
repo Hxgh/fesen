@@ -125,6 +125,7 @@ async fn peer_leaving_the_directory_is_not_a_global_connection_failure() {
             device: None,
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: "fixture".into(),
                 name: "Site".into(),
                 http: true,
@@ -179,6 +180,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
         }]);
     }
     let service = Publication {
+        follow_local: false,
         id: "0123456789abcdef0123456789abcdef".into(),
         name: "Test".into(),
         rules: Rules::parse("198.51.100.2", "443").unwrap(),
@@ -206,7 +208,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
         assert!(matches!(
             direct::open(
                 &conn,
-                Open {
+                &Open {
                     service: service.id.clone(),
                     target: target.parse().unwrap()
                 }
@@ -219,7 +221,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
     assert!(matches!(
         direct::open(
             &conn,
-            Open {
+            &Open {
                 service: service.id.clone(),
                 target: "198.51.100.2:443".parse().unwrap(),
             }
@@ -233,7 +235,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
     {
         let response = direct::open(
             &untrusted,
-            Open {
+            &Open {
                 service: service.id,
                 target: "198.51.100.2:443".parse().unwrap(),
             },
@@ -317,6 +319,7 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
 
     assert_eq!(
         core.execute(Command::SaveHost {
+            follow_local: false,
             ip: Ipv4Addr::LOCALHOST,
             old_ip: None,
             name: "bad".into(),
@@ -335,6 +338,7 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
     );
     assert_eq!(
         core.execute(Command::SaveHost {
+            follow_local: false,
             ip: Ipv4Addr::new(198, 51, 100, 35),
             old_ip: None,
             name: "dup".into(),
@@ -360,6 +364,7 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
 
     let s1 = core
         .execute(Command::Save {
+            follow_local: false,
             id: None,
             name: "old-name".into(),
             ips: "198.51.100.35".into(),
@@ -376,6 +381,7 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
 
     let s2 = core
         .execute(Command::SaveHost {
+            follow_local: false,
             ip: Ipv4Addr::new(198, 51, 100, 35),
             old_ip: None,
             name: "WinHost".into(),
@@ -566,6 +572,7 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
     let host_ip = Ipv4Addr::new(198, 51, 100, 50);
     let s1 = core
         .execute(Command::SaveHost {
+            follow_local: false,
             ip: host_ip,
             old_ip: None,
             name: "Server-A".into(),
@@ -602,6 +609,7 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
     // Give port 80 a custom subname and change it via Command::Save.
     let s2 = core
         .execute(Command::Save {
+            follow_local: false,
             id: Some(id_80.clone()),
             name: "Web Gateway".into(),
             ips: "198.51.100.50".into(),
@@ -622,6 +630,7 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
     // rename host-named 8080 -> "Server-B" & upgrade kind, add 443 (HTTPS).
     let s3 = core
         .execute(Command::SaveHost {
+            follow_local: false,
             ip: host_ip,
             old_ip: Some(host_ip),
             name: "Server-B".into(),
@@ -666,6 +675,7 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
     let next_ip = Ipv4Addr::new(198, 51, 100, 51);
     let s_migrated = core
         .execute(Command::SaveHost {
+            follow_local: false,
             ip: next_ip,
             old_ip: Some(host_ip),
             name: "Server-B".into(),
@@ -793,6 +803,7 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
     let link = Link::isolated(direct);
     let share_id = "0123456789abcdef0123456789abcdef".to_owned();
     let publication = Publication {
+        follow_local: false,
         id: share_id.clone(),
         name: "Host".into(),
         rules: Rules::parse("192.0.2.10", "22").unwrap(),
@@ -895,6 +906,7 @@ async fn route_worker_retries_transient_apply_failures_and_clears_conflict() {
             device: None,
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: "0123456789abcdef0123456789abcdef".into(),
                 name: "Site".into(),
                 http: true,
@@ -935,6 +947,78 @@ async fn route_worker_retries_transient_apply_failures_and_clears_conflict() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    core.stop();
+    core.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn mobile_reapplies_a_dead_tun_and_releases_it_when_offline() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Mobile {
+        connected: AtomicBool,
+        reader: AtomicBool,
+        installs: AtomicUsize,
+    }
+    impl Platform for Mobile {
+        fn network(&self) -> io::Result<Network> {
+            if self.connected.load(Ordering::Acquire) {
+                Ok(Network {
+                    marker: "home".into(),
+                    addresses: vec![Ipv4Addr::new(192, 0, 2, 20)],
+                    ..Network::default()
+                })
+            } else {
+                Ok(Network::default())
+            }
+        }
+        fn keep_empty_tun(&self) -> bool {
+            true
+        }
+        fn access_ready(&self) -> bool {
+            self.reader.load(Ordering::Acquire)
+        }
+        fn protect(&self, _: &socket2::Socket, _: Option<Ipv4Addr>) -> io::Result<()> {
+            Ok(())
+        }
+        fn apply(&self, tun: &Tun) -> io::Result<()> {
+            let active = tun.address.is_some();
+            if active {
+                self.installs.fetch_add(1, Ordering::Release);
+            }
+            self.reader.store(active, Ordering::Release);
+            Ok(())
+        }
+        fn write_packet(&self, _: &[u8]) {}
+        fn set_input(&self, _: tokio::sync::mpsc::Sender<Vec<u8>>) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(Mobile {
+        connected: AtomicBool::new(true),
+        reader: AtomicBool::new(false),
+        installs: AtomicUsize::new(0),
+    });
+    let core = Core::new(dir.path().to_path_buf(), platform.clone(), true).unwrap();
+    core.state.lock().unwrap().wanted = true;
+    core.changed();
+    async fn wait_for(condition: impl Fn() -> bool) {
+        timeout(Duration::from_secs(4), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    }
+    wait_for(|| platform.access_ready() && core.status().routes_ready).await;
+    core.changed();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(platform.installs.load(Ordering::Acquire), 1);
+    platform.reader.store(false, Ordering::Release);
+    wait_for(|| platform.access_ready()).await;
+    assert_eq!(platform.installs.load(Ordering::Acquire), 2);
+    platform.connected.store(false, Ordering::Release);
+    core.sample_network(true).await;
+    wait_for(|| !platform.access_ready()).await;
+    assert_eq!(core.routes.read().unwrap().tun, Tun::default());
     core.stop();
     core.wait_stopped().await;
 }
@@ -996,6 +1080,7 @@ async fn route_worker_holds_tun_briefly_during_reconnect_and_tears_down_on_stop_
             device: None,
             device_os: None,
             service: Publication {
+                follow_local: false,
                 id: "0123456789abcdef0123456789abcdef".into(),
                 name: "Site".into(),
                 http: true,
@@ -1024,17 +1109,13 @@ async fn route_worker_holds_tun_briefly_during_reconnect_and_tears_down_on_stop_
     .await;
     let tun_ip = platform.applied.lock().unwrap().last().unwrap().address;
 
-    // Transient reconnect drops routes immediately, while keeping the adapter IP alive during grace.
+    // A quick control reconnect must not replace the VPN or reconfigure the OS.
+    let before = platform.applied.lock().unwrap().len();
     core.link_ended(&link, Some(Code::NotConnected));
-    wait_until(|| {
-        platform
-            .applied
-            .lock()
-            .unwrap()
-            .last()
-            .is_some_and(|t| t.address == tun_ip && t.routes.is_empty() && t.dns.is_none())
-    })
-    .await;
+    assert!(core.status().services.is_empty());
+    assert!(!core.status().routes_ready);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(platform.applied.lock().unwrap().len(), before);
 
     // Reconnecting within the grace window reuses the exact adapter IP with zero teardown.
     {
@@ -1042,15 +1123,9 @@ async fn route_worker_holds_tun_briefly_during_reconnect_and_tears_down_on_stop_
         s.link = Some(link.clone());
     }
     core.update_view(&link, view.clone());
-    wait_until(|| {
-        platform
-            .applied
-            .lock()
-            .unwrap()
-            .last()
-            .is_some_and(|t| t.address == tun_ip && !t.routes.is_empty())
-    })
-    .await;
+    wait_until(|| core.status().routes_ready).await;
+    assert_eq!(platform.applied.lock().unwrap().len(), before);
+    assert_eq!(tun_ip, core.routes.read().unwrap().tun.address);
     assert!(
         platform
             .applied

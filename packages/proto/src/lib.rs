@@ -96,6 +96,8 @@ pub struct Publication {
     pub id: String,
     pub name: String,
     pub rules: Rules,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_local: bool,
     #[serde(default)]
     pub http: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +107,14 @@ pub struct Publication {
 }
 
 impl Publication {
+    pub fn single_target(&self) -> Option<(Ipv4Addr, u16)> {
+        let [port] = self.rules.ports.as_slice() else { return None };
+        if port.start != port.end {
+            return None;
+        }
+        Some((self.single_ip()?, port.start))
+    }
+
     pub fn single_ip(&self) -> Option<std::net::Ipv4Addr> {
         match self.rules.ips.as_slice() {
             [r] if r.start == r.end => Some(r.start),
@@ -125,6 +135,9 @@ impl Publication {
             return Err(Code::Invalid);
         }
         self.rules = self.rules.checked().map_err(|_| Code::Invalid)?;
+        if self.follow_local && self.single_target().is_none() {
+            return Err(Code::Invalid);
+        }
         if let Some(kind) = self.kind {
             self.http = kind == ServiceKind::Http;
         }
@@ -185,6 +198,24 @@ pub struct Offering {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceBinding {
+    pub owner: String,
+    pub port: u16,
+}
+
+impl Offering {
+    pub fn binding(&self) -> Option<ServiceBinding> {
+        let (_, port) = self.service.single_target()?;
+        Some(ServiceBinding { owner: self.owner.clone(), port })
+    }
+
+    pub fn bound_ip(&self, binding: &ServiceBinding) -> Option<Ipv4Addr> {
+        let (ip, port) = self.service.single_target()?;
+        (self.owner == binding.owner && port == binding.port).then_some(ip)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberPref {
     pub service: String,
     #[serde(default)]
@@ -193,11 +224,15 @@ pub struct MemberPref {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ServiceBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalMapping {
     pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ServiceBinding>,
     pub target_ip: Ipv4Addr,
     pub target_port: u16,
     pub local_port: u16,
@@ -335,6 +370,9 @@ pub enum Event {
     },
     Punch {
         peer: String,
+        /// Session that produced these candidates. Absent on older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
         candidates: Vec<SocketAddrV4>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ipv6: Vec<SocketAddrV6>,
@@ -477,6 +515,7 @@ mod tests {
     #[test]
     fn publication_normalizes_kind_http_and_single_host_os() {
         let single = Publication {
+            follow_local: true,
             id: "0123456789abcdef0123456789abcdef".into(),
             name: "host".into(),
             rules: Rules::parse("198.51.100.35", "22").unwrap(),
@@ -489,8 +528,27 @@ mod tests {
         assert!(!single.http);
         assert_eq!(single.effective_kind(), ServiceKind::Ssh);
         assert_eq!(single.host_os, Some(HostOs::Windows));
+        let mut offering = Offering {
+            owner: "publisher".into(),
+            member: "alice".into(),
+            device: None,
+            device_os: None,
+            service: single,
+        };
+        let binding = offering.binding().unwrap();
+        offering.service.rules = Rules::parse("198.51.100.36", "22").unwrap();
+        assert_eq!(offering.bound_ip(&binding), offering.service.single_ip());
+        offering.owner = "other".into();
+        assert_eq!(offering.bound_ip(&binding), None);
+        offering.owner = "publisher".into();
+        offering.service.rules = Rules::parse("198.51.100.36", "23").unwrap();
+        assert_eq!(offering.bound_ip(&binding), None);
+        offering.service.rules = Rules::parse("198.51.100.0/29", "22").unwrap();
+        assert_eq!(offering.bound_ip(&binding), None);
+        assert_eq!(offering.service.checked(), Err(Code::Invalid));
 
         let http_kind = Publication {
+            follow_local: false,
             id: "0123456789abcdef0123456789abcdef".into(),
             name: "web".into(),
             rules: Rules::parse("198.51.100.35", "80").unwrap(),
@@ -504,6 +562,7 @@ mod tests {
         assert_eq!(http_kind.effective_kind(), ServiceKind::Http);
 
         let range = Publication {
+            follow_local: false,
             id: "0123456789abcdef0123456789abcdef".into(),
             name: "range".into(),
             rules: Rules::parse("198.51.100.0/29", "80").unwrap(),

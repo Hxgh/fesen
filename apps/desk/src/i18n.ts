@@ -129,6 +129,7 @@ const CLIENT_COPY = {
   edit_share: ["编辑共享", "Edit share"],
   new_share: ["新增共享", "New share"],
   host_ip: ["IPv4 地址", "IPv4 address"],
+  follow_local: ["跟随本机 IPv4 地址", "Follow this device’s IPv4 address"],
   host_name: ["名称（选填）", "Name (optional)"],
   add_ports_label: ["端口", "Ports"],
   add_ports_placeholder: ["22 80 443（空格或逗号分隔）", "22 80 443 (space or comma)"],

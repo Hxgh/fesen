@@ -1,4 +1,4 @@
-use crate::routing::Label;
+use crate::{platform::Network, routing::Label};
 use fesen_proto::{CERT_NAME, Code, LocalMapping, Publication};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
@@ -19,16 +19,22 @@ fn default_true() -> bool {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+struct ShareAuthorization {
+    network: String,
+    local_target: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct AccountConfig {
     pub shares: Vec<Publication>,
     pub labels: Vec<Label>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<LocalMapping>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub active_shares: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub share_network: String,
+    // Legacy active_shares + share_network cannot prove the network of each rule.
+    // Keep those rules, but require an explicit activation before auto-restoring.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    share_authorizations: BTreeMap<String, ShareAuthorization>,
     #[serde(default = "default_true")]
     pub cloud_backup: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -41,8 +47,7 @@ impl Default for AccountConfig {
             shares: Vec::new(),
             labels: Vec::new(),
             forwards: Vec::new(),
-            active_shares: Vec::new(),
-            share_network: String::new(),
+            share_authorizations: BTreeMap::new(),
             cloud_backup: true,
             dirty_prefs: Vec::new(),
         }
@@ -332,31 +337,47 @@ impl Local {
         self.labels.clear();
     }
 
-    pub fn active_shares(&self) -> (&[String], &str) {
-        self.active_member()
-            .and_then(|m| self.accounts.get(m))
-            .map_or((&[], ""), |a| {
-                (a.active_shares.as_slice(), a.share_network.as_str())
-            })
+    pub fn has_active_shares(&self) -> bool {
+        self.active_share_count() != 0
     }
 
-    pub fn record_share_active(&mut self, id: &str, enabled: bool, marker: &str) {
+    pub fn active_share_count(&self) -> usize {
+        self.active_member()
+            .and_then(|m| self.accounts.get(m))
+            .map_or(0, |a| a.share_authorizations.len())
+    }
+
+    pub fn restorable_share_ids(&self, net: &Network) -> Vec<String> {
+        let Some(account) = self.active_member().and_then(|m| self.accounts.get(m)) else {
+            return Vec::new();
+        };
+        if !net.can_restore_shares() {
+            return Vec::new();
+        }
+        account.shares.iter().filter_map(|share| {
+            let auth = account.share_authorizations.get(&share.id)?;
+            let valid = if share.follow_local {
+                net.unique_local_ipv4().is_some()
+            } else {
+                share.single_ip().is_some_and(|ip| net.addresses.contains(&ip)) == auth.local_target
+            };
+            (valid && auth.network == net.marker).then(|| share.id.clone())
+        }).collect()
+    }
+
+    pub fn record_share_active(&mut self, id: &str, network: Option<&Network>) {
         let Some(member) = self.active_member().map(str::to_owned) else {
             return;
         };
         let entry = self.accounts.entry(member).or_default();
-        if enabled {
-            if !entry.active_shares.iter().any(|s| s == id) && entry.active_shares.len() < 32 {
-                entry.active_shares.push(id.to_owned());
-            }
-            if !marker.is_empty() {
-                entry.share_network = marker.to_owned();
-            }
+        if let Some(net) = network {
+            let Some(share) = entry.shares.iter().find(|s| s.id == id) else { return };
+            entry.share_authorizations.insert(id.to_owned(), ShareAuthorization {
+                network: net.marker.clone(),
+                local_target: share.single_ip().is_some_and(|ip| net.addresses.contains(&ip)),
+            });
         } else {
-            entry.active_shares.retain(|s| s != id);
-            if entry.active_shares.is_empty() {
-                entry.share_network.clear();
-            }
+            entry.share_authorizations.remove(id);
         }
     }
 
@@ -364,8 +385,7 @@ impl Local {
         if let Some(member) = self.active_member().map(str::to_owned)
             && let Some(entry) = self.accounts.get_mut(&member)
         {
-            entry.active_shares.clear();
-            entry.share_network.clear();
+            entry.share_authorizations.clear();
         }
     }
 
@@ -613,6 +633,34 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn legacy_shares_require_confirmation_and_never_infer_a_local_target() {
+        let rule = fesen_acl::Rules::parse("192.0.2.20", "8080").unwrap();
+        let mut local: Local = serde_json::from_value(serde_json::json!({
+            "session": { "member": "alice", "token": "test" },
+            "accounts": { "alice": {
+                "shares": [{ "id": "svc", "name": "service", "rules": rule }],
+                "active_shares": ["svc"], "share_network": "office"
+            }}
+        })).unwrap();
+        let mut net = Network {
+            marker: "office".into(),
+            addresses: vec![Ipv4Addr::new(192, 0, 2, 20)],
+            ..Network::default()
+        };
+        assert!(!local.shares()[0].follow_local);
+        assert!(!local.has_active_shares());
+        assert!(local.restorable_share_ids(&net).is_empty());
+        local.record_share_active("svc", Some(&net));
+        assert_eq!(local.restorable_share_ids(&net), ["svc"]);
+        net.addresses = vec![Ipv4Addr::new(192, 0, 2, 21)];
+        assert!(local.restorable_share_ids(&net).is_empty());
+        net.marker = "office/[]".into();
+        local.record_share_active("svc", Some(&net));
+        assert!(local.restorable_share_ids(&net).is_empty());
+    }
 
     #[test]
     fn events_drop_expired_entries_and_stay_within_quota() {
