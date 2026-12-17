@@ -455,6 +455,13 @@ async fn dhcp_rebinds_only_explicit_local_targets_and_their_access_settings() {
                 && f.target_ip == ip && f.target_port == 8080 && f.local_port == port)
     };
     eventually(|| reachable(old)).await;
+    // Customize persists locally before its asynchronous SavePref completes.
+    // Do not race that write with the simulated legacy server update.
+    eventually(|| {
+        let bytes = std::fs::read(dir.path().join("reader/device.json")).unwrap();
+        let local: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        local["accounts"]["reader"]["dirty_prefs"].as_array().is_none_or(Vec::is_empty)
+    }).await;
     // Simulate a legacy server returning an alias with no publisher binding.
     let original = reader.status().labels[0].clone();
     assert!(original.binding.is_some());
@@ -475,13 +482,17 @@ async fn dhcp_rebinds_only_explicit_local_targets_and_their_access_settings() {
     net.network.lock().unwrap().addresses = vec![new];
     let restarted = Core::new(dir.path().join("publisher"), net.clone(), false).unwrap();
     restarted.execute(Command::Start).await.unwrap();
-    eventually(|| reachable(new)).await;
-    assert_eq!(restarted.status().active, vec![service.clone()]);
+    // Directory updates and the publisher's acknowledgement travel on
+    // separate connections. Wait for both before simulating another move.
+    let restored = |ip| {
+        reachable(ip) && restarted.status().active.as_slice() == std::slice::from_ref(&service)
+    };
+    eventually(|| restored(new)).await;
     assert!(restarted.status().auto_share_blocked);
     assert_eq!(restarted.status().shares[1].single_ip(), Some(old));
     assert_eq!(reader.status().services.len(), 1);
     net.network.lock().unwrap().addresses = vec![next];
-    eventually(|| reachable(next)).await;
+    eventually(|| restored(next)).await;
     sync_legacy(new, "different target");
     eventually(|| reader.status().labels.iter().any(|l| l.remark == "different target")).await;
     assert!(reader.status().labels[0].binding.is_none());
