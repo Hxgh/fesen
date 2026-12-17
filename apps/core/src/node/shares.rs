@@ -129,7 +129,14 @@ impl Core {
         }
         if !published.is_empty() {
             let mut state = self.state.lock().unwrap();
-            if !state.network.same_underlay(&net) || state.network.marker != net.marker
+            let permitted = restore.is_none() || (state.local.auto_share && {
+                let allowed = state.local.restorable_share_ids(&state.network);
+                published.iter().all(|s| allowed.contains(&s.id))
+            });
+            if !permitted || !state.network.same_underlay(&net)
+                || (state.network != net && published.iter().any(|s| {
+                    net.share_lan(&s.rules.ips) != state.network.share_lan(&s.rules.ips)
+                }))
                 || !Self::is_link(&state, &link)
                 || link.direct.cancel.is_cancelled()
             {
@@ -151,16 +158,15 @@ impl Core {
                     },
                 );
             }
-            let _ = next.save(&self.dir);
+            let saved = next.save(&self.dir);
             state.local = next;
-            if restore.is_none() {
-                state.auto_share_blocked = false;
-            }
+            state.auto_share_blocked &= state.sharing.len() < state.local.active_share_count();
             if first_error.is_none() {
                 state.error = None;
             }
             drop(state);
             self.changed();
+            saved?;
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -169,25 +175,22 @@ impl Core {
         if ids.is_empty() {
             return Ok(());
         }
-        let (link, active_ids) = {
+        let (link, active_ids, saved) = {
             let mut state = self.state.lock().unwrap();
             let mut removed = Vec::new();
             for id in ids {
+                state.local.record_share_active(id, None);
                 if let Some(share) = state.sharing.remove(id) {
                     share.cancel.cancel();
                     removed.push(id.clone());
                 }
             }
-            (state.link.clone(), removed)
+            state.auto_share_blocked &= state.sharing.len() < state.local.active_share_count();
+            (state.link.clone(), removed, state.local.save(&self.dir))
         };
-        let _ = self.edit(|local| {
-            for id in ids {
-                local.record_share_active(id, None);
-            }
-            Ok(())
-        });
         if active_ids.is_empty() {
-            return Ok(());
+            self.bump_status();
+            return saved;
         }
         self.changed();
         if let Some(link) = link {
@@ -202,7 +205,7 @@ impl Core {
                 return Err(Code::NotConnected);
             }
         }
-        Ok(())
+        saved
     }
 
     pub(super) async fn remove_shares(self: &Arc<Self>, ids: Vec<String>) -> Result<(), Code> {
@@ -614,8 +617,7 @@ impl Core {
     }
 
     pub(crate) fn update_view(self: &Arc<Self>, link: &Arc<Link>, view: View) {
-        let mut restore_ids: Option<Vec<String>> = None;
-        let (changed, blocked_changed) = {
+        let changed = {
             let mut state = self.state.lock().unwrap();
             if !Self::is_link(&state, link) {
                 return;
@@ -645,25 +647,35 @@ impl Core {
             if changed {
                 state.view = services;
             }
-            let prev_blocked = state.auto_share_blocked;
-            if state.restore_pending {
-                state.restore_pending = false;
-                if state.local.auto_share {
-                    let ids = state.local.restorable_share_ids(&state.network);
-                    state.auto_share_blocked = ids.len() < state.local.active_share_count();
-                    restore_ids = (!ids.is_empty()).then_some(ids);
-                }
-            }
-            (changed, state.auto_share_blocked != prev_blocked)
+            changed
         };
         if changed {
             self.changed();
-        } else if blocked_changed {
-            self.bump_status();
         }
-        if let Some(ids) = restore_ids {
+        self.restore_shares();
+    }
+
+    pub(super) fn restore_shares(self: &Arc<Self>) {
+        let (link, ids) = {
+            let mut state = self.state.lock().unwrap();
+            if !state.restore_pending || !state.local.auto_share {
+                return;
+            }
+            let Some(link) = state.link.clone().filter(|l| l.direct.membership.is_fresh()) else {
+                return;
+            };
+            state.restore_pending = false;
+            let mut ids = state.local.restorable_share_ids(&state.network);
+            ids.retain(|id| !state.sharing.contains_key(id));
+            let blocked = ids.len() + state.sharing.len() < state.local.active_share_count();
+            if state.auto_share_blocked != blocked {
+                state.auto_share_blocked = blocked;
+                self.bump_status();
+            }
+            (link, ids)
+        };
+        if !ids.is_empty() {
             let core = self.clone();
-            let link = link.clone();
             tokio::spawn(async move {
                 let _lock = core.operations.lock().await;
                 if !core.quit.is_cancelled() {

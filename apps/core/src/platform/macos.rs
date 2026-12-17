@@ -1,11 +1,12 @@
 mod ffi;
+mod signatures;
 #[cfg(test)]
 mod tests;
 
 pub use ffi::*;
 
-use super::{DeviceInfo, Network, Platform, Tun, Underlay, datagram6, hash_machine_id, unix_hostname};
-use fesen_acl::{Cidr, VIRTUAL};
+use super::{DeviceInfo, Lan, Network, Platform, Tun, Underlay, datagram6, hash_machine_id, unix_hostname};
+use fesen_acl::{Cidr, valid_target_ip};
 use fesen_proto::DeviceOs;
 use socket2::Socket;
 use std::{
@@ -128,7 +129,6 @@ struct Apple {
     state: RwLock<Network>,
     snapshot: Mutex<()>,
     our_ip: Mutex<Option<Ipv4Addr>>,
-    gw_macs: Mutex<HashMap<(String, Ipv4Addr), String>>,
     device: OnceLock<DeviceInfo>,
 }
 
@@ -139,7 +139,6 @@ impl Apple {
             state: RwLock::new(Network::default()),
             snapshot: Mutex::new(()),
             our_ip: Mutex::new(None),
-            gw_macs: Mutex::new(HashMap::new()),
             device: OnceLock::new(),
         }
     }
@@ -199,7 +198,15 @@ struct SysctlRoutes {
     routes: Vec<Underlay>,
     identity: Vec<String>,
     gateways: Vec<(u32, String, Ipv4Addr)>,
-    arp_macs: HashMap<(u32, Ipv4Addr), String>,
+    arp_macs: HashMap<(u32, Ipv4Addr), Option<String>>,
+}
+
+fn gateway_mac(signature: Option<&Option<String>>, arp: Option<&Option<String>>) -> Option<String> {
+    match (signature, arp) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(mac), _) | (_, Some(mac)) => mac.clone(),
+        _ => None,
+    }
 }
 
 fn sysctl_ipv4_routes(
@@ -327,7 +334,7 @@ fn sysctl_ipv4_routes(
                             if alen == 6 && sa.len() >= mac_start + 6 {
                                 let mut mac = [0u8; 6];
                                 mac.copy_from_slice(&sa[mac_start..mac_start + 6]);
-                                if mac.iter().any(|&b| b != 0) {
+                                if mac != [0; 6] && mac[0] & 1 == 0 {
                                     link_mac = Some(mac);
                                 }
                             }
@@ -340,7 +347,9 @@ fn sysctl_ipv4_routes(
                     } else {
                         let mut mask = [0u8; 4];
                         let avail = sa.len().saturating_sub(4).min(4);
-                        mask[..avail].copy_from_slice(&sa[4..4 + avail]);
+                        if avail > 0 {
+                            mask[..avail].copy_from_slice(&sa[4..4 + avail]);
+                        }
                         let bits = u32::from_be_bytes(mask);
                         let ones = bits.leading_ones();
                         if bits.count_ones() == ones {
@@ -352,9 +361,12 @@ fn sysctl_ipv4_routes(
             }
         }
 
-        if is_cloned {
+        if is_llinfo {
             if let (Some(ip), Some(mac)) = (dst, link_mac) {
-                arp_macs.insert((index, ip), hex::encode(mac));
+                let mac = Some(hex::encode(mac));
+                arp_macs.entry((index, ip))
+                    .and_modify(|old| { if *old != mac { *old = None; } })
+                    .or_insert(mac);
             }
             continue;
         }
@@ -559,7 +571,7 @@ impl Platform for Apple {
         let SysctlRoutes {
             mut routes,
             mut identity,
-            gateways,
+            mut gateways,
             arp_macs,
         } = sysctl_ipv4_routes(own_if, &if_names)?;
         // Some user-space VPNs add scoped routes without marking them as cloned.
@@ -567,48 +579,39 @@ impl Platform for Apple {
         routes.dedup();
         identity.sort_unstable();
         identity.dedup();
-        let mut addresses: Vec<_> = ifaces
-            .into_iter()
-            .filter_map(|(name, ip, _)| {
-                if is_virtual_tunnel(&name) {
-                    return None;
-                }
-                if let IpAddr::V4(ip) = ip {
-                    Some(ip)
-                } else {
-                    None
-                }
-            })
-            .filter(|ip| !ip.is_loopback() && !VIRTUAL.contains(*ip) && !ip.is_link_local())
-            .collect();
+        let mut addresses = Vec::new();
+        let mut per_interface = HashMap::<u32, Vec<Ipv4Addr>>::new();
+        for (name, ip, index) in ifaces {
+            if let IpAddr::V4(ip) = ip && !is_virtual_tunnel(&name) && valid_target_ip(ip) {
+                addresses.push(ip);
+                per_interface.entry(index).or_default().push(ip);
+            }
+        }
         addresses.sort_unstable();
         addresses.dedup();
+        gateways.sort_unstable();
+        gateways.dedup();
+        let signatures = signatures::read();
+        let mut lans = Vec::new();
         let mut macs = Vec::new();
-        {
-            let mut cache = self.gw_macs.lock().unwrap();
-            // ARP entries are only useful within the current network attachment.
-            // A different LAN can use the very same gateway IP and interface name.
-            if self.state.read().unwrap().addresses != addresses || gateways.is_empty() {
-                cache.clear();
-            } else {
-                cache.retain(|(name, ip), _| {
-                    gateways.iter().any(|(_, iface, gw)| name == iface && ip == gw)
-                });
+        for (index, name, gateway) in gateways {
+            let mac = gateway_mac(
+                signatures.get(&(name.clone(), gateway)),
+                arp_macs.get(&(index, gateway)),
+            );
+            if let Some(mac) = &mac {
+                macs.push(format!("{name}:{gateway}:{mac}"));
             }
-            for (idx, if_name, gw_ip) in gateways {
-                let key = (if_name.clone(), gw_ip);
-                if let Some(live) = arp_macs.get(&(idx, gw_ip)) {
-                    cache.insert(key.clone(), live.clone());
-                }
-                if let Some(mac) = cache.get(&key) {
-                    macs.push(format!("{if_name}:{gw_ip}:{mac}"));
-                }
-            }
+            let mut addresses = per_interface.get(&index).cloned().unwrap_or_default();
+            addresses.sort_unstable();
+            addresses.dedup();
+            lans.push(Lan { index, gateway, mac, addresses });
         }
         macs.sort_unstable();
         macs.dedup();
         let known = !identity.is_empty() && !addresses.is_empty();
         let net = Network {
+            lans,
             marker: if known {
                 format!("{identity:?}/{macs:?}")
             } else {

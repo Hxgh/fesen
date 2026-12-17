@@ -634,11 +634,22 @@ impl Core {
             // DNS and secondary path updates can require new split routes without
             // invalidating a healthy primary socket. Publishers stay conservative.
             let topology_changed = !state.network.same_underlay(&network);
-            let recheck_restore = state.auto_share_blocked && state.network.marker != network.marker;
+            // A metric change can move one target to a different interface
+            // without changing the default route or the set of route prefixes.
+            let moved = state.sharing.values().any(|s| {
+                let ranges = &s.publication.rules.ips;
+                (state.network.routes != network.routes
+                    && state.network.share_lan(ranges) != network.share_lan(ranges))
+                    || state.local.share_moved(&s.publication, &state.network, &network)
+            });
             if self.platform.same_transport(&state.network, &network)
                 && (!topology_changed || state.sharing.is_empty())
-                && !recheck_restore
+                && !moved
             {
+                if state.local.auto_share && state.local.active_share_count() > state.sharing.len() {
+                    state.restore_pending = true;
+                    self.reconnect.notify_one();
+                }
                 state.network = network;
                 drop(state);
                 if topology_changed {
@@ -964,6 +975,7 @@ impl Core {
                 epoch.borrow_and_update();
                 retry = None;
             }
+            self.restore_shares();
             if self.platform.system_routing() {
                 let ready = self.platform.alias_dns_ready();
                 let reader_lost = !self.platform.access_ready() && {
@@ -1004,8 +1016,7 @@ impl Core {
                         if !s.wanted || s.link.is_some() || this.quit.is_cancelled() {
                             return;
                         }
-                        s.restore_pending = s.local.auto_share && s.network.known()
-                            && s.local.has_active_shares();
+                        s.restore_pending = s.local.auto_share && s.local.has_active_shares();
                     }
                     if let Err(e) = this.resume().await {
                         let mut s = this.state.lock().unwrap();

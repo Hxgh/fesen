@@ -20,11 +20,40 @@ fn parse_netstat_cidr(destination: &str) -> Option<Cidr> {
 }
 
 #[test]
+fn network_signature_requires_the_current_router_and_unicast_mac() {
+    let router = Ipv4Addr::new(192, 0, 2, 1);
+    let signature = "IPv4.Router=192.0.2.1;IPv4.RouterHardwareAddress=02:00:AB:cd:00:08";
+    assert_eq!(signatures::parse(router, signature).as_deref(), Some("0200abcd0008"));
+    assert!(signatures::parse(Ipv4Addr::new(192, 0, 2, 2), signature).is_none());
+    for bad in ["", "00:00:00:00:00:00", "01:00:00:00:00:02", "abXYZ", "02:00:00:00:03"] {
+        assert!(signatures::parse(router, &format!("IPv4.Router=192.0.2.1;IPv4.RouterHardwareAddress={bad}")).is_none());
+    }
+    assert!(signatures::parse(router, &format!("{signature};IPv4.Router=192.0.2.2")).is_none());
+}
+
+#[test]
+fn gateway_evidence_never_overrides_a_conflict() {
+    let a = Some("020000000001".to_string());
+    let b = Some("020000000002".to_string());
+    assert_eq!(gateway_mac(Some(&a), Some(&a)), a);
+    assert_eq!(gateway_mac(Some(&a), None), a);
+    assert_eq!(gateway_mac(None, Some(&a)), a);
+    assert_eq!(gateway_mac(Some(&a), Some(&b)), None);
+    assert_eq!(gateway_mac(Some(&None), Some(&a)), None);
+    assert_eq!(gateway_mac(Some(&a), Some(&None)), None);
+    assert_eq!(gateway_mac(None, None), None);
+}
+
+#[test]
 fn sysctl_route_snapshot_matches_live_macos_network() {
     let apple = Apple::new(None);
+    // Include the initial SystemConfiguration connection in correctness
+    // checks, but measure recurring samples after the framework has loaded.
+    let initial = apple.network().unwrap();
     let t0 = std::time::Instant::now();
     let net = apple.network().unwrap();
     let elapsed = t0.elapsed();
+    assert!(initial.same_underlay(&net));
 
     let table = command("/usr/sbin/netstat", &["-rn", "-f", "inet"]).unwrap();
     let mut expected_routes = Vec::new();
@@ -63,8 +92,10 @@ fn sysctl_route_snapshot_matches_live_macos_network() {
     expected_identity.dedup();
 
     eprintln!(
-        "sysctl_route_snapshot elapsed={elapsed:?}, marker={}, routes={} (netstat={})",
-        net.marker,
+        "sysctl_route_snapshot elapsed={elapsed:?}, gateways={}, signed={}, verified={}, routes={} (netstat={})",
+        net.lans.len(),
+        signatures::read().values().filter(|mac| mac.is_some()).count(),
+        net.lans.iter().filter(|lan| lan.mac.is_some()).count(),
         net.routes.len(),
         expected_routes.len()
     );
@@ -76,15 +107,16 @@ fn sysctl_route_snapshot_matches_live_macos_network() {
             .expect("marker should start with gateway identity");
         assert!(
             suffix.starts_with('[') && suffix.ends_with(']'),
-            "marker MAC suffix should be a deterministic list, got: {}",
-            net.marker
+            "marker MAC suffix should be a deterministic list"
         );
-        let second = Apple::new(None).network().unwrap();
-        assert!(net.same_underlay(&second));
     } else {
         assert!(net.marker.is_empty());
     }
-    assert_eq!(net.routes, expected_routes);
+    assert!(net.routes == expected_routes, "route snapshots differ");
+    assert!(net.lans.iter().all(|lan| {
+        net.routes.iter().any(|route| route.index == lan.index && route.cidr.prefix == 0)
+            && lan.addresses.iter().all(|ip| net.addresses.contains(ip))
+    }));
     assert!(
         elapsed < Duration::from_millis(50),
         "sysctl network snapshot took too long: {elapsed:?}"

@@ -260,6 +260,148 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_restore_checks_each_target_route_and_gateway() {
+    use fesen_core::platform::Lan;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = store::db(&dir.path().join("db")).unwrap();
+    store::create(&db, "alice", &store::password_hash(PASSWORD).unwrap(), false).unwrap();
+    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("http://{}/", http.local_addr().unwrap());
+    let app = App::new(db, origin(&base).unwrap(), 0, None).unwrap();
+    let web = tokio::spawn(axum::serve(http, router(app.clone())).into_future());
+
+    let wired = |index, mac: Option<&str>| Lan {
+        index,
+        gateway: Ipv4Addr::new(192, 0, 2, 1),
+        mac: mac.map(str::to_owned),
+        addresses: vec![Ipv4Addr::new(192, 0, 2, 10)],
+    };
+    let wifi_ip = Ipv4Addr::new(198, 51, 100, 20);
+    let wifi = |index| Lan {
+        index,
+        gateway: Ipv4Addr::new(198, 51, 100, 1),
+        mac: Some("020000000002".into()),
+        addresses: vec![wifi_ip],
+    };
+    let net = Adapter::new("dual", wifi_ip, None);
+    let attach = |lans: Vec<Lan>| {
+        let mut routes = Vec::new();
+        let mut gateways = Vec::new();
+        let mut macs = Vec::new();
+        for (metric, lan) in lans.iter().enumerate() {
+            let [a, b, c, _] = lan.gateway.octets();
+            for (ip, prefix) in [(Ipv4Addr::UNSPECIFIED, 0), (Ipv4Addr::new(a, b, c, 0), 24)] {
+                routes.push(Underlay {
+                    cidr: fesen_acl::Cidr::new(ip, prefix).unwrap(),
+                    index: lan.index,
+                    metric: metric as u32,
+                });
+            }
+            gateways.push((lan.index, lan.gateway));
+            if let Some(mac) = &lan.mac {
+                macs.push((lan.index, lan.gateway, mac.clone()));
+            }
+        }
+        *net.network.lock().unwrap() = Network {
+            marker: format!("{gateways:?}/{macs:?}"),
+            addresses: lans
+                .iter()
+                .flat_map(|l| l.addresses.iter().copied())
+                .collect(),
+            lans,
+            routes,
+            dns: vec![],
+        };
+    };
+    let verify = async |core: &Core, expected: &[&str], blocked: bool| {
+        let network = net.network().unwrap();
+        eventually(|| {
+            let status = core.status();
+            let directory = app.inner.lock().unwrap().services();
+            core.network() == network
+                && status.online
+                && status.auto_share_blocked == blocked
+                && status.active.len() == expected.len()
+                && directory.len() == expected.len()
+                && expected.iter().all(|&id| {
+                    status.active.iter().any(|active| active == id)
+                        && directory.iter().any(|offer| offer.service.id == id)
+                })
+        })
+        .await;
+    };
+
+    let original = Some("020000000001");
+    attach(vec![wired(3, original), wifi(7)]);
+    let profile = dir.path().join("alice");
+    let core = Core::new(profile.clone(), net.clone(), false).unwrap();
+    core.execute(Command::Join { address: base }).await.unwrap();
+    core.execute(Command::Login {
+        username: "alice".into(),
+        password: PASSWORD.into(),
+        label: "Dual".into(),
+    })
+    .await
+    .unwrap();
+    eventually(|| core.status().online).await;
+    let a = preset(&core, "Wired", Ipv4Addr::new(192, 0, 2, 35), 80, true).await;
+    let b = preset(&core, "Wifi", Ipv4Addr::new(198, 51, 100, 35), 80, true).await;
+    core.execute(Command::ShareMany {
+        ids: vec![a.clone(), b.clone()],
+        enabled: true,
+    })
+    .await
+    .unwrap();
+    verify(&core, &[&a, &b], false).await;
+    core.stop();
+    core.wait_stopped().await;
+
+    // Both interfaces are renumbered and the default route switches to Wi-Fi.
+    attach(vec![wifi(12), wired(15, original)]);
+    let core = Core::new(profile.clone(), net.clone(), false).unwrap();
+    core.execute(Command::Start).await.unwrap();
+    verify(&core, &[&a, &b], false).await;
+
+    // The missing wired subnet now falls through to Wi-Fi's default route.
+    attach(vec![wifi(12)]);
+    verify(&core, &[&b], true).await;
+
+    // Reusing the gateway IP is insufficient, even when the other LAN is trusted.
+    attach(vec![wifi(12), wired(15, Some("020000000003"))]);
+    verify(&core, &[&b], true).await;
+    attach(vec![wifi(12), wired(15, None)]);
+    verify(&core, &[&b], true).await;
+
+    // The transport marker can stay cached while a fresh ARP entry arrives.
+    // Re-check pending rules without disturbing the already working Wi-Fi path.
+    let device = core.status().device_id.unwrap();
+    let generation = || app.inner.lock().unwrap().online[&device].session.generation;
+    let previous = generation();
+    net.network.lock().unwrap().lans[1].mac = original.map(str::to_owned);
+    verify(&core, &[&a, &b], false).await;
+    assert_eq!(generation(), previous);
+
+    core.execute(Command::Share {
+        id: a,
+        enabled: false,
+    })
+    .await
+    .unwrap();
+    verify(&core, &[&b], false).await;
+    core.stop();
+    core.wait_stopped().await;
+    attach(vec![wired(3, original), wifi(7)]);
+    let core = Core::new(profile, net.clone(), false).unwrap();
+    core.execute(Command::Start).await.unwrap();
+    verify(&core, &[&b], false).await;
+    core.stop();
+    core.wait_stopped().await;
+    web.abort();
+    let _ = web.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dhcp_rebinds_only_explicit_local_targets_and_their_access_settings() {
     let dir = tempfile::tempdir().unwrap();
     let db = store::db(&dir.path().join("db")).unwrap();

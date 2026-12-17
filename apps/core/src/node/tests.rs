@@ -789,6 +789,7 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
             },
         ],
         dns: vec![],
+        lans: vec![],
     };
     let platform = Arc::new(SwitchingPlatform(StdMutex::new(initial)));
     let dir = tempfile::tempdir().unwrap();

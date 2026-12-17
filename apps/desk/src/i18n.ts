@@ -36,7 +36,7 @@ const CLIENT_COPY = {
   restore_shares: ["恢复上次共享", "Restore shares"],
   restore_same_net: ["同网自动", "Same LAN"],
   restore_off: ["不开启", "Off"],
-  auto_share_network_changed: ["网络已变更，未自动开启上次共享", "Network changed; previous shares kept off"],
+  auto_share_network_changed: ["有共享未能确认原局域网或目标地址，已暂停", "Some shares are paused because their network or target could not be verified"],
   window_size: ["窗口大小", "Window size"],
   reset_window: ["恢复默认", "Reset"],
   quick_tile: ["快捷开关", "Quick tile"],

@@ -1,4 +1,4 @@
-use crate::{platform::Network, routing::Label};
+use crate::{platform::{LanKey, Network}, routing::Label};
 use fesen_proto::{CERT_NAME, Code, LocalMapping, Publication};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,58 @@ fn default_true() -> bool {
 struct ShareAuthorization {
     network: String,
     local_target: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan: Option<LanKey>,
+}
+
+impl ShareAuthorization {
+    fn capture(share: &Publication, net: &Network) -> Self {
+        let mut local_target = false;
+        let mut network = String::new();
+        let mut lan = None;
+        if let Some(ip) = share.single_ip() {
+            let ip = if share.follow_local {
+                let Some(current) = net.unique_local_ipv4() else {
+                    return Self { network, local_target, lan };
+                };
+                current
+            } else {
+                ip
+            };
+            local_target = net.addresses.contains(&ip);
+            lan = net.share_lan(&[fesen_acl::Range { start: ip, end: ip }]);
+        } else if !net.addresses.iter().any(|ip| share.rules.ips.iter().any(|r| r.contains(*ip))) {
+            lan = net.share_lan(&share.rules.ips);
+        }
+        // Android provides a boot-scoped network handle, not a gateway MAC.
+        // Never fall back to desktop transport markers or their cached ARP data.
+        if net.lans.is_empty() && (!net.marker.contains('/') || net.marker.starts_with("android:")) {
+            network.clone_from(&net.marker);
+        }
+        Self { network, local_target, lan }
+    }
+
+    fn permits(&self, share: &Publication, net: &Network) -> bool {
+        let current = Self::capture(share, net);
+        if !net.known() || self.local_target != current.local_target {
+            return false;
+        }
+        if let Some(lan) = self.lan {
+            return current.lan == Some(lan);
+        }
+        if self.network != net.marker {
+            return false;
+        }
+        if !current.network.is_empty() {
+            return true;
+        }
+        // A pre-upgrade marker can be migrated only when it is an exact
+        // match and the single gateway's hardware address is verified now.
+        current.lan.is_some() && net.lans.len() == 1
+            && net.lans[0].mac.as_ref().is_some_and(|mac| {
+                self.network.split_once('/').is_some_and(|(_, old)| old.contains(mac))
+            })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -351,18 +403,23 @@ impl Local {
         let Some(account) = self.active_member().and_then(|m| self.accounts.get(m)) else {
             return Vec::new();
         };
-        if !net.can_restore_shares() {
-            return Vec::new();
-        }
         account.shares.iter().filter_map(|share| {
             let auth = account.share_authorizations.get(&share.id)?;
-            let valid = if share.follow_local {
-                net.unique_local_ipv4().is_some()
-            } else {
-                share.single_ip().is_some_and(|ip| net.addresses.contains(&ip)) == auth.local_target
-            };
-            (valid && auth.network == net.marker).then(|| share.id.clone())
+            auth.permits(share, net).then(|| share.id.clone())
         }).collect()
+    }
+
+    pub(crate) fn share_moved(&self, share: &Publication, before: &Network, net: &Network) -> bool {
+        let Some(bound) = self.active_member().and_then(|m| self.accounts.get(m))
+            .and_then(|account| account.share_authorizations.get(&share.id))
+            .and_then(|auth| auth.lan) else { return false };
+        // Compare with the actual grant even after an intermediate ARP miss.
+        match net.share_lan(&share.rules.ips) {
+            Some(current) => current != bound,
+            // A Windows neighbor aging to Stale on an otherwise identical
+            // path can keep a live grant, but cannot restore a new one.
+            None => before.marker != net.marker || before.routes != net.routes,
+        }
     }
 
     pub fn record_share_active(&mut self, id: &str, network: Option<&Network>) {
@@ -372,10 +429,7 @@ impl Local {
         let entry = self.accounts.entry(member).or_default();
         if let Some(net) = network {
             let Some(share) = entry.shares.iter().find(|s| s.id == id) else { return };
-            entry.share_authorizations.insert(id.to_owned(), ShareAuthorization {
-                network: net.marker.clone(),
-                local_target: share.single_ip().is_some_and(|ip| net.addresses.contains(&ip)),
-            });
+            entry.share_authorizations.insert(id.to_owned(), ShareAuthorization::capture(share, net));
         } else {
             entry.share_authorizations.remove(id);
         }
@@ -634,6 +688,90 @@ impl Log {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    fn wired() -> Network {
+        let addresses = (20..25).map(|n| Ipv4Addr::new(192, 0, 2, n)).collect::<Vec<_>>();
+        Network {
+            marker: r#"["en0:192.0.2.1"]/["en0:192.0.2.1:020000000001"]"#.into(),
+            lans: vec![crate::platform::Lan {
+                index: 2,
+                gateway: Ipv4Addr::new(192, 0, 2, 1),
+                mac: Some("020000000001".into()),
+                addresses: addresses.clone(),
+            }],
+            routes: vec![crate::platform::Underlay {
+                cidr: "192.0.2.0/24".parse().unwrap(),
+                index: 2,
+                metric: 10,
+            }],
+            addresses,
+            dns: vec![],
+        }
+    }
+
+    fn publication(ips: &str) -> Publication {
+        serde_json::from_value(serde_json::json!({
+            "id": "svc", "name": "service", "rules": fesen_acl::Rules::parse(ips, "8080").unwrap()
+        })).unwrap()
+    }
+
+    #[test]
+    fn wired_to_wifi_preserves_lan_but_not_a_reassigned_local_address() {
+        let mut net = wired();
+        let mut share = publication("192.0.2.20");
+        let local = ShareAuthorization::capture(&share, &net);
+        let remote = publication("192.0.2.35");
+        let peer = ShareAuthorization::capture(&remote, &net);
+        net.marker = net.marker.replace("en0", "en1");
+        net.lans[0].index = 9;
+        net.routes[0].index = 9;
+        assert!(local.permits(&share, &net) && peer.permits(&remote, &net));
+        net.addresses = vec![Ipv4Addr::new(192, 0, 2, 35)];
+        net.lans[0].addresses.clone_from(&net.addresses);
+        assert!(!local.permits(&share, &net) && !peer.permits(&remote, &net));
+        share.follow_local = true;
+        assert!(local.permits(&share, &net));
+        net.lans[0].mac = Some("020000000003".into());
+        assert!(!local.permits(&share, &net));
+    }
+
+    #[test]
+    fn exact_legacy_marker_needs_fresh_hardware_evidence() {
+        let mut net = wired();
+        let share = publication("192.0.2.35");
+        let legacy: ShareAuthorization = serde_json::from_value(serde_json::json!({
+            "network": net.marker, "local_target": false,
+        })).unwrap();
+        assert!(legacy.permits(&share, &net));
+        net.lans[0].mac = None;
+        assert!(!legacy.permits(&share, &net));
+        let missing = ShareAuthorization::capture(&share, &net);
+        net.lans[0].mac = Some("020000000001".into());
+        assert!(!missing.permits(&share, &net));
+        let weak = ShareAuthorization { network: r#"["en0:192.0.2.1"]/[]"#.into(), ..legacy };
+        assert!(!weak.permits(&share, &net));
+    }
+
+    #[test]
+    fn ranges_refuse_ambiguous_routes_and_default_fallback() {
+        let mut net = wired();
+        let share = publication("192.0.2.30-192.0.2.90");
+        let auth = ShareAuthorization::capture(&share, &net);
+        assert!(auth.permits(&share, &net));
+        net.routes.push(crate::platform::Underlay {
+            cidr: "192.0.2.64/28".parse().unwrap(),
+            index: 7,
+            metric: 20,
+        });
+        assert!(!auth.permits(&share, &net));
+        net.routes[1].cidr = net.routes[0].cidr;
+        assert!(auth.permits(&share, &net));
+        net.routes[1].metric = 10;
+        assert!(!auth.permits(&share, &net));
+        net.routes.pop();
+        net.routes[0].cidr = fesen_acl::Cidr::new(Ipv4Addr::UNSPECIFIED, 0).unwrap();
+        assert!(!auth.permits(&share, &net));
+    }
 
     #[test]
     fn legacy_shares_require_confirmation_and_never_infer_a_local_target() {

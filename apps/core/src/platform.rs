@@ -16,6 +16,8 @@ use tokio::{
 
 #[cfg(target_os = "android")]
 pub mod android;
+mod lan;
+pub(crate) use lan::LanKey;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(windows)]
@@ -23,12 +25,22 @@ pub mod windows;
 
 pub const MTU: usize = 1500;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lan {
+    pub index: u32,
+    pub gateway: Ipv4Addr,
+    pub mac: Option<String>,
+    pub addresses: Vec<Ipv4Addr>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Network {
     pub marker: String,
     pub addresses: Vec<Ipv4Addr>,
     pub routes: Vec<Underlay>,
     pub dns: Vec<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lans: Vec<Lan>,
 }
 
 impl Network {
@@ -53,14 +65,6 @@ impl Network {
         (self.known() && fesen_acl::valid_target_ip(*ip)).then_some(*ip)
     }
 
-    pub(crate) fn can_restore_shares(&self) -> bool {
-        // A missing gateway MAC can hide a move between two networks using the
-        // same gateway address. ARP tolerance is only for live transport checks.
-        self.known() && self.marker.split_once('/').is_none_or(|(_, mac)| {
-            !mac.is_empty() && !Self::marker_without_mac(mac)
-        })
-    }
-
     fn marker_without_mac(part: &str) -> bool {
         part == "[]" || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     }
@@ -79,7 +83,7 @@ impl Network {
     }
 
     pub fn same_underlay(&self, other: &Self) -> bool {
-        if !Self::same_marker(&self.marker, &other.marker)
+        if !self.same_gateways(other)
             || self.addresses != other.addresses
             || self.dns != other.dns
         {
@@ -114,6 +118,7 @@ mod tests {
             addresses: vec![Ipv4Addr::new(192, 0, 2, 6)],
             routes: vec![],
             dns: vec![],
+            lans: vec![],
         };
         let arp_miss = Network {
             marker: "[\"en0:192.0.2.1\"]/[]".into(),

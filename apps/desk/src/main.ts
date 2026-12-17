@@ -236,14 +236,21 @@ function buildTrafficControl(data: Status): HTMLElement {
   return b;
 }
 
+let pendingShareNotice: ReturnType<typeof setTimeout> | undefined;
+
 function renderApp(force = false) {
   checkSiteDialog();
   syncDiagDialog();
   showError();
   const data = state.status;
-  const blocked = !!data?.auto_share_blocked;
+  const blocked = !!data?.online && !!data.auto_share_blocked;
   if (blocked && !state.lastAutoShareBlocked) {
-    notify(t("auto_share_network_changed"));
+    // Give the next network sample a chance to finish gateway discovery.
+    pendingShareNotice = setTimeout(() => {
+      if (state.status?.online && state.status.auto_share_blocked) notify(t("auto_share_network_changed"));
+    }, 3000);
+  } else if (!blocked && state.lastAutoShareBlocked) {
+    clearTimeout(pendingShareNotice);
   }
   state.lastAutoShareBlocked = blocked;
   if (!data?.admin_ready && state.tab === "admin") state.tab = "services";

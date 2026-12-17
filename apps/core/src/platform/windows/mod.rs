@@ -3,7 +3,7 @@ mod tun;
 
 pub use tray::tray;
 
-use super::{DeviceInfo, Network, Platform, Tun, Underlay, datagram6, hash_machine_id};
+use super::{DeviceInfo, Lan, Network, Platform, Tun, Underlay, datagram6, hash_machine_id};
 use fesen_acl::{Cidr, VIRTUAL};
 use fesen_proto::DeviceOs;
 use socket2::Socket;
@@ -27,7 +27,10 @@ use tokio::sync::mpsc;
 use tun::{Adapter, check, ipv4, nrpt, verify_wintun};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, GetLastError},
-    NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
+    NetworkManagement::{
+        IpHelper::*,
+        Ndis::{IfOperStatusUp, MediaConnectStateConnected},
+    },
     Networking::WinSock::*,
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -351,6 +354,27 @@ fn windows_computer_name() -> String {
     "Windows".into()
 }
 
+fn physical_lan(row: &MIB_IF_ROW2) -> bool {
+    // MIB_IF_ROW2.InterfaceAndOperStatusFlags.HardwareInterface.
+    const HARDWARE_INTERFACE: u8 = 1;
+    row.OperStatus == IfOperStatusUp
+        && row.MediaConnectState == MediaConnectStateConnected
+        && matches!(row.Type, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
+        && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0
+}
+
+fn reachable_gateway_mac(row: &MIB_IPNET_ROW2) -> Option<String> {
+    // MIB_IPNET_ROW2.IsUnreachable is bit 1 of the Flags union.
+    const IS_UNREACHABLE: u8 = 1 << 1;
+    let mac = &row.PhysicalAddress[..6];
+    (row.State == NlnsReachable
+        && unsafe { row.Anonymous.Flags } & IS_UNREACHABLE == 0
+        && row.PhysicalAddressLength == 6
+        && mac[0] & 1 == 0
+        && mac.iter().any(|&byte| byte != 0))
+    .then(|| hex::encode(mac))
+}
+
 pub struct Windows {
     adapter: RwLock<Option<Adapter>>,
     own_index: AtomicU32,
@@ -447,10 +471,12 @@ impl Platform for Windows {
             idx => Some(idx),
         };
         let mut active_if = HashSet::new();
+        let mut physical = HashMap::new();
         let mut loopback_if = HashSet::new();
         let mut if_metrics = HashMap::new();
         let mut routes = Vec::new();
         let mut gateways = Vec::new();
+        let mut lans = BTreeMap::new();
         let mut ips = Vec::new();
         unsafe {
             let mut if_table = std::ptr::null_mut::<MIB_IF_TABLE2>();
@@ -469,6 +495,9 @@ impl Platform for Windows {
                     loopback_if.insert(row.InterfaceIndex);
                 } else {
                     active_if.insert(row.InterfaceIndex);
+                    if physical_lan(row) && row.InterfaceLuid.Value != 0 {
+                        physical.insert(row.InterfaceIndex, row.InterfaceLuid.Value);
+                    }
                 }
             }
             FreeMibTable(if_table.cast());
@@ -508,6 +537,12 @@ impl Platform for Windows {
                 {
                     continue;
                 }
+                // Missing interface cost makes overlapping route choices
+                // unreliable. Keep transport usable, but grant no LAN identity.
+                if !if_metrics.contains_key(&r.InterfaceIndex) && is_active {
+                    physical.clear();
+                    lans.clear();
+                }
                 let metric = if_metrics
                     .get(&r.InterfaceIndex)
                     .copied()
@@ -519,7 +554,23 @@ impl Platform for Windows {
                     metric,
                 });
                 if is_active && cidr.prefix == 0 {
-                    gateways.push((r.InterfaceIndex, ipv4(r.NextHop)));
+                    let gateway = ipv4(r.NextHop);
+                    gateways.push((r.InterfaceIndex, gateway));
+                    // Windows can reuse an interface index across the table reads.
+                    // Require the same LUID for the route, address and neighbor.
+                    if physical.get(&r.InterfaceIndex) == Some(&r.InterfaceLuid.Value)
+                        && !r.Loopback
+                    {
+                        lans.insert(
+                            (r.InterfaceIndex, gateway),
+                            Lan {
+                                index: r.InterfaceIndex,
+                                gateway,
+                                mac: None,
+                                addresses: Vec::new(),
+                            },
+                        );
+                    }
                 }
             }
             FreeMibTable(table.cast());
@@ -536,17 +587,30 @@ impl Platform for Windows {
                     && !VIRTUAL.contains(ip)
                 {
                     ips.push(ip);
+                    if physical.get(&row.InterfaceIndex) == Some(&row.InterfaceLuid.Value)
+                        && fesen_acl::valid_target_ip(ip)
+                    {
+                        for lan in lans.values_mut().filter(|lan| lan.index == row.InterfaceIndex) {
+                            lan.addresses.push(ip);
+                        }
+                    }
                 }
             }
             FreeMibTable(table.cast());
             let mut table = std::ptr::null_mut::<MIB_IPNET_TABLE2>();
             let mut macs = Vec::new();
-            if GetIpNetTable2(AF_INET, &mut table) == 0 {
+            if GetIpNetTable2(AF_INET, &mut table) == 0 && !table.is_null() {
                 for row in std::slice::from_raw_parts(
                     (*table).Table.as_ptr(),
                     (*table).NumEntries as usize,
                 ) {
                     let ip = ipv4(row.Address);
+                    if physical.get(&row.InterfaceIndex) == Some(&row.InterfaceLuid.Value)
+                        && fesen_acl::valid_target_ip(ip)
+                        && let Some(lan) = lans.get_mut(&(row.InterfaceIndex, ip))
+                    {
+                        lan.mac = reachable_gateway_mac(row);
+                    }
                     let mac_len = row.PhysicalAddressLength as usize;
                     if gateways.contains(&(row.InterfaceIndex, ip))
                         && (1..=32).contains(&mac_len)
@@ -564,7 +628,13 @@ impl Platform for Windows {
             gateways.sort_unstable();
             ips.sort_unstable();
             ips.dedup();
+            for lan in lans.values_mut() {
+                lan.addresses.sort_unstable();
+                lan.addresses.dedup();
+            }
             {
+                // Cached MACs smooth transport marker churn only. Never use them
+                // as evidence for restoring a share on the current network.
                 let prev_ips = self.network.read().unwrap().addresses.clone();
                 let mut cache = self.gateway_macs.lock().unwrap();
                 if ips != prev_ips || gateways.is_empty() {
@@ -594,6 +664,7 @@ impl Platform for Windows {
             let info = Network {
                 routes,
                 marker,
+                lans: lans.into_values().collect(),
                 addresses: ips,
                 dns: vec![],
             };
@@ -730,12 +801,61 @@ impl Platform for Windows {
 
 #[cfg(test)]
 mod tests {
-    use super::{ElevateError, strip_verbatim_drive_units, verify_core};
+    use super::{
+        ElevateError, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_TUNNEL, IfOperStatusUp,
+        MIB_IF_ROW2, MIB_IF_ROW2_0, MIB_IPNET_ROW2, MediaConnectStateConnected, NlnsDelay,
+        NlnsIncomplete, NlnsPermanent, NlnsProbe, NlnsReachable, NlnsStale, NlnsUnreachable,
+        physical_lan, reachable_gateway_mac, strip_verbatim_drive_units, verify_core,
+    };
     use std::fs;
     use tempfile::tempdir;
 
     fn utf16(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn only_connected_hardware_adapters_supply_lan_evidence() {
+        let mut row = MIB_IF_ROW2 {
+            Type: IF_TYPE_ETHERNET_CSMACD,
+            InterfaceAndOperStatusFlags: MIB_IF_ROW2_0 { _bitfield: 1 },
+            OperStatus: IfOperStatusUp,
+            MediaConnectState: MediaConnectStateConnected,
+            ..Default::default()
+        };
+        assert!(physical_lan(&row));
+        row.Type = IF_TYPE_IEEE80211;
+        assert!(physical_lan(&row));
+        row.Type = IF_TYPE_TUNNEL;
+        assert!(!physical_lan(&row));
+        row.Type = IF_TYPE_ETHERNET_CSMACD;
+        row.InterfaceAndOperStatusFlags._bitfield = 0;
+        assert!(!physical_lan(&row));
+    }
+
+    #[test]
+    fn gateway_evidence_requires_a_current_reachable_unicast_mac() {
+        let mut row = MIB_IPNET_ROW2 {
+            PhysicalAddressLength: 6,
+            ..Default::default()
+        };
+        row.PhysicalAddress[..6].copy_from_slice(&[2, 0, 0, 0, 0xab, 0xcd]);
+        for state in [NlnsIncomplete, NlnsUnreachable, NlnsDelay, NlnsProbe, NlnsPermanent, NlnsStale] {
+            row.State = state;
+            assert!(reachable_gateway_mac(&row).is_none());
+        }
+        row.State = NlnsReachable;
+        assert_eq!(reachable_gateway_mac(&row).as_deref(), Some("02000000abcd"));
+        row.Anonymous.Flags = 2;
+        assert!(reachable_gateway_mac(&row).is_none());
+        row.Anonymous.Flags = 0;
+        row.PhysicalAddressLength = 8;
+        assert!(reachable_gateway_mac(&row).is_none());
+        row.PhysicalAddressLength = 6;
+        row.PhysicalAddress[0] = 1;
+        assert!(reachable_gateway_mac(&row).is_none());
+        row.PhysicalAddress.fill(0);
+        assert!(reachable_gateway_mac(&row).is_none());
     }
 
     #[test]

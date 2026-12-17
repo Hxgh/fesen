@@ -178,7 +178,9 @@ impl Core {
                     Ok(())
                 })?;
                 if auto_share == Some(false) {
-                    self.state.lock().unwrap().auto_share_blocked = false;
+                    let mut state = self.state.lock().unwrap();
+                    state.auto_share_blocked = false;
+                    state.restore_pending = false;
                     self.bump_status();
                 }
                 if cloud_backup == Some(true) {
@@ -360,8 +362,8 @@ impl Core {
                 self.refresh_network().await;
                 {
                     let mut state = self.state.lock().unwrap();
-                    state.auto_share_blocked = false;
                     if state.link.is_none() && state.local.auto_share {
+                        state.auto_share_blocked = false;
                         state.restore_pending = state.local.has_active_shares();
                     }
                 }

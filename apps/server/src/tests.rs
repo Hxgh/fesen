@@ -66,6 +66,7 @@ impl Adapter {
             network: Mutex::new(Network {
                 marker: marker.into(),
                 addresses: vec![address],
+                lans: vec![],
                 routes: protection
                     .into_iter()
                     .map(|cidr| Underlay {

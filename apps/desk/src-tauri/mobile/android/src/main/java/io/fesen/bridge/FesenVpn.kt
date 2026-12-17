@@ -51,6 +51,12 @@ class FesenVpn : VpnService() {
     private external fun nativeDrop(engine: Long)
 
     private val display = Handler(Looper.getMainLooper())
+    // Network handles may be reused after a reboot, even on another LAN.
+    private val bootScope by lazy {
+        runCatching {
+            android.provider.Settings.Global.getInt(contentResolver, android.provider.Settings.Global.BOOT_COUNT)
+        }.getOrNull()?.takeIf { it >= 0 }?.toString() ?: java.util.UUID.randomUUID().toString()
+    }
     private lateinit var worker: HandlerThread
     private lateinit var ipc: Messenger
     private lateinit var background: Handler
@@ -384,7 +390,7 @@ class FesenVpn : VpnService() {
         JSONObject()
             .put("marker", active?.let { (net, props) ->
                 val gateways = props.routes.filter { it.isDefaultRoute }.mapNotNull { it.gateway?.hostAddress }.sorted()
-                "${net.networkHandle}/${props.interfaceName}/$gateways"
+                "android:$bootScope:${net.networkHandle}/${props.interfaceName}/$gateways"
             }.orEmpty())
             .put("handle", active?.first?.networkHandle?.toString() ?: "")
             .put("addresses", JSONArray(addresses(active?.second)))
