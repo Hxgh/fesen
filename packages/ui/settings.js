@@ -1,10 +1,63 @@
-import { createIconButton } from "./icons.js";
+import { createIconButton, icon } from "./icons.js";
 
 function el(tag, cls = "", ...children) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
   node.append(...children);
   return node;
+}
+
+/**
+ * Create a standardized native `<select>` wrapped with a custom chevron icon.
+ * @param {{
+ *   label: string,
+ *   value: string,
+ *   options: Array<[string, string]>,
+ *   disabled?: boolean,
+ *   cls?: string,
+ *   focusKey?: string,
+ *   onChange: (value: string) => void,
+ * }} opts
+ */
+export function createSelectControl(opts) {
+  const select = el("select");
+  select.setAttribute("aria-label", opts.label);
+  select.disabled = Boolean(opts.disabled);
+  if (opts.focusKey) select.dataset.settingFocus = opts.focusKey;
+  for (const [val, text] of opts.options) {
+    const opt = el("option", "", text);
+    opt.value = val;
+    opt.selected = val === opts.value;
+    select.append(opt);
+  }
+  select.addEventListener("change", () => opts.onChange(select.value));
+  const wrapCls = opts.cls ? `select-wrap ${opts.cls}` : "select-wrap";
+  return el("div", wrapCls, select, icon("chevron"));
+}
+
+/**
+ * Create a standardized accessible 28x16 toggle switch control.
+ * @param {{
+ *   checked: boolean,
+ *   label: string,
+ *   disabled?: boolean,
+ *   focusKey?: string,
+ *   onToggle: (next: boolean) => void,
+ * }} opts
+ */
+export function createSwitchControl(opts) {
+  const sw = el("button", "switch");
+  sw.type = "button";
+  sw.setAttribute("role", "switch");
+  sw.setAttribute("aria-label", opts.label);
+  sw.setAttribute("aria-checked", String(Boolean(opts.checked)));
+  sw.disabled = Boolean(opts.disabled);
+  if (opts.focusKey) sw.dataset.settingFocus = opts.focusKey;
+  const track = el("span", "switch-track");
+  track.setAttribute("aria-hidden", "true");
+  sw.append(track);
+  sw.addEventListener("click", () => opts.onToggle(!opts.checked));
+  return sw;
 }
 
 /**
@@ -32,9 +85,11 @@ export function createSettingsItem(opts) {
       opts.badSub ? "is-bad" : "",
     ].filter(Boolean).join(" ");
     const subNode = el("div", subCls);
+    if (opts.subAttrs) {
+      for (const [k, v] of Object.entries(opts.subAttrs)) subNode.setAttribute(k, v);
+    }
     if (typeof opts.sub === "string") {
       const text = el("span", "settings-item-sub-text", opts.sub);
-      text.title = opts.sub;
       if (opts.subAttrs) {
         for (const [k, v] of Object.entries(opts.subAttrs)) text.setAttribute(k, v);
       }
@@ -54,42 +109,62 @@ export function createGeneralSettingsItems(opts, redraw) {
   const { t, theme, scale, i18n } = opts;
   const items = [];
 
-  const themeSeg = el("div", "segmented");
-  for (const [id, key] of [["system", "theme_system"], ["light", "theme_light"], ["dark", "theme_dark"]]) {
-    const btn = el("button", id === theme.get() ? "active" : "", t(key));
-    btn.type = "button";
-    btn.setAttribute("aria-pressed", String(id === theme.get()));
-    btn.addEventListener("click", () => { theme.set(id); redraw(); });
-    themeSeg.append(btn);
-  }
-  items.push(createSettingsItem({ title: t("appearance"), control: themeSeg }));
+  items.push(createSettingsItem({
+    title: t("appearance"),
+    control: createSelectControl({
+      label: t("appearance"),
+      value: theme.get(),
+      focusKey: "appearance",
+      options: [
+        ["system", t("theme_system")],
+        ["light", t("theme_light")],
+        ["dark", t("theme_dark")],
+      ],
+      onChange: (next) => {
+        theme.set(next);
+        redraw();
+      },
+    }),
+  }));
 
   const langMode = i18n.getMode ? i18n.getMode() : i18n.getLocale();
-  const langSeg = el("div", "segmented");
-  for (const [id, key] of [["auto", "lang_auto"], ["zh-CN", "lang_zh_short"], ["en", "lang_en_short"]]) {
-    const btn = el("button", id === langMode ? "active" : "", t(key));
-    btn.type = "button";
-    btn.setAttribute("aria-pressed", String(id === langMode));
-    btn.addEventListener("click", () => {
-      i18n.setLocale(id);
-      opts.onLocaleChange?.();
-      redraw();
-    });
-    langSeg.append(btn);
-  }
-  items.push(createSettingsItem({ title: t("language"), control: langSeg }));
+  items.push(createSettingsItem({
+    title: t("language"),
+    control: createSelectControl({
+      label: t("language"),
+      value: langMode,
+      focusKey: "language",
+      options: [
+        ["auto", t("lang_auto")],
+        ["zh-CN", t("lang_zh")],
+        ["en", t("lang_en")],
+      ],
+      onChange: (next) => {
+        i18n.setLocale(next);
+        opts.onLocaleChange?.();
+        redraw();
+      },
+    }),
+  }));
 
   if (scale) {
-    const curScale = scale.get();
-    const scaleSeg = el("div", "segmented");
-    for (const [id, key] of [["sm", "scale_sm"], ["md", "scale_md"], ["lg", "scale_lg"]]) {
-      const btn = el("button", id === curScale ? "active" : "", t(key));
-      btn.type = "button";
-      btn.setAttribute("aria-pressed", String(id === curScale));
-      btn.addEventListener("click", () => { scale.set(id); redraw(); });
-      scaleSeg.append(btn);
-    }
-    items.push(createSettingsItem({ title: t("ui_scale"), control: scaleSeg }));
+    items.push(createSettingsItem({
+      title: t("ui_scale"),
+      control: createSelectControl({
+        label: t("ui_scale"),
+        value: scale.get(),
+        focusKey: "ui_scale",
+        options: [
+          ["sm", t("scale_sm")],
+          ["md", t("scale_md")],
+          ["lg", t("scale_lg")],
+        ],
+        onChange: (next) => {
+          scale.set(next);
+          redraw();
+        },
+      }),
+    }));
   }
 
   return items;
@@ -98,7 +173,7 @@ export function createGeneralSettingsItems(opts, redraw) {
 const activeCleanups = new WeakMap();
 
 /**
- * Shared Settings modal: sticky underline .tabs + continuous scroll-spy sections of .settings-item rows.
+ * Shared Settings modal: left sidebar navigation + single-column scroll-spy sections.
  * @param {HTMLDialogElement} dialog
  * @param {{
  *   t: (k: string) => string,
@@ -106,100 +181,121 @@ const activeCleanups = new WeakMap();
  *   scale?: { get: () => string, set: (v: string) => void },
  *   i18n: { getMode?: () => string, getLocale: () => string, setLocale: (v: string) => void },
  *   onLocaleChange?: () => void,
- *   sections?: (redraw: () => void) => { id: string, label: string, items: HTMLElement[] }[],
+ *   sections?: (redraw: () => void) => Array<{
+ *     id: string,
+ *     label: string,
+ *     icon?: string,
+ *     items?: HTMLElement[],
+ *     groups?: Array<{ title?: string, items: HTMLElement[] }>,
+ *   }>,
  * }} opts
  */
 export function openSettingsModal(dialog, opts) {
   activeCleanups.get(dialog)?.();
   const { t } = opts;
   let activeId = "general";
-  let headerEl = null;
-  let tabbarEl = null;
-  let bodyEl = null;
+  let navEl = null;
+  let scrollEl = null;
   let currentSections = [];
   let navButtons = new Map();
   let sectionEls = new Map();
   let lockUntil = 0;
   let scrollRaf = 0;
-  let layoutRaf = 0;
 
-  function syncAdaptiveTabs() {
-    if (!dialog.open || !headerEl || !bodyEl) return;
-    if (!tabbarEl) {
-      headerEl.classList.remove("settings-header");
-      return;
-    }
-    const maxH = Number.parseFloat(getComputedStyle(dialog).maxHeight) || (window.innerHeight - 32);
-    const headerDelta = headerEl.classList.contains("settings-header") ? 10 : 2;
-    const naturalWithoutTabs = headerEl.offsetHeight + bodyEl.scrollHeight + headerDelta;
-    const needsTabs = naturalWithoutTabs > maxH;
-    tabbarEl.hidden = !needsTabs;
-    headerEl.classList.toggle("settings-header", needsTabs);
-    if (needsTabs) syncTabFromScroll();
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   }
 
-  function scheduleAdaptiveTabs() {
-    if (layoutRaf) window.cancelAnimationFrame(layoutRaf);
-    layoutRaf = window.requestAnimationFrame(() => {
-      layoutRaf = 0;
-      syncAdaptiveTabs();
-    });
-  }
-
-  function setActiveTab(id) {
+  function syncActiveNav(id, centerMobile = false) {
     activeId = id;
+    const idx = Math.max(0, currentSections.findIndex((s) => s.id === id));
+    if (navEl) navEl.dataset.activeIdx = String(idx);
     for (const [secId, btn] of navButtons) {
       const selected = secId === id;
-      btn.setAttribute("aria-selected", String(selected));
-      btn.tabIndex = selected ? 0 : -1;
+      if (selected) btn.setAttribute("aria-current", "true");
+      else btn.removeAttribute("aria-current");
+    }
+    if (centerMobile && window.innerWidth <= 767) {
+      navButtons.get(id)?.scrollIntoView({
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+        inline: "center",
+        block: "nearest",
+      });
     }
   }
 
-  function syncTabFromScroll() {
-    if (!bodyEl || !currentSections.length || Date.now() < lockUntil) return;
-    const maxScroll = bodyEl.scrollHeight - bodyEl.clientHeight;
-    if (maxScroll <= 2) return;
-    if (bodyEl.scrollTop + bodyEl.clientHeight >= bodyEl.scrollHeight - 8) {
-      setActiveTab(currentSections[currentSections.length - 1].id);
+  function syncFromScroll() {
+    if (!scrollEl || !currentSections.length || Date.now() < lockUntil) return;
+    const maxScroll = scrollEl.scrollHeight - scrollEl.clientHeight;
+    if (maxScroll <= 2) {
+      syncActiveNav(currentSections[0].id, false);
       return;
     }
-    const baseTop = bodyEl.getBoundingClientRect().top;
-    const trigger = Math.max(48, bodyEl.clientHeight * 0.35);
+    if (scrollEl.scrollTop <= 4) {
+      syncActiveNav(currentSections[0].id, true);
+      return;
+    }
+    if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 8) {
+      syncActiveNav(currentSections[currentSections.length - 1].id, true);
+      return;
+    }
+    const baseTop = scrollEl.getBoundingClientRect().top;
+    const trigger = Math.max(48, scrollEl.clientHeight * 0.35);
     let picked = currentSections[0].id;
     for (const sec of currentSections) {
       const node = sectionEls.get(sec.id);
-      if (!node) continue;
-      if (node.getBoundingClientRect().top - baseTop <= trigger) {
+      if (node && node.getBoundingClientRect().top - baseTop <= trigger) {
         picked = sec.id;
       }
     }
-    setActiveTab(picked);
+    syncActiveNav(picked, true);
   }
 
   function scrollToSection(id) {
-    setActiveTab(id);
-    if (!bodyEl) return;
+    syncActiveNav(id, true);
+    if (!scrollEl) return;
     const target = sectionEls.get(id);
     if (!target) return;
-    const maxScroll = Math.max(0, bodyEl.scrollHeight - bodyEl.clientHeight);
+    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
     if (maxScroll <= 2) return;
-    const delta = target.getBoundingClientRect().top - bodyEl.getBoundingClientRect().top - 12;
-    const nextTop = Math.max(0, Math.min(maxScroll, bodyEl.scrollTop + delta));
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    const padTop = Number.parseFloat(getComputedStyle(scrollEl).paddingTop) || 20;
+    const delta = target.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top - padTop;
+    const nextTop = Math.max(0, Math.min(maxScroll, scrollEl.scrollTop + delta));
+    const reduced = prefersReducedMotion();
     lockUntil = reduced ? 0 : Date.now() + 450;
-    bodyEl.scrollTo({ top: nextTop, behavior: reduced ? "auto" : "smooth" });
+    scrollEl.scrollTo({ top: nextTop, behavior: reduced ? "auto" : "smooth" });
+  }
+
+  function normalizeGroups(sec) {
+    if (Array.isArray(sec.groups)) {
+      return sec.groups.filter((g) => Array.isArray(g.items) && g.items.length > 0);
+    }
+    if (Array.isArray(sec.items) && sec.items.length > 0) {
+      return [{ items: sec.items }];
+    }
+    return [];
   }
 
   function draw() {
-    const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+    const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+    const activeEl = dialog.contains(document.activeElement) ? document.activeElement : null;
+    const focusKey = activeEl instanceof HTMLElement ? (activeEl.dataset.settingFocus || "") : "";
+    const focusNav = activeEl instanceof HTMLElement ? (activeEl.dataset.settingsNav || "") : "";
+
     dialog.replaceChildren();
 
-    currentSections = opts.sections
-      ? opts.sections(draw).filter((s) => s.items.length > 0)
-      : [{ id: "general", label: t("settings_tab_general"), items: createGeneralSettingsItems(opts, draw) }];
+    const rawSections = opts.sections
+      ? opts.sections(draw)
+      : [{ id: "general", label: t("settings_tab_general"), icon: "sliders", items: createGeneralSettingsItems(opts, draw) }];
+    currentSections = rawSections
+      .map((sec) => ({ ...sec, _groups: normalizeGroups(sec) }))
+      .filter((sec) => sec._groups.length > 0);
     if (currentSections.length && !currentSections.some((s) => s.id === activeId)) {
       activeId = currentSections[0].id;
     }
+
+    const single = currentSections.length <= 1;
+    dialog.dataset.single = single ? "1" : "0";
 
     const title = el("h2", "", t("settings"));
     title.id = "settings-heading";
@@ -210,72 +306,97 @@ export function openSettingsModal(dialog, opts) {
       size: "md",
       onClick: () => dialog.close(),
     });
-    const showTabs = currentSections.length > 1;
-    dialog.dataset.wide = currentSections.length >= 3 ? "1" : "0";
-    headerEl = el("div", "dialog-header", title, closeBtn);
-    dialog.append(headerEl);
+    closeBtn.dataset.settingFocus = "close";
+    dialog.append(el("div", "dialog-header settings-header", title, closeBtn));
 
+    navEl = null;
     navButtons = new Map();
-    tabbarEl = null;
-    if (showTabs) {
-      const nav = el("nav", "tabs");
-      nav.setAttribute("role", "tablist");
+    const shellChildren = [];
+    if (!single) {
+      const nav = el("nav", "settings-nav");
       nav.setAttribute("aria-label", t("settings"));
-      const tabBtns = currentSections.map((sec, idx) => {
-        const selected = sec.id === activeId;
-        const btn = el("button", "", sec.label);
+      const btns = currentSections.map((sec, idx) => {
+        const btn = el(
+          "button",
+          "settings-nav-btn",
+          ...(sec.icon ? [icon(sec.icon)] : []),
+          el("span", "", sec.label),
+        );
         btn.type = "button";
-        btn.setAttribute("role", "tab");
-        btn.setAttribute("aria-selected", String(selected));
-        btn.tabIndex = selected ? 0 : -1;
+        btn.dataset.settingsNav = sec.id;
         btn.addEventListener("click", () => scrollToSection(sec.id));
         btn.addEventListener("keydown", (event) => {
-          if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+          const horizontal = window.innerWidth <= 767;
+          const prevKey = horizontal ? "ArrowLeft" : "ArrowUp";
+          const nextKey = horizontal ? "ArrowRight" : "ArrowDown";
+          let nextIdx = -1;
+          if (event.key === nextKey) nextIdx = (idx + 1) % currentSections.length;
+          else if (event.key === prevKey) nextIdx = (idx + currentSections.length - 1) % currentSections.length;
+          else if (event.key === "Home") nextIdx = 0;
+          else if (event.key === "End") nextIdx = currentSections.length - 1;
+          if (nextIdx < 0) return;
           event.preventDefault();
-          const next = (idx + (event.key === "ArrowRight" ? 1 : currentSections.length - 1)) % currentSections.length;
-          scrollToSection(currentSections[next].id);
-          tabBtns[next]?.focus();
+          const nextSec = currentSections[nextIdx];
+          scrollToSection(nextSec.id);
+          btns[nextIdx]?.focus({ preventScroll: true });
         });
         navButtons.set(sec.id, btn);
         return btn;
       });
-      nav.append(...tabBtns);
-      tabbarEl = el("div", "panel-bar settings-tabbar", nav);
-      tabbarEl.hidden = true;
-      dialog.append(tabbarEl);
+      nav.append(...btns);
+      navEl = nav;
+      shellChildren.push(nav);
     }
 
     sectionEls = new Map();
     const sectionNodes = currentSections.map((sec) => {
-      const list = el("div", "list-card settings-list", ...sec.items);
-      const wrap = showTabs
-        ? el("section", "settings-section", el("h3", "settings-section-title", sec.label), list)
-        : el("section", "settings-section", list);
+      const groupNodes = sec._groups.map((grp) => {
+        const list = el("div", "list-card settings-list", ...grp.items);
+        if (!grp.title) return list;
+        return el("div", "settings-group", el("div", "settings-group-title", grp.title), list);
+      });
+      const wrap = el(
+        "section",
+        "settings-section",
+        el("h3", "settings-section-title", sec.label),
+        el("div", "settings-groups", ...groupNodes),
+      );
       wrap.dataset.section = sec.id;
       sectionEls.set(sec.id, wrap);
       return wrap;
     });
 
-    const body = el("div", "dialog-body settings-body", ...sectionNodes);
+    const scroll = el("div", "settings-scroll", ...sectionNodes);
     const unlock = () => { lockUntil = 0; };
-    body.addEventListener("wheel", unlock, { passive: true });
-    body.addEventListener("touchstart", unlock, { passive: true });
-    body.addEventListener("pointerdown", unlock, { passive: true });
-    body.addEventListener("scroll", () => {
+    scroll.addEventListener("wheel", unlock, { passive: true });
+    scroll.addEventListener("touchstart", unlock, { passive: true });
+    scroll.addEventListener("pointerdown", unlock, { passive: true });
+    scroll.addEventListener("scroll", () => {
       if (scrollRaf) return;
       scrollRaf = window.requestAnimationFrame(() => {
         scrollRaf = 0;
-        syncTabFromScroll();
+        syncFromScroll();
       });
     }, { passive: true });
-    bodyEl = body;
-    dialog.append(body);
+    scrollEl = scroll;
+    shellChildren.push(scroll);
+
+    dialog.append(el("div", "settings-shell", ...shellChildren));
 
     if (prevScroll > 0) {
-      body.scrollTop = prevScroll;
-      syncTabFromScroll();
+      scroll.scrollTop = prevScroll;
+      syncFromScroll();
+    } else {
+      syncActiveNav(activeId, false);
     }
-    scheduleAdaptiveTabs();
+
+    if (focusKey) {
+      const target = [...dialog.querySelectorAll("[data-setting-focus]")]
+        .find((node) => node instanceof HTMLElement && node.dataset.settingFocus === focusKey);
+      if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+    } else if (focusNav) {
+      navButtons.get(focusNav)?.focus({ preventScroll: true });
+    }
   }
 
   dialog.tabIndex = -1;
@@ -284,16 +405,13 @@ export function openSettingsModal(dialog, opts) {
     dialog.showModal();
     dialog.focus();
   }
-  scheduleAdaptiveTabs();
   const cleanup = () => {
-    window.removeEventListener("resize", scheduleAdaptiveTabs);
-    if (layoutRaf) {
-      window.cancelAnimationFrame(layoutRaf);
-      layoutRaf = 0;
+    if (scrollRaf) {
+      window.cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
     }
     if (activeCleanups.get(dialog) === cleanup) activeCleanups.delete(dialog);
   };
   activeCleanups.set(dialog, cleanup);
-  window.addEventListener("resize", scheduleAdaptiveTabs);
   dialog.addEventListener("close", cleanup, { once: true });
 }

@@ -39,12 +39,10 @@ fn launch_agent_path() -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 fn bundle_exe_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let s = exe.to_string_lossy();
-    if s.contains("/target/")
-        || s.starts_with("/Volumes/")
-        || s.contains("/AppTranslocation/")
-        || !s.ends_with(".app/Contents/MacOS/fesen")
-    {
+    if !crate::kit::lifecycle::is_valid_installed_exe(&exe) {
+        return None;
+    }
+    if !exe.to_string_lossy().ends_with(".app/Contents/MacOS/fesen") {
         return None;
     }
     Some(exe)
@@ -91,10 +89,51 @@ fn plist_body(exe: &Path) -> String {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist_is_enabled(raw: &str) -> bool {
+    let Some(run_at_load) = raw.find("<key>RunAtLoad</key>") else {
+        return false;
+    };
+    let after_run = &raw[run_at_load..];
+    let run_true = match (after_run.find("<true/>"), after_run.find("<false/>")) {
+        (Some(t), Some(f)) => t < f,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if !run_true {
+        return false;
+    }
+    let Some(pa) = raw.find("<key>ProgramArguments</key>") else {
+        return false;
+    };
+    let after_pa = &raw[pa..];
+    let Some(start) = after_pa.find("<string>") else {
+        return false;
+    };
+    let rest = &after_pa[start + 8..];
+    let Some(end) = rest.find("</string>") else {
+        return false;
+    };
+    let exe = unescape_xml(&rest[..end]);
+    !exe.is_empty() && Path::new(&exe).exists()
+}
+
 #[cfg(target_os = "macos")]
 fn os_registered() -> Option<bool> {
     let path = launch_agent_path()?;
-    Some(path.is_file())
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Some(false);
+    };
+    Some(plist_is_enabled(&raw))
 }
 
 #[cfg(target_os = "macos")]
@@ -119,13 +158,42 @@ fn apply_os(enabled: bool) -> Result<(), String> {
     if fs::read_to_string(&plist).ok().as_deref() == Some(body.as_str()) {
         return Ok(());
     }
-    fs::write(&plist, body).map_err(|_| "internal".to_owned())
+    let tmp = plist.with_extension("plist.tmp");
+    fs::write(&tmp, body).map_err(|_| "internal".to_owned())?;
+    fs::rename(&tmp, &plist).map_err(|_| {
+        let _ = fs::remove_file(&tmp);
+        "internal".to_owned()
+    })
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(raw: &str) -> &str {
+    if raw.starts_with(r"\\?\UNC\") {
+        return &raw[r"\\?\UNC".len()..];
+    }
+    raw.strip_prefix(r"\\?\").unwrap_or(raw)
+}
+
+#[cfg(any(windows, test))]
+fn extract_windows_exe(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return rest.split('"').next().filter(|s| !s.is_empty());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find(".exe") {
+        return Some(trimmed[..idx + 4].trim());
+    }
+    trimmed.split_whitespace().next()
 }
 
 #[cfg(windows)]
 fn installed_exe_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    if exe.to_string_lossy().contains("\\target\\") {
+    if !crate::kit::lifecycle::is_valid_installed_exe(&exe) {
         return None;
     }
     fesen_core::platform::windows::shell_path(&exe).ok()
@@ -162,7 +230,32 @@ fn os_registered() -> Option<bool> {
             &mut size,
         )
     };
-    Some(rc == ERROR_SUCCESS && size > 2)
+    if rc != ERROR_SUCCESS || size <= 2 || size > 32768 {
+        return Some(false);
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+    let mut buf_bytes = (buf.len() * 2) as u32;
+    let rc2 = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_bytes,
+        )
+    };
+    if rc2 != ERROR_SUCCESS {
+        return Some(false);
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let cmd = String::from_utf16_lossy(&buf[..len]);
+    let Some(exe) = extract_windows_exe(&cmd) else {
+        return Some(false);
+    };
+    let clean = strip_verbatim_prefix(exe);
+    Some(!clean.is_empty() && Path::new(clean).exists())
 }
 
 #[cfg(windows)]
@@ -170,8 +263,8 @@ fn apply_os(enabled: bool) -> Result<(), String> {
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
         System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
         },
     };
     let subkey = wide(RUN_KEY);
@@ -254,23 +347,25 @@ pub fn init_default<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let Some(path) = pref_path(app) else {
         return;
     };
+    #[cfg(target_os = "macos")]
+    let ready = bundle_exe_path().is_some();
+    #[cfg(windows)]
+    let ready = installed_exe_path().is_some();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let ready = false;
     match read_pref(&path) {
         None => {
-            #[cfg(target_os = "macos")]
-            let ready = bundle_exe_path().is_some();
-            #[cfg(windows)]
-            let ready = installed_exe_path().is_some();
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let ready = false;
             if ready && apply_os(true).is_ok() {
                 let _ = write_pref(&path, true);
             }
         }
         Some(true) => {
-            let _ = apply_os(true);
+            if ready {
+                let _ = apply_os(true);
+            }
         }
         Some(false) => {
-            if os_registered() == Some(true) {
+            if ready && os_registered() == Some(true) {
                 let _ = apply_os(false);
             }
         }
@@ -308,9 +403,37 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn launch_agent_plist_escapes_xml_path() {
-        let xml = plist_body(Path::new("/Applications/Fesen & Test.app/Contents/MacOS/fesen"));
+        let xml = plist_body(Path::new(
+            "/Applications/Fesen & Test.app/Contents/MacOS/fesen",
+        ));
         assert!(xml.contains("Fesen &amp; Test.app/Contents/MacOS/fesen"));
         assert!(xml.contains("<string>--autostart</string>"));
         assert!(xml.contains("<key>RunAtLoad</key>"));
+        assert!(!plist_is_enabled(&xml));
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fesen");
+        fs::write(&exe, b"").unwrap();
+        let active_xml = plist_body(&exe);
+        assert!(plist_is_enabled(&active_xml));
+        assert!(!plist_is_enabled(
+            &active_xml.replace("<true/>", "<false/>")
+        ));
+    }
+
+    #[test]
+    fn extracts_windows_run_exe_and_strips_verbatim_prefix() {
+        assert_eq!(
+            extract_windows_exe(r#""\\?\C:\Program Files\Fesen\fesen.exe" --autostart"#),
+            Some(r"\\?\C:\Program Files\Fesen\fesen.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Program Files\Fesen\fesen.exe"),
+            r"C:\Program Files\Fesen\fesen.exe"
+        );
+        assert_eq!(
+            extract_windows_exe(r"C:\Fesen App\fesen.exe --autostart"),
+            Some(r"C:\Fesen App\fesen.exe")
+        );
     }
 }

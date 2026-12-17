@@ -81,6 +81,7 @@ function openSettings() {
       const list = [{
         id: "general",
         label: t("settings_tab_general"),
+        icon: "sliders",
         items: createGeneralSettingsItems({
           t,
           theme,
@@ -92,7 +93,8 @@ function openSettings() {
       if (hasAccount) {
         const out = document.createElement("button");
         out.type = "button";
-        out.className = "button danger";
+        out.className = "button";
+        out.dataset.settingFocus = "logout";
         out.textContent = t("logout");
         out.addEventListener("click", async () => {
           out.disabled = true;
@@ -114,9 +116,10 @@ function openSettings() {
         });
         list.push({
           id: "account",
-          label: t("account"),
+          label: t("settings_tab_account"),
+          icon: "user",
           items: [createSettingsItem({
-            title: t("account"),
+            title: t("account_label"),
             sub: logoutErr || `${data.admin} · ${currentHost}`,
             monoSub: !logoutErr,
             badSub: !!logoutErr,

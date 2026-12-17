@@ -273,8 +273,8 @@ final class AppleHost {
     }
 }
 
-@_cdecl("ph_host_configure_window")
-@MainActor func hostConfigureWindow(_ ptr: UnsafeMutableRawPointer) {
+@_cdecl("ph_host_configure_window_mode")
+@MainActor func hostConfigureWindowMode(_ ptr: UnsafeMutableRawPointer, _ compact: Int32) {
     let window = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
@@ -282,7 +282,7 @@ final class AppleHost {
     if window.toolbar == nil {
         window.toolbar = NSToolbar(identifier: "io.fesen.client.titlebar")
     }
-    window.toolbarStyle = .unified
+    window.toolbarStyle = compact != 0 ? .unifiedCompact : .unified
     if let close = window.standardWindowButton(.closeButton),
        let titlebarView = close.superview {
         for sub in titlebarView.subviews where !(sub is NSControl) {
@@ -294,6 +294,11 @@ final class AppleHost {
             }
         }
     }
+}
+
+@_cdecl("ph_host_configure_window")
+@MainActor func hostConfigureWindow(_ ptr: UnsafeMutableRawPointer) {
+    hostConfigureWindowMode(ptr, 0)
 }
 
 @MainActor

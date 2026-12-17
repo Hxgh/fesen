@@ -1,13 +1,16 @@
 use fesen_core::{ipc, platform::macos::publisher_dir};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
 type Reply = unsafe extern "C" fn(usize, *const u8, usize);
 
+static COMPACT_HEADER: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "C" {
     fn ph_site_viewport_top(view: *mut std::ffi::c_void) -> i32;
-    fn ph_host_configure_window(window: *mut std::ffi::c_void);
+    fn ph_host_configure_window_mode(window: *mut std::ffi::c_void, compact: i32);
     fn ph_host_call(bytes: *const u8, count: usize, mode: i32, context: usize, callback: Reply);
     fn ph_host_open_settings() -> i32;
     fn ph_host_menu_bar_setting(value: i32) -> i32;
@@ -20,9 +23,21 @@ unsafe extern "C" {
 }
 
 pub fn configure_window(window: &tauri::WebviewWindow) {
-    if let Ok(ns_window) = window.ns_window() {
-        unsafe { ph_host_configure_window(ns_window) };
+    unsafe extern "C" {
+        fn pthread_main_np() -> i32;
     }
+    if unsafe { pthread_main_np() == 0 } {
+        return;
+    }
+    let compact = i32::from(COMPACT_HEADER.load(Ordering::Acquire));
+    if let Ok(ns_window) = window.ns_window() {
+        unsafe { ph_host_configure_window_mode(ns_window, compact) };
+    }
+}
+
+pub fn set_compact_header(window: &tauri::WebviewWindow, compact: bool) {
+    COMPACT_HEADER.store(compact, Ordering::Release);
+    configure_window(window);
 }
 
 // Runs on the executable's main thread, before Tauri, its WebView or the GUI singleton.

@@ -435,7 +435,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
 
     const osTagHost = el("span");
     const deepBtn = probingAll
-      ? button(t("cancel_scan"), () => cancelHostProbe(true), "deep-scan-btn cancel")
+      ? button(t("cancel_scan"), () => cancelHostProbe(true), "deep-scan-btn")
       : button(t("deep_scan"), () => void detectCommonServices(true), "deep-scan-btn");
     function syncHeaderMeta() {
       const osEl = targetOsPill(effectiveHostOs());
@@ -527,13 +527,16 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
         syncHeaderMeta();
         updateSubmit();
       });
-      const kindSel = protocolSelect(item.kind, "kind-inline", (k) => {
-        item.kind = k;
-        if (k === "rdp") item.osHint = "windows";
-        else if (k !== "ssh") item.osHint = undefined;
-        syncHeaderMeta();
+      const kindSel = protocolSelect(item.kind, {
+        variant: "inline",
+        disabled: probingAll || state.busy,
+        onChange: (k) => {
+          item.kind = k;
+          if (k === "rdp") item.osHint = "windows";
+          else if (k !== "ssh") item.osHint = undefined;
+          syncHeaderMeta();
+        },
       });
-      kindSel.disabled = probingAll || state.busy;
       const removeBtn = createIconButton({
         icon: item.saved && !item.checked ? "refresh" : "close",
         title: t(item.saved && !item.checked ? "save" : "remove"),

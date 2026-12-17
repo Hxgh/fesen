@@ -83,7 +83,7 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
             else -> config.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         }
         val root = activity.findViewById<View>(android.R.id.content)
-        root.setBackgroundColor(if (dark) 0xff0c0d0c.toInt() else 0xfff7f5f0.toInt())
+        root.setBackgroundColor(if (dark) 0xff090909.toInt() else 0xfffafafa.toInt())
         WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
             isAppearanceLightStatusBars = !dark
             isAppearanceLightNavigationBars = !dark

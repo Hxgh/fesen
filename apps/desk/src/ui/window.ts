@@ -3,11 +3,13 @@ import { LogicalSize } from "@tauri-apps/api/dpi";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { t } from "../i18n";
+import { applyHeaderStyle, resolveHeaderStyle, type HeaderStyle } from "../kit/settings";
 import { desktop, mac, win } from "../model/state";
 import type { CloseBehavior } from "../model/types";
 
 export const DEFAULT_WIN = { w: 430, h: 740 };
 const WIN_SIZE_KEY = "fesen_window_size";
+const HEADER_STYLE_KEY = "fesen_header_style";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_PATH = "M1.5 1.5h7v7h-7z";
 const RESTORE_PATH = "M3 3V1.5h5.5V7H7M1.5 3H7v5.5H1.5z";
@@ -143,6 +145,7 @@ export function initWindowsChrome(initialTheme: string) {
   document.querySelectorAll("dialog").forEach((dlg) => {
     dialogObserver.observe(dlg, { attributes: true, attributeFilter: ["open"] });
   });
+  dialogObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-header"] });
   const bodyObserver = new MutationObserver(() => scheduleSnapSync());
   bodyObserver.observe(document.body, { childList: true });
   window.addEventListener("resize", scheduleSnapSync);
@@ -190,30 +193,37 @@ export function refreshWindowSizeRow(settingsDialog: HTMLDialogElement) {
 export async function initDesktopWindowSize(settingsDialog: HTMLDialogElement) {
   if (!desktop) return;
   const appWin = getCurrentWindow();
-  const saved = readSavedWinSize();
-  if (saved) {
-    winSize = saved;
-    hasCustomWinSize = !isDefaultWinSize(saved);
-    if (hasCustomWinSize) {
-      applyingWinSize = true;
-      try { await appWin.setSize(new LogicalSize(saved.w, saved.h)); } catch {}
-      window.setTimeout(() => { applyingWinSize = false; }, 300);
-    }
-  } else {
-    try {
-      const [phys, factor] = await Promise.all([appWin.innerSize(), appWin.scaleFactor()]);
-      if (phys.width > 0 && phys.height > 0 && factor > 0) {
-        winSize = { w: Math.round(phys.width / factor), h: Math.round(phys.height / factor) };
+  const refreshFullscreen = mac
+    ? async () => {
+        const fs = await appWin.isFullscreen().catch(() => false);
+        document.documentElement.classList.toggle("is-fullscreen", fs);
       }
-    } catch {}
+    : null;
+  if (refreshFullscreen) void refreshFullscreen();
+  try {
+    const [phys, factor] = await Promise.all([appWin.innerSize(), appWin.scaleFactor()]);
+    if (phys.width > 0 && phys.height > 0 && factor > 0) {
+      winSize = { w: Math.round(phys.width / factor), h: Math.round(phys.height / factor) };
+      hasCustomWinSize = !isDefaultWinSize(winSize);
+    }
+  } catch {}
+  const legacySaved = readSavedWinSize();
+  if (!hasCustomWinSize && legacySaved && !isDefaultWinSize(legacySaved)) {
+    winSize = legacySaved;
+    hasCustomWinSize = true;
+    applyingWinSize = true;
+    try { await appWin.setSize(new LogicalSize(legacySaved.w, legacySaved.h)); } catch {}
+    window.setTimeout(() => { applyingWinSize = false; }, 300);
   }
   try {
     await appWin.onResized(({ payload }) => {
+      if (refreshFullscreen) void refreshFullscreen();
       if (applyingWinSize || payload.width <= 0 || payload.height <= 0) return;
       window.clearTimeout(resizeSaveTimer);
       resizeSaveTimer = window.setTimeout(async () => {
         try {
           if (await appWin.isMaximized().catch(() => false)) return;
+          if (await appWin.isFullscreen().catch(() => false)) return;
           const factor = await appWin.scaleFactor();
           if (factor <= 0) return;
           const w = Math.round(payload.width / factor);
@@ -243,12 +253,33 @@ export async function resetDesktopWindowSize(settingsDialog: HTMLDialogElement) 
   try { localStorage.removeItem(WIN_SIZE_KEY); } catch {}
   refreshWindowSizeRow(settingsDialog);
   try {
-    const appWin = getCurrentWindow();
-    if (await appWin.isMaximized().catch(() => false)) await appWin.unmaximize();
-    await appWin.setSize(new LogicalSize(DEFAULT_WIN.w, DEFAULT_WIN.h));
-    await appWin.center();
-  } catch {}
+    await invoke("reset_window_bounds");
+  } catch {
+    try {
+      const appWin = getCurrentWindow();
+      if (await appWin.isMaximized().catch(() => false)) await appWin.unmaximize();
+      await appWin.setSize(new LogicalSize(DEFAULT_WIN.w, DEFAULT_WIN.h));
+      await appWin.center();
+    } catch {}
+  }
   window.setTimeout(() => { applyingWinSize = false; }, 300);
+}
+
+export function getHeaderStyle(): HeaderStyle {
+  try {
+    return resolveHeaderStyle(localStorage.getItem(HEADER_STYLE_KEY));
+  } catch {
+    return "standard";
+  }
+}
+
+export async function setHeaderStyle(style: HeaderStyle): Promise<HeaderStyle> {
+  const normalized = applyHeaderStyle(style);
+  try { localStorage.setItem(HEADER_STYLE_KEY, normalized); } catch {}
+  if (mac) {
+    await invoke("set_header_style", { style: normalized }).catch(() => {});
+  }
+  return normalized;
 }
 
 export function getCloseBehavior(): CloseBehavior {
@@ -272,4 +303,8 @@ export async function syncCloseBehavior(behavior: CloseBehavior): Promise<boolea
   return true;
 }
 
+if (desktop) {
+  const initialHeader = applyHeaderStyle(getHeaderStyle());
+  if (mac) void invoke("set_header_style", { style: initialHeader }).catch(() => {});
+}
 if (mac) void syncCloseBehavior(getCloseBehavior());

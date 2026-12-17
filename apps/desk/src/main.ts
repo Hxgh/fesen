@@ -33,6 +33,7 @@ import { accessIpFor, effectiveKind, toInt } from "./model/net";
 import { desktop, loadCollapsed, mac, probes, serviceKey, state } from "./model/state";
 import type { IconName, Reply, Status } from "./model/types";
 import { button, el, field, notify, str, submit } from "./ui/dom";
+import { hardenDesktop } from "./kit/panel";
 import { initDesktopWindowSize, initWindowsChrome } from "./ui/window";
 import {
   clearSearchInput,
@@ -102,20 +103,11 @@ function selectTab(next: "services" | "admin") {
   if (next === "admin") void adminWorkspace.refresh();
 }
 
+hardenDesktop();
+
 window.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   const key = event.key.toLowerCase();
-  if (
-    event.key === "F5"
-    || event.key === "F3"
-    || (mod && ["r", "p", "s", "u", "g"].includes(key))
-    || (mod && ["=", "+", "-", "_", "0"].includes(event.key))
-    || (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight"))
-    || (event.metaKey && (event.key === "[" || event.key === "]"))
-  ) {
-    event.preventDefault();
-    return;
-  }
   if (mod && event.shiftKey && key === "m") {
     if (!state.status?.member || !state.status.admin_ready || anyDialogOpen()) return;
     event.preventDefault();
@@ -139,12 +131,6 @@ window.addEventListener("keydown", (event) => {
     closeSearch();
   }
 }, { capture: true });
-
-window.addEventListener("contextmenu", (event) => {
-  const target = event.target instanceof Element ? event.target : null;
-  if (target?.closest("input, textarea")) return;
-  event.preventDefault();
-});
 
 function confirmDisconnect(data: Status) {
   const shares = data.active.length;

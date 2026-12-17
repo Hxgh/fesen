@@ -57,12 +57,17 @@ export function dialogHeader(title: string, onClose: () => void) {
 
 export function protocolSelect(
   selected: ServiceKind,
-  cls = "kind-select",
-  onChange?: (k: ServiceKind) => void,
+  options: {
+    variant?: "lg" | "inline";
+    disabled?: boolean;
+    onChange?: (k: ServiceKind) => void;
+  } = {},
 ) {
-  const select = el("select", cls);
+  const variant = options.variant ?? "lg";
+  const select = el("select");
   select.name = "kind";
-  const options: [ServiceKind, Parameters<typeof t>[0]][] = [
+  select.disabled = Boolean(options.disabled);
+  const items: [ServiceKind, Parameters<typeof t>[0]][] = [
     ["tcp", "kind_tcp"],
     ["http", "kind_http"],
     ["https", "kind_https"],
@@ -70,14 +75,16 @@ export function protocolSelect(
     ["rdp", "kind_rdp"],
     ["smb", "kind_smb"],
   ];
-  for (const [value, key] of options) {
+  for (const [value, key] of items) {
     const opt = el("option", "", t(key));
     opt.value = value;
     opt.selected = value === selected;
     select.append(opt);
   }
-  if (onChange) select.addEventListener("change", () => onChange(select.value as ServiceKind));
-  return select;
+  if (options.onChange) {
+    select.addEventListener("change", () => options.onChange!(select.value as ServiceKind));
+  }
+  return el("div", `select-wrap ${variant}`, select, icon("chevron"));
 }
 
 export function makeToggle(

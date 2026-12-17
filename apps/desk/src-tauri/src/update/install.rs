@@ -94,9 +94,12 @@ pub(super) async fn platform_install<R: tauri::Runtime>(
 
     let work_root = updates_dir(app)?;
     let pkg = package_path.to_path_buf();
-    let stage = tokio::task::spawn_blocking(move || prepare_macos_bundle(&pkg, &work_root))
-        .await
-        .map_err(|_| "update_failed".to_owned())??;
+    let expected_team = codesign_team_identifier(&app_bundle);
+    let stage = tokio::task::spawn_blocking(move || {
+        prepare_macos_bundle(&pkg, &work_root, expected_team.as_deref())
+    })
+    .await
+    .map_err(|_| "update_failed".to_owned())??;
 
     crate::macos::prepare_update().await;
 
@@ -133,7 +136,33 @@ impl Drop for TempDirGuard {
 }
 
 #[cfg(target_os = "macos")]
-fn prepare_macos_bundle(package_path: &Path, work_root: &Path) -> Result<PathBuf, String> {
+fn codesign_team_identifier(app: &Path) -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4"])
+        .arg(app)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in stderr.lines() {
+        if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            let trimmed = team.trim();
+            if !trimmed.is_empty() && trimmed != "not set" {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_bundle(
+    package_path: &Path,
+    work_root: &Path,
+    expected_team: Option<&str>,
+) -> Result<PathBuf, String> {
     let stage_dir = work_root.join(format!(".stage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage_dir);
     std::fs::create_dir_all(&stage_dir).map_err(|_| "update_failed".to_owned())?;
@@ -188,19 +217,19 @@ fn prepare_macos_bundle(package_path: &Path, work_root: &Path) -> Result<PathBuf
     }
 
     let extracted_app = ext_dir.join("Fesen.app");
-    if !verify_macos_app_bundle(&extracted_app) {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return Err("update_verify_failed".to_owned());
-    }
     let _ = std::process::Command::new("/usr/bin/xattr")
         .args(["-dr", "com.apple.quarantine"])
         .arg(&extracted_app)
         .status();
+    if !verify_macos_app_bundle(&extracted_app, expected_team) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err("update_verify_failed".to_owned());
+    }
     Ok(stage_dir)
 }
 
 #[cfg(target_os = "macos")]
-fn verify_macos_app_bundle(app: &Path) -> bool {
+fn verify_macos_app_bundle(app: &Path, expected_team: Option<&str>) -> bool {
     let info_plist = app.join("Contents/Info.plist");
     if !app.is_dir() || !info_plist.is_file() {
         return false;
@@ -215,11 +244,20 @@ fn verify_macos_app_bundle(app: &Path) -> bool {
     if !id_ok {
         return false;
     }
-    std::process::Command::new("/usr/bin/codesign")
+    let codesign_ok = std::process::Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(app)
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    if !codesign_ok {
+        return false;
+    }
+    if let Some(team) = expected_team
+        && codesign_team_identifier(app).as_deref() != Some(team)
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -252,9 +290,15 @@ pub(super) fn swap_macos_bundle(stage_dir: &Path, target_app: &Path) -> Result<(
             "update_failed".to_owned()
         });
     }
-    if std::fs::rename(&incoming, target_app).is_err() {
-        let _ = std::fs::rename(&backup, target_app);
+    if let Err(err) = std::fs::rename(&incoming, target_app) {
+        let rollback = std::fs::rename(&backup, target_app);
         let _ = std::fs::remove_dir_all(&incoming);
+        if let Err(rb_err) = rollback {
+            eprintln!(
+                "fesen update swap failed ({err}); rollback failed ({rb_err}); backup preserved at {}",
+                backup.display()
+            );
+        }
         return Err("update_failed".to_owned());
     }
     let _ = std::fs::remove_dir_all(&backup);

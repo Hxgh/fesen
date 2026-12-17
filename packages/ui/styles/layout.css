@@ -1,4 +1,4 @@
-* { box-sizing: border-box; }
+*, *::before, *::after { box-sizing: border-box; }
 @supports not selector(::-webkit-scrollbar) {
   * {
     scrollbar-width: thin;
@@ -42,7 +42,7 @@ body:has(> .workspace) {
 }
 h1, h2, h3, p, dl, dd { margin: 0; }
 a { color: var(--ink); text-underline-offset: 3px; }
-:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 62%, transparent); outline-offset: 2px; }
+:focus-visible { outline: 2px solid color-mix(in srgb, var(--ink) 40%, transparent); outline-offset: 2px; }
 dialog:focus { outline: none; }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
@@ -50,7 +50,7 @@ dialog:focus { outline: none; }
 .topbar {
   flex: none;
   border-bottom: 1px solid var(--line);
-  background: var(--surface);
+  background: var(--bg);
   position: relative;
   z-index: 10;
 }
@@ -75,26 +75,9 @@ dialog:focus { outline: none; }
   letter-spacing: -0.02em;
 }
 
-/* Reusable Bagua brand mark: organic 2-stroke fusion + active-yao ink breath (Kun ☷ -> evolution -> Gen ☶) */
-.brand-mark { display: block; width: 20px; height: 20px; flex: none; color: var(--ink); transition: opacity 280ms var(--ease); }
-.brand-mark[data-state="idle"] { opacity: var(--yao-idle); }
-.brand-mark[data-state="connecting"] { opacity: 1; }
-.brand-mark[data-state="ready"],
-.brand-mark[data-state="active"] { opacity: 1; }
-.brand-mark g { transition: opacity 260ms var(--ease); }
-.brand-mark[data-state="connecting"] g { opacity: var(--yao-dim); }
-.brand-mark[data-state="connecting"] g[data-hot="1"] { opacity: 1; }
-.brand-mark .yao-l,
-.brand-mark .yao-r {
-  transform-box: fill-box;
-  transition: transform 280ms var(--ease);
-}
-.brand-mark .yao-l { transform-origin: left center; transform: scaleX(0.8076923); }
-.brand-mark .yao-r { transform-origin: right center; transform: scaleX(0.8076923); }
-.brand-mark g[data-yang="1"] .yao-l,
-.brand-mark g[data-yang="1"] .yao-r {
-  transform: scaleX(1);
-}
+.brand-mark { display: block; width: 20px; height: 20px; flex: none; color: var(--ink); transition: opacity var(--dur-fast) var(--ease); }
+.brand-mark[data-state="idle"] { opacity: 0.42; }
+.brand-mark[data-state="connecting"] { animation: fesen-dot-pulse 1.2s var(--ease) infinite; }
 
 .identity { min-width: 0; display: flex; align-items: center; gap: 10px; }
 .host {

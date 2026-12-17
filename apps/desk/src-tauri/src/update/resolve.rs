@@ -95,15 +95,9 @@ pub(super) fn current_platform() -> PlatformKind {
     }
 }
 
-fn is_trusted_github_host(host: &str) -> bool {
-    matches!(host, "github.com" | "api.github.com")
-        || (host.len() > ".githubusercontent.com".len()
-            && host.ends_with(".githubusercontent.com"))
-}
-
 pub(super) fn is_allowed_url(url: &Url, endpoints: &EndpointConfig) -> bool {
     if url.scheme() == "https" {
-        return url.host_str().is_some_and(is_trusted_github_host);
+        return crate::kit::updater::is_allowed_github_url(url.as_str());
     }
     if let Some((scheme, host, port)) = &endpoints.test_origin {
         return url.scheme() == scheme
@@ -133,15 +127,7 @@ pub(super) fn safe_release_page(raw: Option<&str>, endpoints: &EndpointConfig) -
 }
 
 fn valid_sha256_hex(hex_str: &str) -> Option<String> {
-    let clean = hex_str
-        .trim()
-        .strip_prefix("sha256:")
-        .unwrap_or(hex_str.trim());
-    if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(clean.to_ascii_lowercase())
-    } else {
-        None
-    }
+    crate::kit::updater::parse_sha256_digest(hex_str)
 }
 
 pub(super) fn safe_asset_filename(name: &str) -> Option<String> {
@@ -232,142 +218,84 @@ pub(super) fn select_github_asset(
     None
 }
 
-fn is_notes_heading(trimmed: &str) -> bool {
-    let bare = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+fn atx_heading_info(trimmed: &str) -> Option<(usize, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        .then(|| (hashes, rest.trim()))
+}
+
+fn is_fesen_server_heading(trimmed: &str) -> bool {
+    atx_heading_info(trimmed)
+        .is_some_and(|(_, title)| title.to_ascii_lowercase().starts_with("server (docker"))
+}
+
+fn is_notes_heading_title(title: &str) -> bool {
     matches!(
-        bare.as_str(),
+        title.to_ascii_lowercase().as_str(),
         "what's changed" | "whats changed" | "更新内容" | "更新摘要"
     )
 }
 
-fn is_boilerplate_section(trimmed: &str) -> bool {
-    let bare = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-    bare.starts_with("server (docker") || bare == "downloads"
-}
-
-pub fn clean_release_notes(raw: &str) -> String {
+fn strip_fesen_boilerplate(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized.lines().collect();
-    if let Some(idx) = lines.iter().position(|l| is_notes_heading(l.trim())) {
-        lines.drain(..=idx);
-    } else if let Some(idx) = lines
-        .iter()
-        .position(|l| l.trim().contains("Verify checksums against"))
-    {
-        lines.drain(..=idx);
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    let mut skip_section = false;
+    let mut out = Vec::new();
+    let mut skip_level: Option<usize> = None;
     let mut in_fence = false;
-    for raw_line in lines {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
+    for line in normalized.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
             in_fence = !in_fence;
+            if skip_level.is_some() {
+                continue;
+            }
+            out.push(line);
             continue;
         }
-        if is_boilerplate_section(trimmed) {
-            skip_section = true;
-            continue;
-        }
-        if skip_section {
-            if trimmed.starts_with('#') || is_notes_heading(trimmed) {
-                skip_section = false;
+        if let Some(level) = skip_level {
+            if !in_fence
+                && let Some((hashes, title)) = atx_heading_info(t)
+                && (hashes <= level || is_notes_heading_title(title))
+            {
+                skip_level = None;
             } else {
                 continue;
             }
         }
-        if in_fence {
-            continue;
-        }
-        if trimmed.is_empty() {
-            if out.last().is_some_and(|l| !l.is_empty()) {
-                out.push(String::new());
+        if !in_fence {
+            if let Some((hashes, title)) = atx_heading_info(t)
+                && title.to_ascii_lowercase().starts_with("server (docker")
+            {
+                skip_level = Some(hashes);
+                continue;
             }
-            continue;
-        }
-        if trimmed.starts_with("**Full Changelog**:")
-            || trimmed.starts_with("Full Changelog:")
-            || trimmed.contains("Verify checksums against")
-            || is_notes_heading(trimmed)
-        {
-            continue;
-        }
-        if trimmed.starts_with("export FESEN_")
-            || trimmed.starts_with("docker compose ")
-            || trimmed.starts_with("New Contributors")
-        {
-            if trimmed.starts_with("New Contributors") {
-                break;
+            if t.starts_with("export FESEN_") || t.starts_with("docker compose ") {
+                continue;
             }
-            continue;
         }
-        out.push(raw_line.trim_end().to_owned());
+        out.push(line);
     }
-    while out.last().is_some_and(String::is_empty) {
-        out.pop();
-    }
-    let text = out.join("\n").trim().to_owned();
-    if text.chars().count() > 6000 {
-        text.chars().take(6000).collect()
-    } else {
-        text
-    }
+    out.join("\n")
+}
+
+pub fn clean_release_notes(raw: &str) -> String {
+    let filtered = strip_fesen_boilerplate(raw);
+    crate::kit::updater::clean_release_notes(&filtered)
 }
 
 pub(super) fn merge_multi_version_notes(releases: &[(Version, String)]) -> String {
-    if releases.is_empty() {
-        return String::new();
-    }
-    if releases.len() == 1 {
-        return releases[0].1.clone();
-    }
-    let mut seen_bullets: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut sections = Vec::new();
-    for (ver, notes) in releases.iter().take(6) {
-        let mut kept = Vec::new();
-        for line in notes.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-                let norm = trimmed[2..].trim().to_owned();
-                if !seen_bullets.insert(norm) {
-                    continue;
-                }
-            }
-            kept.push(line.trim_end());
-        }
-        if !kept.is_empty() {
-            sections.push(format!("### v{ver}\n{}", kept.join("\n")));
-        }
-    }
-    let merged = sections.join("\n\n");
-    if merged.chars().count() > 6000 {
-        merged.chars().take(6000).collect()
-    } else {
-        merged
-    }
+    let entries: Vec<(String, String)> = releases
+        .iter()
+        .map(|(ver, notes)| (format!("v{ver}"), clean_release_notes(notes)))
+        .collect();
+    crate::kit::updater::merge_release_notes(&entries)
 }
 
 pub(super) fn parse_checksum_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
-    for line in sums_text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else { continue };
-        let Some(file) = parts.next() else { continue };
-        let file = file.trim_start_matches('*');
-        if file == asset_name
-            && let Some(valid) = valid_sha256_hex(hash)
-        {
-            return Some(valid);
-        }
-    }
-    None
+    crate::kit::updater::parse_sha256_sums(sums_text, asset_name)
 }
 
 fn build_tls_config() -> Result<rustls::ClientConfig, String> {
@@ -689,98 +617,31 @@ async fn resolve_from_web_fallback(
 }
 
 pub(super) fn extract_notes_from_release_html(html: &str) -> String {
-    let Some(start_marker) = html.find("class=\"markdown-body") else {
-        return String::new();
-    };
-    let Some(gt) = html[start_marker..].find('>') else {
-        return String::new();
-    };
-    let after = &html[start_marker + gt + 1..];
-    let mut depth = 1usize;
-    let mut i = 0usize;
-    let bytes = after.as_bytes();
-    while i < bytes.len() && depth > 0 {
-        if bytes[i..].starts_with(b"<div") {
-            depth += 1;
-            i += 4;
-        } else if bytes[i..].starts_with(b"</div>") {
-            depth -= 1;
-            if depth == 0 {
-                break;
+    let extracted = crate::kit::updater::extract_notes_from_release_html(html);
+    let mut out: Vec<&str> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in extracted.lines() {
+        let t = line.trim();
+        if is_fesen_server_heading(t)
+            || t.starts_with("export FESEN_")
+            || t.starts_with("docker compose ")
+        {
+            continue;
+        }
+        if t.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out.is_empty() {
+                out.push("");
             }
-            i += 6;
         } else {
-            i += 1;
+            blank_run = 0;
+            out.push(line);
         }
     }
-    let body_html = &after[..i];
-    let mut text = String::new();
-    let mut in_tag = false;
-    let mut skip_tag: Option<&'static str> = None;
-    let mut tag_buf = String::new();
-    for ch in body_html.chars() {
-        if ch == '<' {
-            in_tag = true;
-            tag_buf.clear();
-        } else if ch == '>' && in_tag {
-            in_tag = false;
-            let t = tag_buf.trim().to_ascii_lowercase();
-            let name = t
-                .split(|c: char| c.is_whitespace() || c == '/')
-                .find(|s| !s.is_empty())
-                .unwrap_or("");
-            let is_close = t.starts_with('/');
-            if let Some(skip) = skip_tag {
-                if is_close && name == skip {
-                    skip_tag = None;
-                }
-                continue;
-            }
-            if !is_close && matches!(name, "pre" | "svg" | "button" | "clipboard-copy") {
-                if !t.ends_with('/') {
-                    skip_tag = Some(match name {
-                        "pre" => "pre",
-                        "svg" => "svg",
-                        "button" => "button",
-                        _ => "clipboard-copy",
-                    });
-                }
-                continue;
-            }
-            if !is_close && matches!(name, "h1" | "h2" | "h3" | "h4") {
-                if !text.ends_with('\n') && !text.is_empty() {
-                    text.push('\n');
-                }
-                let level = name.as_bytes()[1] - b'0';
-                for _ in 0..level {
-                    text.push('#');
-                }
-                text.push(' ');
-            } else if !is_close && name == "li" {
-                if !text.ends_with('\n') && !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str("- ");
-            } else if (is_close && matches!(name, "p" | "li" | "h1" | "h2" | "h3" | "h4"))
-                || name == "br"
-            {
-                text.push('\n');
-            }
-        } else if in_tag {
-            if tag_buf.len() < 48 {
-                tag_buf.push(ch);
-            }
-        } else if skip_tag.is_none() {
-            text.push(ch);
-        }
+    while out.last() == Some(&"") {
+        out.pop();
     }
-    let decoded = text
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    clean_release_notes(&decoded)
+    out.join("\n")
 }
 
 async fn fetch_multi_version_notes(

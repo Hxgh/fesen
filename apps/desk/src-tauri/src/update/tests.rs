@@ -2,7 +2,9 @@
 use super::install::swap_macos_bundle;
 use super::{
     Candidate, EndpointConfig, FALLBACK_API_URL, FALLBACK_DOWNLOAD_BASE, FALLBACK_WEB_URL,
-    ManagerState, PRIMARY_MANIFEST_URL, UpdateState, file_sha256, hex_lower,
+    ManagerState, PRIMARY_MANIFEST_URL, PartMeta, UpdateState, ensure_download_dir, file_sha256,
+    hex_lower, part_matches_candidate, part_meta_path, read_part_meta, remove_part_files,
+    set_state, should_skip_check_commit, write_part_meta,
     resolve::{
         GitHubAsset, ManifestPlatform, PlatformKind, build_http_client, clean_release_notes,
         extract_notes_from_release_html, is_allowed_url, merge_multi_version_notes,
@@ -559,6 +561,109 @@ async fn pause_preserves_state_and_live_notes_sync_overrides_manifest_notes() {
     assert!(merged.contains("### v0.1.6\n- fix: c\n- fix: b"));
     assert!(merged.contains("### v0.1.5\n- fix: a"));
     assert!(!merged.contains("### v0.1.5\n- fix: b"));
+}
+
+#[test]
+fn clean_release_notes_preserves_post_contributor_sections_and_fenced_headings() {
+    let raw = "## What's Changed\n* feat: item\n\n```markdown\n### Downloads\nexample inside fence\n```\n\n## New Contributors\n* Alice made their first contribution\n\n## Bug Fixes\n* fix: kept after contributors\n";
+    let cleaned = clean_release_notes(raw);
+    assert!(cleaned.contains("* feat: item"));
+    assert!(cleaned.contains("```markdown\n### Downloads\nexample inside fence\n```"));
+    assert!(!cleaned.contains("New Contributors"));
+    assert!(!cleaned.contains("first contribution"));
+    assert!(cleaned.contains("## Bug Fixes\n* fix: kept after contributors"));
+}
+
+#[tokio::test]
+async fn state_rev_and_download_dir_errors_never_clobber_active_state() {
+    let mgr = ManagerState::new();
+    let cand = Candidate {
+        version: "9.9.9".into(),
+        notes: "notes".into(),
+        pub_date: None,
+        release_url: None,
+        asset_name: "fesen_9.9.9_macos-arm64.app.tar.gz".into(),
+        download_url: "https://github.com/Hxgh/fesen/releases/download/v9.9.9/fesen_9.9.9_macos-arm64.app.tar.gz".into(),
+        sha256: "a".repeat(64),
+        size: Some(2048),
+    };
+    let avail = UpdateState::Available {
+        current: "0.1.5".into(),
+        version: cand.version.clone(),
+        notes: cand.notes.clone(),
+        pub_date: None,
+        size: cand.size,
+        release_url: None,
+    };
+    let expected_rev = {
+        let mut g = mgr.inner.lock().await;
+        g.candidate = Some(cand.clone());
+        set_state(&mut g, avail.clone());
+        assert!(!should_skip_check_commit(g.state_rev, g.state_rev, &g.state));
+        g.state_rev
+    };
+
+    // A failing download directory creation leaves Available state intact.
+    let tmp = tempfile::tempdir().unwrap();
+    let file_blocker = tmp.path().join("not_a_dir");
+    std::fs::write(&file_blocker, b"x").unwrap();
+    let err = ensure_download_dir(&file_blocker.join("updates"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "update_failed");
+    assert_eq!(mgr.snapshot().await, avail);
+
+    // Concurrent transition increments state_rev so stale checks cannot overwrite.
+    {
+        let mut g = mgr.inner.lock().await;
+        set_state(
+            &mut g,
+            UpdateState::Downloading {
+                current: "0.1.5".into(),
+                version: cand.version.clone(),
+                notes: cand.notes.clone(),
+                pub_date: None,
+                downloaded: 128,
+                total: cand.size,
+                release_url: None,
+            },
+        );
+        assert!(should_skip_check_commit(g.state_rev, expected_rev, &g.state));
+        assert!(should_skip_check_commit(g.state_rev, g.state_rev, &g.state));
+    }
+    let paused = mgr.pause_download().await;
+    assert!(matches!(paused, UpdateState::Paused { .. }));
+    {
+        let g = mgr.inner.lock().await;
+        assert!(g.state_rev > expected_rev + 1);
+        assert!(should_skip_check_commit(g.state_rev, expected_rev, &g.state));
+    }
+}
+
+#[tokio::test]
+async fn part_meta_validates_sha256_and_cleans_up_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let part = tmp.path().join("fesen_9.9.9_windows-x64-setup.exe.part");
+    let meta_path = part_meta_path(&part);
+    tokio::fs::write(&part, b"partial").await.unwrap();
+    let meta = PartMeta {
+        version: "9.9.9".into(),
+        sha256: "b".repeat(64),
+        etag: Some("\"etag-1\"".into()),
+        total: Some(1024),
+    };
+    write_part_meta(&part, &meta).await.unwrap();
+    assert!(meta_path.exists());
+
+    let loaded = read_part_meta(&part).await.unwrap();
+    assert_eq!(loaded, meta);
+    assert!(part_matches_candidate(Some(&loaded), &"b".repeat(64)));
+    assert!(!part_matches_candidate(Some(&loaded), &"c".repeat(64)));
+    assert!(!part_matches_candidate(None, &"b".repeat(64)));
+
+    remove_part_files(&part).await;
+    assert!(!part.exists());
+    assert!(!meta_path.exists());
 }
 
 #[ignore = "requires live HTTPS access to github.com / api.github.com"]

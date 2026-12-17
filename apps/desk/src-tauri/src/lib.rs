@@ -6,6 +6,13 @@ use std::time::Duration;
 #[cfg(any(windows, target_os = "macos"))]
 use tauri::Manager;
 
+#[allow(dead_code)]
+mod kit {
+    pub mod lifecycle;
+    pub mod updater;
+    pub mod window;
+}
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(windows, target_os = "macos"))]
@@ -14,6 +21,8 @@ mod autostart;
 mod macos;
 mod site;
 mod update;
+#[cfg(any(windows, target_os = "macos"))]
+mod window;
 #[cfg(windows)]
 mod windows;
 
@@ -196,11 +205,41 @@ async fn android_move_to_back(window: tauri::Webview, app: tauri::AppHandle) -> 
 #[cfg(target_os = "android")]
 async fn call(app: &tauri::AppHandle, request: Value, launch: bool) -> Result<Value, String> {
     let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        tauri_plugin_fesen::request(&app, request, launch)
-    })
-    .await
-    .map_err(|_| "not_connected".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || tauri_plugin_fesen::request(&app, request, launch))
+        .await
+        .map_err(|_| "not_connected".to_owned())?
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[tauri::command]
+fn reset_window_bounds(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    if let Some(geometry) = window.try_state::<window::WindowGeometry>() {
+        geometry.reset(&window);
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[tauri::command]
+fn set_header_style(window: tauri::WebviewWindow, style: String) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    let compact = style.trim().eq_ignore_ascii_case("compact");
+    let normalized = if compact { "compact" } else { "standard" }.to_owned();
+    #[cfg(target_os = "macos")]
+    {
+        let app = window.app_handle().clone();
+        let _ = app.run_on_main_thread(move || {
+            macos::set_compact_header(&window, compact);
+        });
+    }
+    #[cfg(windows)]
+    let _ = (window, compact);
+    Ok(normalized)
 }
 
 #[cfg(windows)]
@@ -307,7 +346,9 @@ pub fn run() {
         open_release_url,
         open_extension_settings,
         menu_bar_setting,
-        auto_start_setting
+        auto_start_setting,
+        reset_window_bounds,
+        set_header_style
     ]);
     #[cfg(target_os = "android")]
     let app = app.invoke_handler(tauri::generate_handler![
@@ -340,7 +381,9 @@ pub fn run() {
         install_update,
         open_release_url,
         sync_snap_button,
-        auto_start_setting
+        auto_start_setting,
+        reset_window_bounds,
+        set_header_style
     ]);
     #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
     let app = app.invoke_handler(tauri::generate_handler![
@@ -365,6 +408,15 @@ pub fn run() {
         #[cfg(any(windows, target_os = "macos"))]
         {
             autostart::init_default(app.handle());
+            let geometry = window::WindowGeometry::load(app.handle());
+            if let Some(window) = app.get_webview_window("main") {
+                geometry.restore_window(&window);
+                #[cfg(target_os = "macos")]
+                macos::configure_window(&window);
+                #[cfg(windows)]
+                windows::configure_webview(&window);
+            }
+            app.manage(geometry);
             #[cfg(target_os = "macos")]
             {
                 if macos::menu_bar_setting(None).unwrap_or(true) {
@@ -372,13 +424,6 @@ pub fn run() {
                 } else {
                     macos::close_tray();
                 }
-                if let Some(window) = app.get_webview_window("main") {
-                    macos::configure_window(&window);
-                }
-            }
-            #[cfg(windows)]
-            if let Some(window) = app.get_webview_window("main") {
-                windows::configure_webview(&window);
             }
             let autostart_launch = std::env::args_os().any(|a| a == "--autostart");
             if !autostart_launch {
@@ -415,7 +460,8 @@ pub fn run() {
                         return;
                     };
                     let signed_in = data.get("member").is_some_and(|v| v.is_string());
-                    let auto_connect = data.get("auto_connect").and_then(Value::as_bool) != Some(false);
+                    let auto_connect =
+                        data.get("auto_connect").and_then(Value::as_bool) != Some(false);
                     if !signed_in || !auto_connect {
                         #[cfg(target_os = "macos")]
                         if !auto_connect && macos::menu_bar_setting(None).unwrap_or(true) {
@@ -476,29 +522,69 @@ pub fn run() {
         if window.label() != "main" {
             return;
         }
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-            let handle = window.app_handle().clone();
-            #[cfg(target_os = "macos")]
-            let keep_menu = macos::menu_bar_setting(None).unwrap_or(true);
-            tauri::async_runtime::spawn(async move {
+        match event {
+            tauri::WindowEvent::Resized(size) => {
                 #[cfg(target_os = "macos")]
-                let op = if keep_menu { "detach" } else { "quit" };
-                #[cfg(not(target_os = "macos"))]
-                let op = "detach";
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    call(&handle, json!({"op": op}), false),
-                )
-                .await;
-                #[cfg(target_os = "macos")]
-                if keep_menu {
-                    macos::tray();
-                } else {
-                    macos::close_tray();
+                if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                    macos::configure_window(&wv);
                 }
-                handle.exit(0);
-            });
+                if window.is_visible().unwrap_or(false)
+                    && !window.is_minimized().unwrap_or(false)
+                    && !window.is_fullscreen().unwrap_or(false)
+                    && let Some(geometry) = window.try_state::<window::WindowGeometry>()
+                {
+                    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    let logical = size.to_logical::<u32>(scale);
+                    let maximized = window.is_maximized().unwrap_or(false);
+                    geometry.record_size(logical.width, logical.height, maximized);
+                }
+            }
+            tauri::WindowEvent::Moved(pos) => {
+                if window.is_visible().unwrap_or(false)
+                    && !window.is_minimized().unwrap_or(false)
+                    && !window.is_fullscreen().unwrap_or(false)
+                    && !window.is_maximized().unwrap_or(false)
+                    && let Some(geometry) = window.try_state::<window::WindowGeometry>()
+                {
+                    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    let logical = pos.to_logical::<i32>(scale);
+                    geometry.record_position(logical.x, logical.y);
+                }
+            }
+            tauri::WindowEvent::Focused(_) => {
+                #[cfg(target_os = "macos")]
+                if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                    macos::configure_window(&wv);
+                }
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if let Some(geometry) = window.try_state::<window::WindowGeometry>() {
+                    geometry.save();
+                }
+                api.prevent_close();
+                let handle = window.app_handle().clone();
+                #[cfg(target_os = "macos")]
+                let keep_menu = macos::menu_bar_setting(None).unwrap_or(true);
+                tauri::async_runtime::spawn(async move {
+                    #[cfg(target_os = "macos")]
+                    let op = if keep_menu { "detach" } else { "quit" };
+                    #[cfg(not(target_os = "macos"))]
+                    let op = "detach";
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        call(&handle, json!({"op": op}), false),
+                    )
+                    .await;
+                    #[cfg(target_os = "macos")]
+                    if keep_menu {
+                        macos::tray();
+                    } else {
+                        macos::close_tray();
+                    }
+                    handle.exit(0);
+                });
+            }
+            _ => {}
         }
     });
     app.run(tauri::generate_context!())
@@ -515,10 +601,17 @@ mod tests {
         let win: Value = serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
         let base_win = &base["app"]["windows"][0];
         let win_win = &win["app"]["windows"][0];
-        for key in ["label", "width", "height", "minWidth", "minHeight", "center"] {
+        for key in [
+            "label",
+            "width",
+            "height",
+            "minWidth",
+            "minHeight",
+            "center",
+        ] {
             assert_eq!(base_win[key], win_win[key], "mismatch on {key}");
         }
         assert_eq!(win_win["decorations"], false);
-        assert_eq!(win_win["shadow"], true);
+        assert!(win_win.get("shadow").is_none());
     }
 }

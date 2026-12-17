@@ -299,6 +299,10 @@ pub fn configure_webview(window: &WebviewWindow) {
         if let Ok(core) = controller.CoreWebView2()
             && let Ok(settings) = core.Settings()
         {
+            #[cfg(not(debug_assertions))]
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+            let _ = settings.SetIsZoomControlEnabled(false);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(false);
             if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
                 let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
             }

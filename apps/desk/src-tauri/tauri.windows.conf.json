@@ -9,8 +9,7 @@
       "minHeight": 540,
       "center": true,
       "visible": false,
-      "decorations": false,
-      "shadow": true
+      "decorations": false
     }]
   },
   "bundle": {

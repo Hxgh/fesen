@@ -8,9 +8,9 @@
   max-width: calc(100% - 32px);
   padding: 8px 14px;
   border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--on-action) 16%, transparent);
   color: var(--on-action);
   background: var(--action);
-  box-shadow: var(--shadow-toast);
   font-size: var(--fs-sm);
   font-weight: 520;
   overflow-wrap: anywhere;
@@ -82,7 +82,7 @@
   flex: none;
 }
 .probe-badge.is-idle { color: var(--faint); }
-.probe-badge.is-pending { color: var(--accent-ink); cursor: default; opacity: 0.92; }
+.probe-badge.is-pending { color: var(--ink); cursor: default; opacity: 0.92; }
 .probe-badge.is-ok { color: var(--muted); }
 .probe-badge.is-ok.good { color: var(--good-ink); }
 .probe-spinner { animation: fesen-spin 0.8s linear infinite; }
@@ -126,55 +126,3 @@
 .port-row-wrap .probe-note { padding: 0 var(--pad-card-x) 6px; margin-top: 0; }
 .host-card.collapsible > .host-ports .port-row-wrap .probe-note,
 .host-sub-ports .port-row-wrap .probe-note { padding-left: var(--sub-indent); }
-
-/* Crisp 2-layer toggle switch */
-.switch {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  height: var(--btn-md);
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  cursor: pointer;
-}
-.switch[data-offline="true"] { opacity: 0.48; }
-.switch[data-offline="true"]:hover { opacity: 0.72; }
-.switch-fraction {
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
-  font-size: var(--fs-xs);
-  color: var(--faint);
-}
-.switch-track {
-  position: relative;
-  width: var(--sw-w);
-  height: var(--sw-h);
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: var(--track);
-  flex: none;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
-}
-.switch-track::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: var(--sw-thumb);
-  height: var(--sw-thumb);
-  border-radius: 50%;
-  background: var(--thumb-off);
-  box-shadow: var(--shadow-xs);
-  transition: transform var(--dur-mid) var(--ease), background var(--dur-fast) var(--ease);
-}
-.switch[aria-checked="true"] .switch-track { background: var(--good); border-color: var(--good); }
-.switch[aria-checked="true"] .switch-track::after { background: var(--thumb-on); transform: translateX(calc(var(--sw-w) - var(--sw-thumb) - 6px)); }
-.switch[data-partial="true"] .switch-track {
-  background: color-mix(in srgb, var(--good) 46%, var(--track));
-  border-color: color-mix(in srgb, var(--good) 60%, var(--line-strong));
-}
-.switch[data-partial="true"] .switch-track::after { background: var(--thumb-on); transform: translateX(calc((var(--sw-w) - var(--sw-thumb) - 6px) / 2)); }

@@ -30,6 +30,9 @@ const paths = {
   activity: "M3.5 12h3.5l2.5-6.5 4.5 13 3-6.5h3.5",
   gauge: "M6.3 17.7a8 8 0 1 1 11.4 0M12 13.2l3.4-4",
   trash: "M4.5 6.5h15M9.5 4h5M7.5 6.5v12a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1v-12M10 10.5v5m4-5v5",
+  window: "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm10 0v4m4-4v4M2 8h20",
+  info: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 14v-4m0-4h.01",
+  user: "M19 20.5v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M16 7.5a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
 };
 
 const osPaths = {
@@ -224,233 +227,57 @@ export function createIconButton(opts) {
   return btn;
 }
 
-const TRIGRAM_PATHS = [
-  [0b001, 0b101],
-  [0b010, 0b110],
-  [0b001, 0b011, 0b111, 0b110],
-  [0b010, 0b011, 0b111, 0b101],
-  [0b001, 0b011, 0b010, 0b110],
-  [0b010, 0b110, 0b111, 0b101],
+const GEN_BARS = [
+  [6, 8, 52, 8],
+  [6, 28, 21, 8],
+  [37, 28, 21, 8],
+  [6, 48, 21, 8],
+  [37, 48, 21, 8],
 ];
 
-const YAO_ROWS = [
-  { cls: "yao-top", bit: 4, y: 8 },
-  { cls: "yao-mid", bit: 2, y: 28 },
-  { cls: "yao-bot", bit: 1, y: 48 },
-];
-
-function buildTrigramSvg(mask, state) {
+/**
+ * Pure Gen (☶) geometric brand mark.
+ * @param {"idle" | "connecting" | "ready" | "active"} [state]
+ */
+export function brandMark(state = "active") {
   const svg = document.createElementNS(NS, "svg");
   svg.setAttribute("viewBox", "0 0 64 64");
   svg.setAttribute("fill", "currentColor");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("class", "brand-mark");
-  svg.setAttribute("data-state", state);
-  svg.setAttribute("data-mask", String(mask));
-
-  const groups = [];
-  for (const row of YAO_ROWS) {
-    const g = document.createElementNS(NS, "g");
-    g.setAttribute("class", row.cls);
-    g.setAttribute("data-yang", (mask & row.bit) ? "1" : "0");
-    g.setAttribute("data-hot", "0");
-    for (const [x, cls] of [["6", "yao-l"], ["32", "yao-r"]]) {
-      const rect = document.createElementNS(NS, "rect");
-      rect.setAttribute("x", x);
-      rect.setAttribute("y", String(row.y));
-      rect.setAttribute("width", "26");
-      rect.setAttribute("height", "8");
-      rect.setAttribute("class", cls);
-      g.append(rect);
-    }
-    svg.append(g);
-    groups.push(g);
+  svg.setAttribute("data-state", state === "ready" ? "active" : state);
+  for (const [x, y, width, height] of GEN_BARS) {
+    const rect = document.createElementNS(NS, "rect");
+    rect.setAttribute("x", String(x));
+    rect.setAttribute("y", String(y));
+    rect.setAttribute("width", String(width));
+    rect.setAttribute("height", String(height));
+    svg.append(rect);
   }
-  return { svg, groups };
+  return svg;
 }
-
-function applyTrigramMask(svg, groups, mask, changedBit = 0) {
-  svg.setAttribute("data-mask", String(mask));
-  for (let i = 0; i < YAO_ROWS.length; i++) {
-    const g = groups[i];
-    if (!g) continue;
-    const bit = YAO_ROWS[i].bit;
-    g.setAttribute("data-yang", (mask & bit) ? "1" : "0");
-    g.setAttribute("data-hot", changedBit === 0 || (changedBit & bit) ? "1" : "0");
-  }
-}
-
-function shortestSingleYaoPath(from, to) {
-  const steps = [];
-  let cur = from;
-  const order = Math.random() < 0.5 ? [4, 1, 2] : [4, 2, 1];
-  for (const bit of order) {
-    if ((cur & bit) !== (to & bit)) {
-      cur ^= bit;
-      steps.push(cur);
-    }
-  }
-  return steps;
-}
-
-const reducedMotionQuery = typeof window !== "undefined"
-  ? window.matchMedia?.("(prefers-reduced-motion: reduce)")
-  : null;
 
 /**
- * Reusable Bagua state-machine brand mark component.
- * Uses organic 2-stroke ink fusion (left & right strokes extend/retract toward center)
- * + active-yao ink breath + calligraphic variable cadence.
- * - idle: Kun ☷ (0b000, Death Gate / disconnected)
- * - connecting: orderly single-yao transitions with organic rhythm
- * - active: Gen ☶ (0b100, Life Gate / connected)
+ * Brand mark state controller (idle dimmed / connecting pulse / active solid).
  * @param {"idle" | "connecting" | "active"} [initialState]
  */
 export function createTrigram(initialState = "idle") {
-  const initialMask = initialState === "active" ? 0b100 : initialState === "connecting" ? 0b001 : 0b000;
-  const { svg: el, groups } = buildTrigramSvg(initialMask, initialState);
+  const el = brandMark(initialState);
   let state = initialState;
-  let mask = initialMask;
-  let prevMask = -1;
-  let timer = 0;
-  let queue = [];
-  let lastPathIdx = -1;
-  let stepIndex = 0;
-
-  const reducedMotion = () => !!reducedMotionQuery?.matches;
-
-  function clearTimer() {
-    if (timer) {
-      window.clearTimeout(timer);
-      timer = 0;
-    }
-  }
-
-  function setMask(next, highlightChanged = false) {
-    const diff = highlightChanged ? (mask ^ next) : 0;
-    prevMask = mask;
-    mask = next;
-    applyTrigramMask(el, groups, mask, diff);
-  }
-
-  function nextWalkMask() {
-    const candidates = [1, 2, 4]
-      .map(bit => mask ^ bit)
-      .filter(m => m !== 0b100 && m !== 0b000 && m !== prevMask);
-    if (!candidates.length) {
-      return [1, 2, 4].map(bit => mask ^ bit).find(m => m !== 0b100) ?? 0b010;
-    }
-    return candidates[Math.floor(Math.random() * candidates.length)];
-  }
-
-  // Calligraphic variable rhythm (no robotic metronome).
-  function nextDelay() {
-    const base = [240, 320, 210, 360, 260][stepIndex % 5];
-    stepIndex += 1;
-    return base + Math.round((Math.random() - 0.5) * 70);
-  }
-
-  function stepConnecting() {
-    if (state !== "connecting") return;
-    const next = queue.length ? queue.shift() : nextWalkMask();
-    setMask(next, true);
-    timer = window.setTimeout(stepConnecting, nextDelay());
-  }
-
-  function stepClosing() {
-    if (state !== "active") return;
-    if (!queue.length) {
-      setMask(0b100, false);
-      el.setAttribute("data-state", "active");
-      return;
-    }
-    const next = queue.shift();
-    const isFinal = queue.length === 0;
-    setMask(next, !isFinal);
-    if (isFinal) {
-      el.setAttribute("data-state", "active");
-    } else {
-      timer = window.setTimeout(stepClosing, queue.length === 1 ? 230 : 170);
-    }
-  }
-
-  function pickPath() {
-    let idx = Math.floor(Math.random() * TRIGRAM_PATHS.length);
-    if (idx === lastPathIdx) idx = (idx + 1) % TRIGRAM_PATHS.length;
-    lastPathIdx = idx;
-    return [...TRIGRAM_PATHS[idx]];
-  }
 
   /**
    * @param {"idle" | "connecting" | "active"} nextState
-   * @param {boolean} [instant]
+   * @param {boolean} [_instant]
    */
-  function setState(nextState, instant = false) {
-    if (nextState === state && (!instant || mask === (nextState === "active" ? 0b100 : 0b000))) {
-      return;
-    }
-    const prior = state;
+  function setState(nextState, _instant = false) {
+    if (nextState === state) return;
     state = nextState;
-    clearTimer();
-
-    if (instant || reducedMotion()) {
-      el.setAttribute("data-state", nextState);
-      setMask(nextState === "active" ? 0b100 : nextState === "connecting" ? 0b010 : 0b000, false);
-      return;
-    }
-
-    if (nextState === "idle") {
-      el.setAttribute("data-state", "idle");
-      setMask(0b000, false);
-      return;
-    }
-
-    if (nextState === "connecting") {
-      stepIndex = 0;
-      el.setAttribute("data-state", "connecting");
-      const path = pickPath();
-      if (mask !== 0b000) {
-        const prefix = shortestSingleYaoPath(mask, path[0]).filter(m => m !== 0b100);
-        queue = [...prefix, ...path.slice(prefix.length ? 1 : 0)];
-      } else {
-        queue = path;
-      }
-      timer = window.setTimeout(stepConnecting, 60);
-      return;
-    }
-
-    // nextState === "active": resolve cleanly into Life Gate ☶ (0b100).
-    if (prior === "idle") {
-      const quick = Math.random() < 0.5 ? [0b001, 0b101, 0b100] : [0b010, 0b110, 0b100];
-      el.setAttribute("data-state", "connecting");
-      queue = quick;
-      timer = window.setTimeout(stepClosing, 50);
-      return;
-    }
-
-    const closing = shortestSingleYaoPath(mask, 0b100);
-    if (!closing.length) {
-      el.setAttribute("data-state", "active");
-      setMask(0b100, false);
-      return;
-    }
-    el.setAttribute("data-state", "connecting");
-    queue = closing;
-    timer = window.setTimeout(stepClosing, 140);
+    el.setAttribute("data-state", nextState);
   }
 
   return {
     el,
     setState,
-    destroy: clearTimer,
+    destroy() {},
   };
-}
-
-/**
- * Static Pure Gen (☶) or Kun (☷) trigram mark helper.
- * @param {"idle" | "connecting" | "ready" | "active"} [state]
- */
-export function brandMark(state = "active") {
-  const mask = state === "idle" ? 0b000 : 0b100;
-  return buildTrigramSvg(mask, state === "ready" ? "active" : state).svg;
 }

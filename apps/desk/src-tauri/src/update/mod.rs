@@ -6,7 +6,7 @@ mod tests;
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use semver::Version;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -31,8 +31,8 @@ pub(super) const PRIMARY_MANIFEST_URL: &str =
 pub(super) const FALLBACK_API_URL: &str = "https://api.github.com/repos/Hxgh/fesen/releases/latest";
 pub(super) const FALLBACK_WEB_URL: &str = "https://github.com/Hxgh/fesen/releases/latest";
 pub(super) const FALLBACK_DOWNLOAD_BASE: &str = "https://github.com/Hxgh/fesen/releases/download";
-pub(super) const MAX_MANIFEST_BYTES: usize = 512 * 1024;
-pub(super) const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -182,8 +182,68 @@ enum StopMode {
     Cancel,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct PartMeta {
+    version: String,
+    sha256: String,
+    etag: Option<String>,
+    total: Option<u64>,
+}
+
+fn part_meta_path(part_path: &Path) -> PathBuf {
+    let mut name = part_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".json");
+    part_path.with_file_name(name)
+}
+
+async fn read_part_meta(part_path: &Path) -> Option<PartMeta> {
+    let raw = tokio::fs::read(part_meta_path(part_path)).await.ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+async fn write_part_meta(part_path: &Path, meta: &PartMeta) -> Result<(), String> {
+    let path = part_meta_path(part_path);
+    let bytes = serde_json::to_vec(meta).map_err(|_| "internal".to_owned())?;
+    let tmp = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp, &bytes)
+        .await
+        .map_err(|_| "update_failed".to_owned())?;
+    tokio::fs::rename(&tmp, &path)
+        .await
+        .map_err(|_| "update_failed".to_owned())
+}
+
+async fn remove_part_files(part_path: &Path) {
+    let _ = tokio::fs::remove_file(part_path).await;
+    let _ = tokio::fs::remove_file(part_meta_path(part_path)).await;
+}
+
+fn part_matches_candidate(meta: Option<&PartMeta>, candidate_sha256: &str) -> bool {
+    meta.is_some_and(|m| m.sha256 == candidate_sha256)
+}
+
+fn is_protected_state(state: &UpdateState) -> bool {
+    matches!(
+        state,
+        UpdateState::Downloading { .. }
+            | UpdateState::Paused { .. }
+            | UpdateState::Ready { .. }
+            | UpdateState::Installing { .. }
+    )
+}
+
+fn should_skip_check_commit(current_rev: u64, expected_rev: u64, state: &UpdateState) -> bool {
+    current_rev != expected_rev || is_protected_state(state)
+}
+
+fn set_state(guard: &mut Inner, next: UpdateState) {
+    guard.state_rev = guard.state_rev.wrapping_add(1);
+    guard.state = next;
+}
+
 struct Inner {
     state: UpdateState,
+    state_rev: u64,
     candidate: Option<Candidate>,
     cached: Option<CachedArtifact>,
     cancel_tx: Option<watch::Sender<bool>>,
@@ -202,6 +262,7 @@ impl ManagerState {
         Self {
             inner: Mutex::new(Inner {
                 state: UpdateState::Idle,
+                state_rev: 0,
                 candidate: None,
                 cached: None,
                 cancel_tx: None,
@@ -233,15 +294,18 @@ impl ManagerState {
                 release_url,
             } = guard.state.clone()
             {
-                guard.state = UpdateState::Paused {
-                    current,
-                    version,
-                    notes,
-                    pub_date,
-                    downloaded,
-                    total,
-                    release_url,
-                };
+                set_state(
+                    &mut guard,
+                    UpdateState::Paused {
+                        current,
+                        version,
+                        notes,
+                        pub_date,
+                        downloaded,
+                        total,
+                        release_url,
+                    },
+                );
             }
         }
         guard.state.clone()
@@ -261,7 +325,7 @@ impl ManagerState {
                 UpdateState::Downloading { .. } | UpdateState::Paused { .. }
             ) && let Some(ref cand) = c
             {
-                guard.state = available_state(cand);
+                set_state(&mut guard, available_state(cand));
             }
             (c, was_downloading)
         };
@@ -273,7 +337,7 @@ impl ManagerState {
             if !matches!(guard.state, UpdateState::Downloading { .. }) {
                 drop(guard);
                 let part = dir.join(format!("{}.part", cand.asset_name));
-                let _ = tokio::fs::remove_file(&part).await;
+                remove_part_files(&part).await;
             }
         }
         self.inner.lock().await.state.clone()
@@ -376,7 +440,11 @@ pub async fn cleanup_stale_updates<R: tauri::Runtime>(app: AppHandle<R>) {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.ends_with(".part") || name.starts_with(".stage-") {
+        if name.ends_with(".part")
+            || name.ends_with(".part.json")
+            || name.ends_with(".part.json.tmp")
+            || name.starts_with(".stage-")
+        {
             if path.is_dir() {
                 let _ = tokio::fs::remove_dir_all(&path).await;
             } else {
@@ -413,7 +481,7 @@ async fn check_with_endpoints<R: tauri::Runtime>(
     endpoints: &EndpointConfig,
     silent: bool,
 ) -> UpdateState {
-    {
+    let expected_rev = {
         let mut guard = mgr.inner.lock().await;
         match &guard.state {
             UpdateState::Checking
@@ -424,21 +492,16 @@ async fn check_with_endpoints<R: tauri::Runtime>(
             _ => {}
         }
         if !silent {
-            guard.state = UpdateState::Checking;
+            set_state(&mut guard, UpdateState::Checking);
             emit_state(app, &guard.state);
         }
-    }
+        guard.state_rev
+    };
 
     let _op = mgr.op_lock.lock().await;
     {
         let guard = mgr.inner.lock().await;
-        if matches!(
-            guard.state,
-            UpdateState::Downloading { .. }
-                | UpdateState::Paused { .. }
-                | UpdateState::Ready { .. }
-                | UpdateState::Installing { .. }
-        ) {
+        if should_skip_check_commit(guard.state_rev, expected_rev, &guard.state) {
             return guard.state.clone();
         }
     }
@@ -448,7 +511,7 @@ async fn check_with_endpoints<R: tauri::Runtime>(
     let current = match current_version() {
         Ok(v) => v,
         Err(msg) => {
-            return set_check_error(app, mgr, silent, msg).await;
+            return set_check_error(app, mgr, expected_rev, silent, msg).await;
         }
     };
     if matches!(kind, PlatformKind::Unsupported) {
@@ -457,14 +520,17 @@ async fn check_with_endpoints<R: tauri::Runtime>(
             checked_at: now_unix_secs(),
         };
         let mut guard = mgr.inner.lock().await;
-        guard.state = state.clone();
+        if should_skip_check_commit(guard.state_rev, expected_rev, &guard.state) {
+            return guard.state.clone();
+        }
+        set_state(&mut guard, state.clone());
         emit_state(app, &state);
         return state;
     }
 
     let client = match build_http_client(endpoints) {
         Ok(c) => c,
-        Err(msg) => return set_check_error(app, mgr, silent, msg).await,
+        Err(msg) => return set_check_error(app, mgr, expected_rev, silent, msg).await,
     };
 
     let candidate = match resolve_candidate(
@@ -484,15 +550,18 @@ async fn check_with_endpoints<R: tauri::Runtime>(
                 checked_at: now_unix_secs(),
             };
             let mut guard = mgr.inner.lock().await;
+            if should_skip_check_commit(guard.state_rev, expected_rev, &guard.state) {
+                return guard.state.clone();
+            }
             guard.candidate = None;
             guard.cached = None;
-            guard.state = state.clone();
+            set_state(&mut guard, state.clone());
             if !silent {
                 emit_state(app, &state);
             }
             return state;
         }
-        Err(msg) => return set_check_error(app, mgr, silent, msg).await,
+        Err(msg) => return set_check_error(app, mgr, expected_rev, silent, msg).await,
     };
 
     if let Ok(dir) = updates_dir(app) {
@@ -502,13 +571,16 @@ async fn check_with_endpoints<R: tauri::Runtime>(
         {
             let ready = ready_state(&candidate, actual_size);
             let mut guard = mgr.inner.lock().await;
+            if should_skip_check_commit(guard.state_rev, expected_rev, &guard.state) {
+                return guard.state.clone();
+            }
             guard.candidate = Some(candidate.clone());
             guard.cached = Some(CachedArtifact {
                 candidate,
                 path: cached_path,
                 size: actual_size,
             });
-            guard.state = ready.clone();
+            set_state(&mut guard, ready.clone());
             emit_state(app, &ready);
             return ready;
         }
@@ -516,9 +588,12 @@ async fn check_with_endpoints<R: tauri::Runtime>(
 
     let avail = available_state(&candidate);
     let mut guard = mgr.inner.lock().await;
+    if should_skip_check_commit(guard.state_rev, expected_rev, &guard.state) {
+        return guard.state.clone();
+    }
     guard.candidate = Some(candidate);
     guard.cached = None;
-    guard.state = avail.clone();
+    set_state(&mut guard, avail.clone());
     emit_state(app, &avail);
     avail
 }
@@ -526,13 +601,17 @@ async fn check_with_endpoints<R: tauri::Runtime>(
 async fn set_check_error<R: tauri::Runtime>(
     app: &AppHandle<R>,
     mgr: &ManagerState,
+    expected_rev: u64,
     silent: bool,
     message: String,
 ) -> UpdateState {
     let mut guard = mgr.inner.lock().await;
+    if should_skip_check_commit(guard.state_rev, expected_rev, &guard.state) {
+        return guard.state.clone();
+    }
     if silent {
         if matches!(guard.state, UpdateState::Checking) {
-            guard.state = UpdateState::Idle;
+            set_state(&mut guard, UpdateState::Idle);
         }
         return guard.state.clone();
     }
@@ -546,7 +625,7 @@ async fn set_check_error<R: tauri::Runtime>(
         size: None,
         release_url: None,
     };
-    guard.state = state.clone();
+    set_state(&mut guard, state.clone());
     emit_state(app, &state);
     state
 }
@@ -577,6 +656,12 @@ pub async fn download_update<R: tauri::Runtime>(
     download_with_endpoints(app, mgr, EndpointConfig::default()).await
 }
 
+async fn ensure_download_dir(dir: &Path) -> Result<(), String> {
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|_| "update_failed".to_owned())
+}
+
 async fn download_with_endpoints<R: tauri::Runtime>(
     app: AppHandle<R>,
     mgr: Arc<ManagerState>,
@@ -594,7 +679,36 @@ async fn download_with_endpoints<R: tauri::Runtime>(
         }
     }
     let _op = mgr.op_lock.lock().await;
-    let dir = updates_dir(&app).ok();
+    let pre_candidate = {
+        let guard = mgr.inner.lock().await;
+        if matches!(
+            guard.state,
+            UpdateState::Downloading { .. }
+                | UpdateState::Ready { .. }
+                | UpdateState::Installing { .. }
+        ) {
+            return Ok(guard.state.clone());
+        }
+        let Some(c) = guard.candidate.clone() else {
+            return Err("update_not_ready".to_owned());
+        };
+        c
+    };
+
+    let dir = updates_dir(&app).map_err(|_| "internal".to_owned())?;
+    ensure_download_dir(&dir).await?;
+
+    let part_path = dir.join(format!("{}.part", pre_candidate.asset_name));
+    let part_meta = read_part_meta(&part_path).await;
+    let valid_part_len = if part_matches_candidate(part_meta.as_ref(), &pre_candidate.sha256) {
+        tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
     let (candidate, rx, my_gen) = {
         let mut guard = mgr.inner.lock().await;
         match &guard.state {
@@ -610,42 +724,34 @@ async fn download_with_endpoints<R: tauri::Runtime>(
         };
         let initial_downloaded = match &guard.state {
             UpdateState::Paused { downloaded, .. } => *downloaded,
-            _ => dir
-                .as_ref()
-                .and_then(|d| std::fs::metadata(d.join(format!("{}.part", c.asset_name))).ok())
-                .map(|m| m.len())
-                .unwrap_or(0),
+            _ => valid_part_len,
         };
         guard.download_gen = guard.download_gen.wrapping_add(1);
         let my_gen = guard.download_gen;
         let (tx, rx) = watch::channel(false);
         guard.cancel_tx = Some(tx);
         guard.stop_mode = None;
-        guard.state = UpdateState::Downloading {
-            current: current_version_str().to_owned(),
-            version: c.version.clone(),
-            notes: c.notes.clone(),
-            pub_date: c.pub_date.clone(),
-            downloaded: initial_downloaded,
-            total: c.size,
-            release_url: c.release_url.clone(),
-        };
+        set_state(
+            &mut guard,
+            UpdateState::Downloading {
+                current: current_version_str().to_owned(),
+                version: c.version.clone(),
+                notes: c.notes.clone(),
+                pub_date: c.pub_date.clone(),
+                downloaded: initial_downloaded,
+                total: c.size,
+                release_url: c.release_url.clone(),
+            },
+        );
         emit_state(&app, &guard.state);
         (c, rx, my_gen)
     };
-
-    let dir = match dir {
-        Some(d) => d,
-        None => return fail_download(&app, &mgr, &candidate, "internal".to_owned()).await,
-    };
-    if tokio::fs::create_dir_all(&dir).await.is_err() {
-        return fail_download(&app, &mgr, &candidate, "update_failed".to_owned()).await;
-    }
 
     let final_path = dir.join(&candidate.asset_name);
     if let Ok((hash, size)) = file_sha256(&final_path).await
         && hash == candidate.sha256
     {
+        remove_part_files(&part_path).await;
         let ready = ready_state(&candidate, size);
         let mut guard = mgr.inner.lock().await;
         guard.cancel_tx = None;
@@ -655,12 +761,10 @@ async fn download_with_endpoints<R: tauri::Runtime>(
             path: final_path,
             size,
         });
-        guard.state = ready.clone();
+        set_state(&mut guard, ready.clone());
         emit_state(&app, &ready);
         return Ok(ready);
     }
-
-    let part_path = dir.join(format!("{}.part", candidate.asset_name));
 
     let dl_url = match Url::parse(&candidate.download_url) {
         Ok(u) if is_allowed_url(&u, &endpoints) => u,
@@ -698,7 +802,7 @@ async fn download_with_endpoints<R: tauri::Runtime>(
                 path: final_path,
                 size,
             });
-            guard.state = ready.clone();
+            set_state(&mut guard, ready.clone());
             emit_state(&app, &ready);
             Ok(ready)
         }
@@ -724,26 +828,26 @@ async fn download_with_endpoints<R: tauri::Runtime>(
                         total: candidate.size,
                         release_url: candidate.release_url.clone(),
                     };
-                    guard.state = paused.clone();
+                    set_state(&mut guard, paused.clone());
                     emit_state(&app, &paused);
                     Ok(paused)
                 }
                 StopMode::Cancel => {
                     drop(guard);
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                    remove_part_files(&part_path).await;
                     let avail = available_state(&candidate);
                     let mut guard = mgr.inner.lock().await;
                     if guard.download_gen != my_gen {
                         return Ok(guard.state.clone());
                     }
-                    guard.state = avail.clone();
+                    set_state(&mut guard, avail.clone());
                     emit_state(&app, &avail);
                     Ok(avail)
                 }
             }
         }
         Err(code) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            remove_part_files(&part_path).await;
             fail_download(&app, &mgr, &candidate, code).await
         }
     }
@@ -760,18 +864,26 @@ async fn stream_verified_download<R: tauri::Runtime>(
     candidate: &Candidate,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<u64, String> {
+    let meta = read_part_meta(part_path).await;
     let mut existing = tokio::fs::metadata(part_path)
         .await
         .map(|m| m.len())
         .unwrap_or(0);
+    if existing > 0 && !part_matches_candidate(meta.as_ref(), &candidate.sha256) {
+        remove_part_files(part_path).await;
+        existing = 0;
+    }
     if existing >= MAX_PACKAGE_BYTES || candidate.size.is_some_and(|s| existing > s) {
-        let _ = tokio::fs::remove_file(part_path).await;
+        remove_part_files(part_path).await;
         existing = 0;
     }
 
     let mut req = client.get(url.clone());
     if existing > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+        if let Some(etag) = meta.as_ref().and_then(|m| m.etag.as_deref()) {
+            req = req.header(reqwest::header::IF_RANGE, etag);
+        }
     }
     let mut resp = tokio::select! {
         _ = cancel.changed() => return Err("cancelled".to_owned()),
@@ -791,9 +903,10 @@ async fn stream_verified_download<R: tauri::Runtime>(
             tokio::fs::rename(part_path, final_path)
                 .await
                 .map_err(|_| "update_failed".to_owned())?;
+            let _ = tokio::fs::remove_file(part_meta_path(part_path)).await;
             return Ok(size);
         }
-        let _ = tokio::fs::remove_file(part_path).await;
+        remove_part_files(part_path).await;
         existing = 0;
         resp = tokio::select! {
             _ = cancel.changed() => return Err("cancelled".to_owned()),
@@ -829,6 +942,20 @@ async fn stream_verified_download<R: tauri::Runtime>(
     {
         return Err("update_verify_failed".to_owned());
     }
+
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| can_append.then(|| meta.as_ref().and_then(|m| m.etag.clone())).flatten());
+    let new_meta = PartMeta {
+        version: candidate.version.clone(),
+        sha256: candidate.sha256.clone(),
+        etag,
+        total,
+    };
+    let _ = write_part_meta(part_path, &new_meta).await;
 
     let mut file = if can_append {
         tokio::fs::OpenOptions::new()
@@ -890,7 +1017,7 @@ async fn stream_verified_download<R: tauri::Runtime>(
                     let _ = file.flush().await;
                     return Err("cancelled".to_owned());
                 }
-                guard.state = snap.clone();
+                set_state(&mut guard, snap.clone());
             }
             emit_state(app, &snap);
         }
@@ -916,6 +1043,7 @@ async fn stream_verified_download<R: tauri::Runtime>(
     tokio::fs::rename(part_path, final_path)
         .await
         .map_err(|_| "update_failed".to_owned())?;
+    let _ = tokio::fs::remove_file(part_meta_path(part_path)).await;
     Ok(actual_size)
 }
 
@@ -937,7 +1065,7 @@ async fn fail_download<R: tauri::Runtime>(
     };
     let mut guard = mgr.inner.lock().await;
     guard.cancel_tx = None;
-    guard.state = err_state.clone();
+    set_state(&mut guard, err_state.clone());
     emit_state(app, &err_state);
     Err(message)
 }
@@ -949,16 +1077,24 @@ pub async fn install_update<R: tauri::Runtime>(
     let _op = mgr.op_lock.lock().await;
     let artifact = {
         let mut guard = mgr.inner.lock().await;
+        let can_install = matches!(&guard.state, UpdateState::Ready { .. })
+            || matches!(&guard.state, UpdateState::Error { stage, .. } if stage == "install");
+        if !can_install {
+            return Err("update_not_ready".to_owned());
+        }
         let Some(cached) = guard.cached.clone() else {
             return Err("update_not_ready".to_owned());
         };
-        guard.state = UpdateState::Installing {
-            current: current_version_str().to_owned(),
-            version: cached.candidate.version.clone(),
-            notes: cached.candidate.notes.clone(),
-            pub_date: cached.candidate.pub_date.clone(),
-            release_url: cached.candidate.release_url.clone(),
-        };
+        set_state(
+            &mut guard,
+            UpdateState::Installing {
+                current: current_version_str().to_owned(),
+                version: cached.candidate.version.clone(),
+                notes: cached.candidate.notes.clone(),
+                pub_date: cached.candidate.pub_date.clone(),
+                release_url: cached.candidate.release_url.clone(),
+            },
+        );
         emit_state(app, &guard.state);
         cached
     };
@@ -969,7 +1105,7 @@ pub async fn install_update<R: tauri::Runtime>(
     );
     if !verified {
         let _ = tokio::fs::remove_file(&artifact.path).await;
-        return fail_install(app, mgr, &artifact, "update_verify_failed".to_owned()).await;
+        return fail_install_recovery(app, mgr, &artifact, "update_verify_failed".to_owned()).await;
     }
 
     match platform_install(app, &artifact.path).await {
@@ -983,13 +1119,36 @@ pub async fn install_update<R: tauri::Runtime>(
             } else {
                 let ready = ready_state(&artifact.candidate, artifact.size);
                 let mut guard = mgr.inner.lock().await;
-                guard.state = ready.clone();
+                set_state(&mut guard, ready.clone());
                 emit_state(app, &ready);
             }
             Ok(())
         }
         Err(code) => fail_install(app, mgr, &artifact, code).await,
     }
+}
+
+async fn fail_install_recovery<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    mgr: &ManagerState,
+    artifact: &CachedArtifact,
+    message: String,
+) -> Result<(), String> {
+    let err_state = UpdateState::Error {
+        current: current_version_str().to_owned(),
+        stage: "download".to_owned(),
+        message: message.clone(),
+        version: Some(artifact.candidate.version.clone()),
+        notes: Some(artifact.candidate.notes.clone()),
+        pub_date: artifact.candidate.pub_date.clone(),
+        size: artifact.candidate.size.or(Some(artifact.size)),
+        release_url: artifact.candidate.release_url.clone(),
+    };
+    let mut guard = mgr.inner.lock().await;
+    guard.cached = None;
+    set_state(&mut guard, err_state.clone());
+    emit_state(app, &err_state);
+    Err(message)
 }
 
 async fn fail_install<R: tauri::Runtime>(
@@ -1012,7 +1171,7 @@ async fn fail_install<R: tauri::Runtime>(
     if message == "update_verify_failed" {
         guard.cached = None;
     }
-    guard.state = err_state.clone();
+    set_state(&mut guard, err_state.clone());
     emit_state(app, &err_state);
     Err(message)
 }

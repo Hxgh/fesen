@@ -10,38 +10,15 @@ import {
   pauseUpdateDownload,
   startUpdateDownload,
 } from "../app/updater";
+import { formatBytes, formatShortDate, getUpdatePercent, isActionableUpdateState } from "../kit/panel";
 import { desktop, state } from "../model/state";
 import type { UpdateState } from "../model/types";
 import { button, el, notify } from "../ui/dom";
 
 const updateDialog = document.querySelector<HTMLDialogElement>("#update-dialog")!;
 
-function isActionable(u: UpdateState): boolean {
-  return u.status === "available"
-    || u.status === "downloading"
-    || u.status === "paused"
-    || u.status === "ready"
-    || u.status === "installing"
-    || (u.status === "error" && u.stage !== "check");
-}
-
 const SVG_NS = "http://www.w3.org/2000/svg";
 const RING_CIRCUMFERENCE = 2 * Math.PI * 9.75; // ~61.261
-
-function formatBytes(bytes?: number | null, zeroLabel = ""): string {
-  if (bytes === undefined || bytes === null || !Number.isFinite(bytes) || bytes < 0) return "";
-  if (bytes === 0) return zeroLabel;
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatDate(iso?: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toISOString().slice(0, 10);
-}
 
 function appendInlineCode(parent: HTMLElement, text: string) {
   const parts = text.split(/(`[^`]+`)/g);
@@ -97,16 +74,10 @@ function renderReleaseNotes(raw?: string | null): HTMLElement {
   return box;
 }
 
-function currentPercent(u: UpdateState): number | null {
-  if (u.status !== "downloading" && u.status !== "paused") return null;
-  if (!u.total || u.total <= 0) return null;
-  return Math.min(100, Math.round((u.downloaded / u.total) * 100));
-}
-
 function progressSummary(u: UpdateState): string {
   if (u.status !== "downloading" && u.status !== "paused") return "";
-  const pct = currentPercent(u);
-  const done = formatBytes(u.downloaded, "0 B");
+  const pct = getUpdatePercent(u);
+  const done = formatBytes(u.downloaded) || "0 B";
   const total = formatBytes(u.total);
   if (pct !== null && total) return `${pct}% · ${done} / ${total}`;
   return done || t(u.status === "paused" ? "update_paused_title" : "update_downloading_title").replace("{ver}", u.version);
@@ -179,7 +150,7 @@ function updateDialogProgressInPlace(u: UpdateState): boolean {
   const fill = updateDialog.querySelector<HTMLElement>('[data-upd-fill="1"]');
   const text = updateDialog.querySelector<HTMLElement>('[data-upd-text="1"]');
   if (!fill || !text) return false;
-  const pct = currentPercent(u);
+  const pct = getUpdatePercent(u);
   if (pct !== null) {
     fill.classList.remove("indeterminate");
     fill.style.width = `${pct}%`;
@@ -244,15 +215,15 @@ function renderUpdateDialog(forceRebuild = false) {
         el("span", "confirm-addr", cur ? `v${cur} → v${ver}` : `v${ver}`),
         el("div", "update-card-badges", ...metaRight),
       ),
-      ...("pub_date" in u && u.pub_date && formatDate(u.pub_date)
-        ? [el("span", "confirm-name", formatDate(u.pub_date))]
+      ...("pub_date" in u && u.pub_date && formatShortDate(u.pub_date)
+        ? [el("span", "confirm-name", formatShortDate(u.pub_date))]
         : []),
     );
     body.append(card);
   }
 
   if (u.status === "downloading" || u.status === "paused") {
-    const pct = currentPercent(u);
+    const pct = getUpdatePercent(u);
     const barFill = el("div", "update-progress-fill");
     barFill.setAttribute("data-upd-fill", "1");
     if (pct !== null) barFill.style.width = `${pct}%`;
@@ -309,7 +280,7 @@ function renderUpdateDialog(forceRebuild = false) {
       button(t("update_cancel_download"), () => {
         void cancelUpdateDownload();
         updateDialog.close();
-      }, "button danger"),
+      }),
       button(t("update_pause_download"), () => void pauseUpdateDownload(), "button primary"),
     );
   } else if (u.status === "paused") {
@@ -317,7 +288,7 @@ function renderUpdateDialog(forceRebuild = false) {
       button(t("update_cancel_download"), () => {
         void cancelUpdateDownload();
         updateDialog.close();
-      }, "button danger"),
+      }),
       button(t("update_resume_download"), () => void startUpdateDownload(), "button primary"),
     );
   } else if (u.status === "ready") {
@@ -365,7 +336,7 @@ export function openUpdateDialog() {
 
 export function syncUpdateUi() {
   const u = state.update;
-  const visible = isActionable(u);
+  const visible = isActionableUpdateState(u);
   updateTrigger.hidden = !visible;
   if (!visible) {
     if (updateDialog.open && u.status === "up_to_date") updateDialog.close();
@@ -373,7 +344,7 @@ export function syncUpdateUi() {
   }
 
   const ver = "version" in u && u.version ? u.version : "";
-  const pct = currentPercent(u);
+  const pct = getUpdatePercent(u);
   const indeterminate = u.status === "downloading" && pct === null;
   let offset = RING_CIRCUMFERENCE;
   if (u.status === "ready" || u.status === "installing") {
@@ -391,7 +362,6 @@ export function syncUpdateUi() {
   updateTrigger.classList.toggle("is-ready", u.status === "ready");
   updateTrigger.classList.toggle("is-installing", u.status === "installing");
   updateTrigger.classList.toggle("is-error", u.status === "error");
-  updateTrigger.classList.toggle("accent", u.status !== "error" && u.status !== "paused");
 
   let ariaLabel = "";
   if (u.status === "available") {
@@ -482,6 +452,7 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): {
   }
 
   const control = button(btnText, onClick, btnCls);
+  control.dataset.settingFocus = "update-action";
   control.disabled = disabled;
   return { sub: statusText, badSub: u.status === "error", control };
 }

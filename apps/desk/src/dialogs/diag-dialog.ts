@@ -350,8 +350,8 @@ function renderTrafficChart(snap: TrafficSnapshot): HTMLElement {
     el(
       "div",
       "diag-hero-rates",
-      el("span", "diag-hero-rate is-tx mono", el("span", "diag-dot is-tx"), `↑ ${formatRate(snap.total_tx_bps)}`),
-      el("span", "diag-hero-rate is-rx mono", el("span", "diag-dot is-rx"), `↓ ${formatRate(snap.total_rx_bps)}`),
+      el("span", "diag-hero-rate mono", el("span", "diag-dot is-tx"), `↑ ${formatRate(snap.total_tx_bps)}`),
+      el("span", "diag-hero-rate mono", el("span", "diag-dot is-rx"), `↓ ${formatRate(snap.total_rx_bps)}`),
     ),
     metaRight,
   );

@@ -47,6 +47,33 @@
   justify-content: space-between;
   gap: 10px;
 }
+:root[data-header="compact"].os-macos { --dialog-top: 40px; }
+:root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar::before { left: 82px; }
+:root[data-header="compact"].os-macos .topbar-inner { min-height: 40px; }
+:root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 94px 24px; }
+:root[data-header="compact"].os-windows .topbar {
+  --win-btn-w: 38px;
+  --win-ctrl-gap: 10px;
+}
+:root[data-header="compact"].os-windows .topbar-inner { min-height: 40px; }
+:root[data-header="compact"].os-desktop .topbar .brand-badge { width: 20px; height: 20px; }
+:root[data-header="compact"].os-desktop .topbar .brand-mark { width: 18px; height: 18px; }
+:root[data-header="compact"].os-desktop .topbar .brand-word { font-size: var(--fs-md); }
+:root[data-header="compact"].os-desktop .topbar .toolbar { gap: 4px; }
+:root[data-header="compact"].os-desktop .topbar .icon-btn.lg { --btn-sz: 28px; --ico-sz: 15px; --btn-r: 6px; }
+:root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):not(.is-active):not([aria-expanded="true"]) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+:root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):not(.is-active):not([aria-expanded="true"]):hover:not(:disabled) {
+  background: var(--soft);
+  border-color: transparent;
+  color: var(--ink);
+}
+:root[data-header="compact"].os-desktop .update-trigger.is-available::after { top: 3px; right: 3px; width: 5.5px; height: 5.5px; }
+html.os-macos.is-fullscreen .topbar::before { display: none; }
+html.os-macos.is-fullscreen .topbar-inner { padding-inline: var(--gutter); }
 .win-controls {
   position: absolute;
   top: 0;
@@ -112,6 +139,7 @@
 @media (max-width: 640px) {
   :root { --gutter: 12px; }
   .os-macos .topbar-inner { padding-inline: 106px 12px; }
+  :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 94px 12px; }
   .os-windows .topbar-inner { padding-inline: 12px var(--win-ctrl-clear); }
 }
 @media (max-width: 480px) {
@@ -120,19 +148,24 @@
     --win-ctrl-gap: 10px;
   }
   .os-macos .topbar-inner { padding-inline: 104px 12px; }
+  :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 92px 12px; }
   .os-desktop .topbar .toolbar { gap: 4px; }
   .os-desktop .topbar .icon-btn.lg { --btn-sz: var(--btn-md); --ico-sz: var(--ico-md); }
 }
 @media (max-width: 390px) {
-  .os-windows .topbar {
+  .os-windows .topbar,
+  :root[data-header="compact"].os-windows .topbar {
     --win-btn-w: 32px;
     --win-ctrl-gap: 8px;
   }
   .os-macos .topbar::before { left: 91px; }
+  :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar::before { left: 79px; }
   .os-macos .topbar-inner { padding-inline: 100px 10px; }
+  :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 88px 10px; }
   .os-desktop .topbar-inner { gap: 6px; }
   .os-desktop .topbar .toolbar { gap: 3px; }
-  .os-desktop .topbar .icon-btn.lg { --btn-sz: var(--btn-sm); --ico-sz: var(--ico-sm); }
+  .os-desktop .topbar .icon-btn.lg,
+  :root[data-header="compact"].os-desktop .topbar .icon-btn.lg { --btn-sz: var(--btn-sm); --ico-sz: var(--ico-sm); }
 }
 body {
   padding-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
@@ -164,12 +197,13 @@ body {
 .update-trigger.is-available::after {
   content: "";
   position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 5px;
-  height: 5px;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: var(--accent);
+  border: 1.5px solid var(--bg);
+  background: var(--ink);
   pointer-events: none;
 }
 .update-trigger .icon.update-glyph {
@@ -187,7 +221,7 @@ body {
   opacity: 0;
 }
 .upd-ring-prog {
-  stroke: var(--accent);
+  stroke: var(--ink);
   opacity: 0;
   transition: stroke-dashoffset 180ms linear, opacity var(--dur-fast) var(--ease);
 }
@@ -199,7 +233,7 @@ body {
 .update-trigger.is-ready .upd-ring-prog,
 .update-trigger.is-installing .upd-ring-prog { opacity: 1; }
 .update-trigger.is-paused .upd-ring-prog { stroke: var(--warn); }
-.update-trigger.is-ready .upd-ring-prog { stroke: color-mix(in srgb, var(--accent) 72%, transparent); }
+.update-trigger.is-ready .upd-ring-prog { stroke: var(--ink); }
 .update-trigger.is-indeterminate .upd-ring-prog,
 .update-trigger.is-installing .upd-ring-prog {
   transform-origin: 12px 12px;
