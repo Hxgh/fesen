@@ -48,7 +48,7 @@ pub async fn join(State(app): State<App>, headers: HeaderMap) -> impl IntoRespon
             )
         };
     let host = &app.origin[url::Position::BeforeHost..url::Position::AfterPort];
-    let mark = r#"<svg class="brand-mark" data-state="active" viewBox="0 0 64 64" fill="currentColor" aria-hidden="true"><rect x="6" y="8" width="52" height="8"/><rect x="6" y="28" width="21" height="8"/><rect x="37" y="28" width="21" height="8"/><rect x="6" y="48" width="21" height="8"/><rect x="37" y="48" width="21" height="8"/></svg>"#;
+    let mark = r#"<svg class="brand-mark" data-state="active" viewBox="0 0 64 64" fill="currentColor" aria-hidden="true"><rect x="8" y="9" width="48" height="10"/><rect x="8" y="27" width="20" height="10"/><rect x="36" y="27" width="20" height="10"/><rect x="8" y="45" width="20" height="10"/><rect x="36" y="45" width="20" height="10"/></svg>"#;
     let mut res = (
         [
             (header::VARY, "Accept-Language"),

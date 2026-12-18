@@ -86,26 +86,26 @@ unsafe fn tray_icon_size(dpi_aware: bool) -> usize {
     }
 }
 
-// Integer-pixel Bagua geometry aligned to canonical 2:3 bar:gap rhythm across Windows DPI scales.
+// Integer-pixel Bagua geometry aligned to canonical 10:8:8 bar:vgap:hgap rhythm (48x46 on 64) across Windows DPI scales.
 fn tray_geometry(sz: usize) -> (usize, usize, usize, [usize; 3], usize) {
     match sz {
-        16 => (1, 14, 6, [2, 7, 12], 2),
-        20 => (1, 18, 7, [3, 9, 15], 3),
-        24 => (1, 22, 9, [3, 10, 17], 3),
-        32 => (1, 30, 12, [4, 14, 24], 4),
+        16 => (1, 14, 6, [1, 6, 11], 3),
+        20 => (3, 14, 6, [3, 8, 13], 3),
+        24 => (2, 20, 8, [3, 10, 17], 4),
+        32 => (4, 24, 10, [4, 13, 22], 5),
         _ => {
-            let mx = (sz / 16).max(1);
-            let gw = sz.saturating_sub(mx * 2).max(8);
-            let mut split = ((gw * 20 + 50) / 100).max(2);
+            let gw = (sz * 3 / 4).max(8);
+            let x0 = (sz - gw) / 2;
+            let bar = ((gw * 10 + 24) / 48).max(2);
+            let gap = ((gw * 8 + 24) / 48).max(2);
+            let mut split = gap;
             if !(gw - split).is_multiple_of(2) {
                 split += 1;
             }
             let half = (gw - split) / 2;
-            let bar = ((sz + 4) / 8).max(2);
-            let gap = ((sz * 3 + 8) / 16).max(2);
             let total_h = bar * 3 + gap * 2;
             let top = sz.saturating_sub(total_h) / 2;
-            (mx, gw, half, [top, top + bar + gap, top + (bar + gap) * 2], bar)
+            (x0, gw, half, [top, top + bar + gap, top + (bar + gap) * 2], bar)
         }
     }
 }

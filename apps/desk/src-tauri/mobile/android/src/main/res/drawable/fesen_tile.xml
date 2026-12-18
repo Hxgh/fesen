@@ -1,10 +1,10 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="90"
-    android:viewportHeight="90">
-    <!-- Pure Gen trigram (☶), 16x12.8dp optical bounds inside 24dp (5:4 ratio, 2:3 bar:gap, 6+3+6 yin) -->
-    <path android:fillColor="#ffffff" android:pathData="M15,21h60v8h-60z" />
-    <path android:fillColor="#ffffff" android:pathData="M15,41h24v8h-24z M51,41h24v8h-24z" />
-    <path android:fillColor="#ffffff" android:pathData="M15,61h24v8h-24z M51,61h24v8h-24z" />
+    android:viewportWidth="72"
+    android:viewportHeight="72">
+    <!-- Pure Gen trigram (☶), 16x15.3dp optical bounds inside 24dp (48x46 on 72, 10:8:8 bar:vgap:hgap, 20+8+20 yin) -->
+    <path android:fillColor="#ffffff" android:pathData="M12,13h48v10h-48z" />
+    <path android:fillColor="#ffffff" android:pathData="M12,31h20v10h-20z M40,31h20v10h-20z" />
+    <path android:fillColor="#ffffff" android:pathData="M12,49h20v10h-20z M40,49h20v10h-20z" />
 </vector>
