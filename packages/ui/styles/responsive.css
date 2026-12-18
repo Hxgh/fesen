@@ -1,14 +1,6 @@
-@keyframes fesen-menu-in {
-  from { opacity: 0; transform: translateY(2px); }
-  to { opacity: 1; transform: translateY(0); }
-}
+/* WebKit can pause on the first frame while a window opens. Keep content visible. */
 @keyframes fesen-enter {
-  from { opacity: 0; transform: translateY(2px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-@keyframes fesen-dialog-in {
-  from { opacity: 0; transform: translateY(2px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { transform: translateY(2px); }
 }
 @keyframes fesen-spin {
   to { transform: rotate(360deg); }

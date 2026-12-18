@@ -5,7 +5,7 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--surface);
-  animation: fesen-enter var(--dur-mid) var(--ease) both;
+  animation: fesen-enter var(--dur-mid) var(--ease);
 }
 .signin .primary { height: 36px; width: 100%; }
 .signin-server {
@@ -70,7 +70,7 @@ dialog {
 dialog[open] {
   display: flex;
   flex-direction: column;
-  animation: fesen-dialog-in 160ms var(--ease) both;
+  animation: fesen-enter 160ms var(--ease);
 }
 dialog > form {
   display: flex;
@@ -237,7 +237,7 @@ dialog::backdrop {
   background: var(--surface);
   display: grid;
   gap: 1px;
-  animation: fesen-menu-in 120ms var(--ease) both;
+  animation: fesen-enter 120ms var(--ease);
 }
 .popover-menu[data-origin="bottom"] { transform-origin: bottom right; }
 .popover-menu[data-origin="top"] { transform-origin: top right; }

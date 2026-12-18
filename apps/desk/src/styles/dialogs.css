@@ -587,10 +587,10 @@
   font-size: var(--fs-xs);
   color: var(--muted);
 }
-.diag-verbose-btn.is-on {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--bg);
+.button.diag-verbose-btn.is-on {
+  border-color: var(--muted);
+  color: var(--ink);
+  font-weight: 600;
 }
 .diag-clear-btn:hover:not(:disabled) {
   background: var(--bad-bg);

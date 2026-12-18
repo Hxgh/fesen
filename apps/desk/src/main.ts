@@ -167,7 +167,7 @@ function buildConnectionControl(data: Status): HTMLElement {
     title: tip,
     variant: "solid",
     size: "lg",
-    tone: online ? "accent" : "muted",
+    tone: online ? "default" : "muted",
     spinning: connecting,
     onClick: () => {
       if (state.busy) return;
@@ -392,7 +392,6 @@ function renderApp(force = false) {
     title: state.tab === "admin" ? t("exit_admin") : t("admin_badge"),
     variant: "solid",
     size: "lg",
-    tone: state.tab === "admin" ? "accent" : "default",
     onClick: () => selectTab(state.tab === "admin" ? "services" : "admin"),
   }) : null;
   if (adminBtn) {

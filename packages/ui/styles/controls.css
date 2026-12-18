@@ -85,19 +85,7 @@
 .icon-btn.muted:hover:not(:disabled) { color: var(--ink); }
 .icon-btn.accent,
 .icon-btn.solid.is-active,
-.icon-btn.ghost.is-active {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--bg);
-}
-.icon-btn.accent:hover:not(:disabled),
-.icon-btn.solid.is-active:hover:not(:disabled),
-.icon-btn.ghost.is-active:hover:not(:disabled) {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--bg);
-  opacity: 0.88;
-}
+.icon-btn.ghost.is-active,
 .icon-btn.ghost[aria-expanded="true"],
 .icon-btn.solid[aria-expanded="true"] {
   background: var(--soft);
@@ -168,7 +156,7 @@
   overflow: hidden;
 }
 .panel.panel-enter,
-.panel-body.panel-enter { animation: fesen-enter var(--dur-mid) var(--ease) both; }
+.panel-body.panel-enter { animation: fesen-enter var(--dur-mid) var(--ease); }
 .panel-bar {
   flex: none;
   display: flex;
