@@ -110,6 +110,18 @@ async fn open_release_url(
     update::open_release_url(&app, &url)
 }
 
+// The hidden WebView boots concurrently with native autostart. Hand it the
+// first attach result instead of launching/elevating the core a second time.
+#[cfg(any(windows, target_os = "macos"))]
+struct AutostartAttach(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Value>>>);
+
+#[cfg(any(windows, target_os = "macos"))]
+fn retrying_in_background(start: &Value, status: &Value) -> bool {
+    start["error"] == "not_connected"
+        && status["data"]["running"] == true
+        && status["data"]["background"] == true
+}
+
 #[tauri::command]
 async fn core_command(
     window: tauri::Webview,
@@ -119,6 +131,17 @@ async fn core_command(
 ) -> Value {
     if window.label() != "main" {
         return json!({ "error": "unauthorized" });
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if request["op"] == "attach"
+        && let Some(startup) = app.try_state::<AutostartAttach>()
+    {
+        let pending = startup.0.lock().unwrap().take();
+        if let Some(rx) = pending {
+            let mut reply = rx.await.unwrap_or_else(|_| json!({"error": "not_connected"}));
+            reply["autostart"] = Value::Bool(true);
+            return reply;
+        }
     }
     match call(&app, request, launch).await {
         Ok(result) => result,
@@ -400,6 +423,8 @@ pub fn run() {
         open_release_url
     ]);
     let app = app.manage(Arc::new(update::ManagerState::new()));
+    #[cfg(any(windows, target_os = "macos"))]
+    let app = app.manage(AutostartAttach(std::sync::Mutex::new(None)));
     let app = app.setup(|app| {
         let cleanup_handle = app.handle().clone();
         tauri::async_runtime::spawn(async move {
@@ -433,17 +458,23 @@ pub fn run() {
                 }
             } else {
                 let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    #[cfg(windows)]
-                    if !fesen_core::platform::windows::should_autostart_connect() {
-                        if !handle
-                            .get_webview_window("main")
-                            .is_some_and(|w| w.is_visible().unwrap_or(false))
-                        {
-                            handle.exit(0);
-                        }
-                        return;
+                #[cfg(windows)]
+                if !fesen_core::platform::windows::should_autostart_connect() {
+                    if !handle
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                    {
+                        handle.exit(0);
                     }
+                    return;
+                }
+                let (attached, pending) = tokio::sync::oneshot::channel();
+                app.state::<AutostartAttach>()
+                    .0
+                    .lock()
+                    .unwrap()
+                    .replace(pending);
+                tauri::async_runtime::spawn(async move {
                     let show_window = || {
                         if let Some(window) = handle.get_webview_window("main") {
                             let _ = window.unminimize();
@@ -451,11 +482,11 @@ pub fn run() {
                             let _ = window.set_focus();
                         }
                     };
-                    let Ok(reply) = call(&handle, json!({"op": "attach"}), true).await else {
-                        show_window();
-                        return;
-                    };
+                    let reply = call(&handle, json!({"op": "attach"}), true)
+                        .await
+                        .unwrap_or_else(|error| json!({"error": error}));
                     let Some(data) = reply.get("data").filter(|v| v.is_object()) else {
+                        let _ = attached.send(reply);
                         show_window();
                         return;
                     };
@@ -463,6 +494,7 @@ pub fn run() {
                     let auto_connect =
                         data.get("auto_connect").and_then(Value::as_bool) != Some(false);
                     if !signed_in || !auto_connect {
+                        let _ = attached.send(reply);
                         #[cfg(target_os = "macos")]
                         if !auto_connect && macos::menu_bar_setting(None).unwrap_or(true) {
                             let _ = tokio::time::timeout(
@@ -482,12 +514,23 @@ pub fn run() {
                         show_window();
                         return;
                     }
-                    if call(&handle, json!({"op": "start"}), true)
-                        .await
-                        .ok()
-                        .and_then(|r| r.get("data").cloned())
-                        .is_none()
-                    {
+                    let start = call(&handle, json!({"op": "start"}), false).await;
+                    if let Ok(start) = start {
+                        if start["data"].is_object() {
+                            let _ = attached.send(start);
+                        } else {
+                            let status = call(&handle, json!({"op": "status", "ui": false}), false)
+                                .await
+                                .unwrap_or(Value::Null);
+                            let retrying = retrying_in_background(&start, &status);
+                            let _ = attached.send(if status["data"].is_object() { status } else { start });
+                            if !retrying {
+                                show_window();
+                                return;
+                            }
+                        }
+                    } else {
+                        let _ = attached.send(json!({"error": "not_connected"}));
                         show_window();
                         return;
                     }
@@ -502,14 +545,23 @@ pub fn run() {
                         call(&handle, json!({"op": "detach"}), false),
                     )
                     .await;
+                    if handle
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                    {
+                        let _ = call(&handle, json!({"op": "attach"}), false).await;
+                        return;
+                    }
                     #[cfg(target_os = "macos")]
                     if macos::menu_bar_setting(None).unwrap_or(true) {
                         macos::tray();
                     }
-                    if !handle
+                    let visible = handle
                         .get_webview_window("main")
-                        .is_some_and(|w| w.is_visible().unwrap_or(false))
-                    {
+                        .is_some_and(|w| w.is_visible().unwrap_or(false));
+                    if visible {
+                        let _ = call(&handle, json!({"op": "attach"}), false).await;
+                    } else {
                         handle.exit(0);
                     }
                 });
@@ -594,6 +646,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn only_background_network_retries_can_hide_autostart_errors() {
+        use super::retrying_in_background;
+        use serde_json::json;
+
+        let network = json!({"error": "not_connected"});
+        let running = json!({"data": {"running": true, "background": true}});
+        assert!(retrying_in_background(&network, &running));
+        for error in ["unauthorized", "device_revoked", "core_missing", "internal"] {
+            assert!(!retrying_in_background(&json!({"error": error}), &running));
+        }
+        assert!(!retrying_in_background(&network, &Value::Null));
+        for (running, background) in [(false, true), (true, false)] {
+            let status = json!({"data": {"running": running, "background": background}});
+            assert!(!retrying_in_background(&network, &status));
+        }
+    }
 
     #[test]
     fn windows_window_config_matches_main_dimensions_and_uses_custom_titlebar() {

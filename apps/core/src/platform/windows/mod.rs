@@ -754,11 +754,21 @@ impl Platform for Windows {
         Some((socket, addresses))
     }
 
+    fn access_ready(&self) -> bool {
+        // A publisher needs no adapter. Never block a status poll behind
+        // adapter setup or NRPT; the route worker checks the reader on apply.
+        match self.adapter.try_read() {
+            Ok(active) => active.as_ref().is_none_or(Adapter::reader_alive),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
+    }
+
     fn apply(&self, tun: &Tun) -> io::Result<()> {
         let mut active = self.adapter.write().unwrap();
         if active
             .as_ref()
-            .is_some_and(|a| a.config.address != tun.address)
+            .is_some_and(|a| a.config.address != tun.address || !a.reader_alive())
         {
             drop(active.take());
             self.own_index.store(0, Ordering::Release);

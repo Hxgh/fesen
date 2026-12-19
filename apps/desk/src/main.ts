@@ -497,14 +497,20 @@ async function boot() {
     }).catch(() => {});
   }
   startUpdater();
-  try { state.status = await request({ op: "attach" }, !mac); }
+  let autostart = false;
+  try {
+    const reply = await invoke<Reply>("core_command", { request: { op: "attach" }, launch: !mac });
+    if (!reply.data) throw reply.error ?? "internal";
+    state.status = reply.data;
+    autostart = !!reply.autostart;
+  }
   catch (error) { state.message = typeof error === "string" ? error : "not_connected"; }
   syncBrand(true);
   state.brandBooted = true;
   render(true);
   void getCurrent().then(deepLink).catch(() => {});
   void onOpenUrl(deepLink).catch(() => {});
-  if (state.status?.member && state.status.auto_connect !== false && !state.status.running && !state.status.online && !state.pendingJoin) {
+  if (!autostart && state.status?.member && state.status.auto_connect !== false && !state.status.running && !state.status.online && !state.pendingJoin) {
     void act({ op: "start" });
   }
   let pollTimer: number | undefined;

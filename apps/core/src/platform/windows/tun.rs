@@ -231,6 +231,10 @@ pub(super) struct Adapter {
 }
 
 impl Adapter {
+    pub(super) fn reader_alive(&self) -> bool {
+        self.reader.as_ref().is_some_and(|reader| !reader.is_finished())
+    }
+
     pub(super) fn create(
         dll: &Path,
         ip: Ipv4Addr,
@@ -342,6 +346,11 @@ impl Adapter {
             nrpt(tun.dns)?;
             *cleaned = true;
             self.config.dns = tun.dns;
+        }
+        // Fail through the normal route-worker backoff if the replacement
+        // reader already exited while the routes or DNS were being installed.
+        if !self.reader_alive() {
+            return Err(io::Error::other("Wintun reader exited during setup"));
         }
         Ok(())
     }

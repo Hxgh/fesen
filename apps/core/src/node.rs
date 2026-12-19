@@ -389,27 +389,44 @@ impl Core {
             }
             state.local.session.clone().ok_or(Code::Unauthorized)?
         };
-        let res = self
+        let Err(error) = self
             .connect(
                 Credential::Resume {
                     token: session.token,
                 },
                 &session.member,
             )
-            .await;
-        if matches!(res, Err(Code::Unauthorized | Code::DeviceRevoked)) {
-            let member = session.member.clone();
-            let drop_identity = res == Err(Code::DeviceRevoked);
+            .await
+        else {
+            return Ok(());
+        };
+        // A cold start can race DHCP/DNS or an underlay change. Keep the
+        // monitor alive even if we have never completed a handshake.
+        let transient = matches!(error, Code::NotConnected | Code::NetworkChanged);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.restore_pending = false;
+            if transient && !self.quit.is_cancelled() && !state.wanted {
+                state.wanted = true;
+                self.changed();
+            }
+        }
+        if transient {
+            // sample_network reports a sticky NetworkChanged separately when
+            // it actually interrupted sharing, not just a pending handshake.
+            return Err(Code::NotConnected);
+        }
+        self.disconnect(false);
+        if matches!(error, Code::Unauthorized | Code::DeviceRevoked) {
             self.edit(|l| {
                 l.session = None;
-                if drop_identity {
-                    l.identities.remove(&member);
+                if error == Code::DeviceRevoked {
+                    l.identities.remove(&session.member);
                 }
                 Ok(())
             })?;
-            self.disconnect(false);
         }
-        res
+        Err(error)
     }
 
     async fn connect(self: &Arc<Self>, credential: Credential, member: &str) -> Result<(), Code> {
@@ -1019,13 +1036,7 @@ impl Core {
                         s.restore_pending = s.local.auto_share && s.local.has_active_shares();
                     }
                     if let Err(e) = this.resume().await {
-                        let mut s = this.state.lock().unwrap();
-                        s.restore_pending = false;
-                        let paused = s.error == Some(Code::NetworkChanged);
-                        drop(s);
-                        if !paused && e != Code::NetworkChanged {
-                            this.report(e);
-                        }
+                        this.report(e);
                     }
                 });
             }

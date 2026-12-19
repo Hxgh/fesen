@@ -169,6 +169,13 @@ impl Link {
                 if !addresses.is_empty() {
                     return Ok(addresses);
                 }
+                // The peer can have no publishable local candidate while its
+                // reverse punch has already reached us. Let Direct consume the
+                // authenticated punch inbox instead of discarding that path as
+                // a signaling failure.
+                if self.direct.has_punches() {
+                    return Ok(Vec::new());
+                }
             }
         }
         Err(Code::DirectFailed)

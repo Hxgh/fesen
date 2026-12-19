@@ -536,6 +536,10 @@ impl Direct {
         });
     }
 
+    pub fn has_punches(&self) -> bool {
+        !self.punches.snapshot().is_empty()
+    }
+
     pub fn close(&self) {
         self.cancel.cancel();
         self.membership.invalidate();

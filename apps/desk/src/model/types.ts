@@ -172,7 +172,7 @@ export type Status = {
 };
 
 export type Request = Record<string, unknown> & { op: string };
-export type Reply = { data?: Status; unchanged?: boolean; error?: string };
+export type Reply = { data?: Status; unchanged?: boolean; error?: string; autostart?: boolean };
 export type BrandState = "idle" | "connecting" | "active";
 export type ViewMode = "grouped" | "flat";
 export type CloseBehavior = "tray" | "quit";

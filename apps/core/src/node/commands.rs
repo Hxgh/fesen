@@ -362,16 +362,12 @@ impl Core {
                 self.refresh_network().await;
                 {
                     let mut state = self.state.lock().unwrap();
-                    if state.link.is_none() && state.local.auto_share {
+                    if state.link.is_none() && state.local.session.is_some() && state.local.auto_share {
                         state.auto_share_blocked = false;
                         state.restore_pending = state.local.has_active_shares();
                     }
                 }
-                let res = self.resume().await;
-                if res.is_err() {
-                    self.state.lock().unwrap().restore_pending = false;
-                }
-                res
+                self.resume().await
             }
             Command::Stop => {
                 self.disconnect(false);

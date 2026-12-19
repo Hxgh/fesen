@@ -151,9 +151,14 @@ const flowErrors = new Set([
 
 export function showError() {
   const last = state.status?.error;
+  const reconnecting = state.status?.running
+    && state.status.background
+    && last === "not_connected";
   const code = state.message === "extension_setup"
     ? ""
-    : state.message || (state.status?.online && last && flowErrors.has(last) ? "" : last);
+    : reconnecting
+      ? ""
+      : state.message || (state.status?.online && last && flowErrors.has(last) ? "" : last);
   const inlineError = content.querySelector<HTMLParagraphElement>(".signin [role=alert]");
   if (inlineError) {
     inlineError.hidden = !code;
@@ -275,6 +280,16 @@ export async function act(body: Request, done?: () => void) {
     done?.();
     render(true);
   } catch (error) {
+    if (body.op === "start" && error === "not_connected") {
+      const status = await request({ op: "status", ui: true }, false).catch(() => undefined);
+      if (status?.running) {
+        // The core owns this retry and clears its error on recovery.
+        state.status = status;
+        state.message = "";
+        render(true);
+        return;
+      }
+    }
     state.message = body.op === "login" && error === "unauthorized"
       ? "login_rejected"
       : typeof error === "string" ? error : "internal";

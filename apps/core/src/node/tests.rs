@@ -296,6 +296,45 @@ async fn connected_keep_access_core_survives_detach_and_stops_after_stop() {
 }
 
 #[tokio::test]
+async fn start_only_retries_transient_errors_and_stop_cancels_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(dir.path().to_path_buf(), Arc::new(LocalPlatform), true).unwrap();
+    assert_eq!(core.execute(Command::Start).await.err(), Some(Code::Unauthorized));
+    assert!(!core.status().running);
+    {
+        let mut state = core.state.lock().unwrap();
+        state.local.server = "invalid://".into();
+        state.local.session = Some(Login {
+            member: "alice".into(),
+            token: "token".into(),
+        });
+    }
+    assert_eq!(core.execute(Command::Start).await.err(), Some(Code::Invalid));
+    assert!(!core.status().running);
+
+    // Interrupt a real handshake while the startup network is settling.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    core.state.lock().unwrap().local.server = format!("http://{}", listener.local_addr().unwrap());
+    let start = tokio::spawn({
+        let core = core.clone();
+        async move { core.execute(Command::Start).await }
+    });
+    let _socket = timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+    core.network_epoch.send_replace(());
+    assert_eq!(start.await.unwrap().err(), Some(Code::NotConnected));
+    let status = core.status();
+    assert!(status.running && status.background && !status.online);
+    assert_eq!(status.error, Some(Code::NotConnected));
+
+    drop(listener);
+    core.execute(Command::Stop).await.unwrap();
+    assert!(!core.status().running);
+    assert_eq!(core.status().error, None);
+    core.stop();
+    core.wait_stopped().await;
+}
+
+#[tokio::test]
 async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(dir.path().to_path_buf(), Arc::new(LocalPlatform), false).unwrap();

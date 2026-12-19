@@ -185,6 +185,15 @@ fn reconnecting_a_device_changes_its_peer_session_generation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_roams_twice_without_restarting_the_publisher() {
+    verify_client_recovery(DeviceOs::Android).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_cold_start_retries_without_restarting_the_publisher() {
+    verify_client_recovery(DeviceOs::Windows).await;
+}
+
+async fn verify_client_recovery(os: DeviceOs) {
     let dir = tempfile::tempdir().unwrap();
     let db = store::db(&dir.path().join("db")).unwrap();
     store::create(
@@ -204,23 +213,17 @@ async fn phone_roams_twice_without_restarting_the_publisher() {
         None,
     )
     .unwrap();
-    let discovery = tokio::spawn(discovery(udp, app.clone()));
     let web = tokio::spawn(axum::serve(http, router(app.clone())).into_future());
     let mac_net = Adapter::with_device("mac", Ipv4Addr::LOCALHOST, None, DeviceOs::Macos, "mac");
-    let phone_net = Adapter::with_device(
-        "office",
-        Ipv4Addr::LOCALHOST,
-        None,
-        DeviceOs::Android,
-        "phone",
-    );
+    let client_net = Adapter::with_device("office", Ipv4Addr::LOCALHOST, None, os, "client");
     let ip = Ipv4Addr::new(192, 0, 2, 40);
     // Fail only the publisher's final TCP dial. The error must traverse the
     // authenticated QUIC stream and no packet may leave the loopback fixture.
     *mac_net.blocked_tcp_target.lock().unwrap() = Some(ip);
     let mac = Core::new(dir.path().join("mac"), mac_net, true).unwrap();
-    let phone = Core::new(dir.path().join("phone"), phone_net.clone(), true).unwrap();
-    for (core, label) in [(&mac, "Mac"), (&phone, "Android")] {
+    let profile = dir.path().join("client");
+    let mut client = Core::new(profile.clone(), client_net.clone(), true).unwrap();
+    for (core, label) in [(&mac, "Mac"), (&client, "Client")] {
         core.execute(Command::Join {
             address: base.clone(),
         })
@@ -235,10 +238,44 @@ async fn phone_roams_twice_without_restarting_the_publisher() {
         .unwrap();
         eventually(|| core.status().online).await;
     }
+    let mac_id = mac.status().device_id.unwrap();
+    let client_id = client.status().device_id.unwrap();
+    // Windows cold-boot coverage deliberately observes only the client probe.
+    // The Mac stays online, but has no advertised UDP mapping, so recovery must
+    // use the reverse punch delivered by the publisher.
+    let discovery = if os == DeviceOs::Windows {
+        let discovery_app = app.clone();
+        let discovery_client_id = client_id.clone();
+        tokio::spawn(async move {
+            let mut packet = [0; 256];
+            loop {
+                let (len, from) = udp.recv_from(&mut packet).await?;
+                let std::net::SocketAddr::V4(from) = from else {
+                    continue;
+                };
+                let Some(probe) = packet[..len].strip_prefix(fesen_proto::PROBE_PREFIX) else {
+                    continue;
+                };
+                let Ok(probe) = std::str::from_utf8(probe) else {
+                    continue;
+                };
+                let mut group = discovery_app.inner.lock().unwrap();
+                let current = group
+                    .online
+                    .get(&discovery_client_id)
+                    .is_some_and(|device| device.session.probe == probe);
+                if current {
+                    group.observe(probe, from);
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), std::io::Error>(())
+        })
+    } else {
+        tokio::spawn(discovery(udp, app.clone()))
+    };
     let (id, published) = publish(&mac, "Office", ip, 8080).await;
     published.unwrap();
-    let mac_id = mac.status().device_id.unwrap();
-    let phone_id = phone.status().device_id.unwrap();
     let generation = |id: &str| {
         app.inner
             .lock()
@@ -248,34 +285,64 @@ async fn phone_roams_twice_without_restarting_the_publisher() {
             .map(|d| d.session.generation)
     };
     let original_mac = generation(&mac_id).unwrap();
-    let mut previous = None;
-    for marker in ["office", "cellular", "home"] {
-        phone_net.network.lock().unwrap().marker = marker.into();
+    let verify = async |client: &Arc<Core>, previous: Option<u64>| {
         eventually(|| {
-            generation(&phone_id).is_some_and(|n| Some(n) != previous)
-                && phone.status().online
-                && phone.status().services.len() == 1
-                && !phone_net.tun.lock().unwrap().routes.is_empty()
+            let status = client.status();
+            generation(&client_id).is_some_and(|n| Some(n) != previous)
+                && status.online
+                && status.services.len() == 1
+                && status.services[0].service.id == id
+                && !client_net.tun.lock().unwrap().routes.is_empty()
         })
         .await;
-        previous = generation(&phone_id);
-        assert!(
-            matches!(
-                phone
-                    .execute(Command::TestConnection {
-                        id: id.clone(),
-                        ip,
-                        port: 8080
-                    })
-                    .await,
-                Err(Code::TargetUnavailable)
-            ),
-            "QUIC did not reach publisher on {marker}"
+        assert_eq!(
+            client
+                .execute(Command::TestConnection {
+                    id: id.clone(),
+                    ip,
+                    port: 8080,
+                })
+                .await
+                .err(),
+            Some(Code::TargetUnavailable),
+            "QUIC did not reach publisher"
         );
         assert_eq!(generation(&mac_id), Some(original_mac));
         assert!(mac.status().active.contains(&id));
+    };
+    if os == DeviceOs::Windows {
+        let (shared, result) = publish(&client, "SSH", Ipv4Addr::new(198, 51, 100, 2), 22).await;
+        result.unwrap();
+        let visible = || mac.status().services.iter().any(|s| s.service.id == shared);
+        eventually(visible).await;
+        let previous = generation(&client_id).unwrap();
+        client.stop();
+        client.wait_stopped().await;
+        eventually(|| !visible()).await;
+
+        // The desktop exits after starting the core. No second Start or
+        // network-change event should be needed when the server becomes reachable.
+        *client_net.blocked_tcp_target.lock().unwrap() = Some(Ipv4Addr::LOCALHOST);
+        client = Core::new(profile, client_net.clone(), true).unwrap();
+        assert_eq!(
+            client.execute(Command::Start).await.err(),
+            Some(Code::NotConnected)
+        );
+        let detached = client.execute(Command::Detach).await.unwrap();
+        assert!(detached.running && detached.background && !detached.online);
+        *client_net.blocked_tcp_target.lock().unwrap() = None;
+        eventually(|| visible() && client.status().active.contains(&shared)).await;
+        assert_eq!(client.status().error, None);
+        verify(&client, Some(previous)).await;
+    } else {
+        verify(&client, None).await;
+        for marker in ["cellular", "home"] {
+            let previous = generation(&client_id).unwrap();
+            client_net.network.lock().unwrap().marker = marker.into();
+            verify(&client, Some(previous)).await;
+        }
     }
-    for core in [phone, mac] {
+    for core in [client, mac] {
         core.stop();
         core.wait_stopped().await;
     }
