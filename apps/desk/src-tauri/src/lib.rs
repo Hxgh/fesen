@@ -466,7 +466,7 @@ pub fn run() {
                     {
                         handle.exit(0);
                     }
-                    return;
+                    return Ok(());
                 }
                 let (attached, pending) = tokio::sync::oneshot::channel();
                 app.state::<AutostartAttach>()
