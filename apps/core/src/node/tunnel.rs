@@ -189,7 +189,9 @@ impl Core {
                     biased;
                     _ = link.direct.cancel.cancelled() => Ok(()),
                     result = async {
-                        let mut remote = platform::tcp(&*self.platform, address).await?;
+                        let mut remote = platform::tcp(&*self.platform, address).await.inspect_err(|e| {
+                            self.log.record("WARN", "tun", &format!("local connect failed target={address} err={e:?}"));
+                        })?;
                         let _ = copy_bidirectional_with_sizes(&mut app, &mut remote, COPY_BUF, COPY_BUF).await;
                         Ok(())
                     } => result,

@@ -278,6 +278,7 @@ class FesenVpn : VpnService() {
         val best = physical
         val internet = mutableSetOf<Network>()
         val validated = mutableSetOf<Network>()
+        val ipv4 = mutableSetOf<Network>()
         val candidates = networks.allNetworks.mapNotNull { net ->
             val capabilities = networks.getNetworkCapabilities(net) ?: return@mapNotNull null
             if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@mapNotNull null
@@ -286,17 +287,25 @@ class FesenVpn : VpnService() {
                 !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return@mapNotNull null
             val props = networks.getLinkProperties(net) ?: return@mapNotNull null
             if (props.linkAddresses.isEmpty()) return@mapNotNull null
+            if (props.linkAddresses.any { it.address is Inet4Address }) ipv4 += net
             if (online) {
                 internet += net
                 if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) validated += net
             }
             net to props
         }
-        // Never promote a LAN-only interface simply because it has the lowest handle.
-        val primary = best?.takeIf { it in internet } ?: active?.takeIf { it in internet }
-            ?: validated.minByOrNull { it.networkHandle } ?: return emptyList()
-        return candidates.filter { (net, props) ->
-            net == primary || props.linkAddresses.any { it.address is Inet4Address }
+        // Core requires an IPv4 underlay for control and Network::known().
+        // Prefer validated IPv4 networks so an unvalidated or IPv6-only Wi-Fi
+        // never preempts a healthy cellular path or stalls reconnects.
+        val primary = best?.takeIf { it in validated && it in ipv4 }
+            ?: active?.takeIf { it in validated && it in ipv4 }
+            ?: validated.filter { it in ipv4 }.minByOrNull { it.networkHandle }
+            ?: best?.takeIf { it in internet && it in ipv4 }
+            ?: active?.takeIf { it in internet && it in ipv4 }
+            ?: internet.filter { it in ipv4 }.minByOrNull { it.networkHandle }
+            ?: return emptyList()
+        return candidates.filter { (net, _) ->
+            net == primary || net in ipv4
         }.sortedWith(compareBy<Pair<Network, LinkProperties>> { it.first != primary }.thenBy { it.first.networkHandle })
     }
 
@@ -316,9 +325,20 @@ class FesenVpn : VpnService() {
     @Suppress("unused")
     fun resolveIpv4(host: String): String = runCatching {
         val network = currentNetwork() ?: return ""
-        val result = network.getAllByName(host).filterIsInstance<Inet4Address>()
-        if (currentNetwork() != network) return ""
-        result.joinToString(",") { it.hostAddress.orEmpty() }
+        val result = CompletableFuture<List<InetAddress>>()
+        val cancel = CancellationSignal()
+        try {
+            DnsResolver.getInstance().query(network, host, DnsResolver.TYPE_A, DnsResolver.FLAG_EMPTY, { it.run() }, cancel,
+                object : DnsResolver.Callback<List<InetAddress>> {
+                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(answer) }
+                    override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
+                })
+            val answer = result.get(3, TimeUnit.SECONDS).filterIsInstance<Inet4Address>()
+            if (currentNetwork() != network) return ""
+            answer.joinToString(",") { it.hostAddress.orEmpty() }
+        } finally {
+            if (!result.isDone) cancel.cancel()
+        }
     }.getOrDefault("")
 
     @Suppress("unused")

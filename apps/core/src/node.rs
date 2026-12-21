@@ -443,7 +443,7 @@ impl Core {
         let session = match tokio::select! {
             _ = self.quit.cancelled() => return Err(Code::NotConnected),
             _ = network_changed.changed() => return Err(Code::NetworkChanged),
-            res = Session::connect(&*self.platform, &address, identity.clone(), credential.clone(), self.quit.child_token()) => res,
+            res = Session::connect(&*self.platform, &self.log, &address, identity.clone(), credential.clone(), self.quit.child_token()) => res,
         } {
             Ok(session) => session,
             Err(Code::DeviceRevoked)
@@ -455,7 +455,7 @@ impl Core {
                 tokio::select! {
                     _ = self.quit.cancelled() => return Err(Code::NotConnected),
                     _ = network_changed.changed() => return Err(Code::NetworkChanged),
-                    res = Session::connect(&*self.platform, &address, identity.clone(), credential, self.quit.child_token()) => res?,
+                    res = Session::connect(&*self.platform, &self.log, &address, identity.clone(), credential, self.quit.child_token()) => res?,
                 }
             }
             Err(err) => return Err(err),

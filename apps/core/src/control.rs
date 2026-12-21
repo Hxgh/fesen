@@ -1,6 +1,6 @@
 use crate::{
     direct::{self, Allowed, Direct},
-    local::Identity,
+    local::{Identity, Log},
     node::Core,
     platform::{self, Platform},
 };
@@ -185,6 +185,7 @@ impl Link {
 impl Session {
     pub async fn connect(
         platform: &dyn Platform,
+        log: &Log,
         addr: &Url,
         identity: Identity,
         credential: Credential,
@@ -200,20 +201,38 @@ impl Session {
         })
         .map_err(|_| Code::Invalid)?;
         let (mut ws, server_ip) = timeout(Duration::from_secs(11), async {
-            let addresses = platform::resolve_ipv4(platform, host, port)
-                .await
-                .map_err(|_| Code::NotConnected)?;
+            let addresses = match platform::resolve_ipv4(platform, host, port).await {
+                Ok(addresses) => addresses,
+                Err(_) => {
+                    log.record("WARN", "ctl", "connect failed stage=dns_error");
+                    return Err(Code::NotConnected);
+                }
+            };
+            if addresses.is_empty() {
+                log.record("WARN", "ctl", "connect failed stage=dns_empty");
+                return Err(Code::NotConnected);
+            }
+            let count = addresses.len().min(4);
+            let mut last_tcp = Code::TargetTimeout;
             let mut connected = None;
             for target in addresses.into_iter().take(4) {
-                if let Ok(conn) =
-                    timeout(Duration::from_secs(3), platform::tcp(platform, target)).await
-                    && let Ok(conn) = conn
-                {
-                    connected = Some((conn, *target.ip()));
-                    break;
+                match timeout(Duration::from_secs(3), platform::tcp(platform, target)).await {
+                    Ok(Ok(conn)) => {
+                        connected = Some((conn, *target.ip()));
+                        break;
+                    }
+                    Ok(Err(code)) => last_tcp = code,
+                    Err(_) => last_tcp = Code::TargetTimeout,
                 }
             }
-            let (tcp, ip) = connected.ok_or(Code::NotConnected)?;
+            let Some((tcp, ip)) = connected else {
+                log.record(
+                    "WARN",
+                    "ctl",
+                    &format!("connect failed stage=tcp count={count} err={last_tcp:?}"),
+                );
+                return Err(Code::NotConnected);
+            };
             let tls = if url.scheme() == "wss" {
                 Some(Connector::Rustls(tls_client_config().await?))
             } else {
@@ -224,11 +243,17 @@ impl Session {
                 .max_frame_size(Some(MAX_FRAME));
             let (ws, _) = client_async_tls_with_config(url.as_str(), tcp, Some(options), tls)
                 .await
-                .map_err(|_| Code::NotConnected)?;
+                .map_err(|_| {
+                    log.record("WARN", "ctl", "connect failed stage=tls_ws");
+                    Code::NotConnected
+                })?;
             Ok((ws, ip))
         })
         .await
-        .map_err(|_| Code::NotConnected)??;
+        .map_err(|_| {
+            log.record("WARN", "ctl", "connect failed stage=timeout");
+            Code::NotConnected
+        })??;
         let info = platform.device_info();
         send(
             &mut ws,
@@ -241,11 +266,14 @@ impl Session {
                 os: Some(info.os),
             },
         )
-        .await?;
-        let event = timeout(HEARTBEAT, ws.next())
-            .await
-            .map_err(|_| Code::NotConnected)?;
+        .await
+        .inspect_err(|_| log.record("WARN", "ctl", "connect failed stage=hello_send"))?;
+        let event = timeout(HEARTBEAT, ws.next()).await.map_err(|_| {
+            log.record("WARN", "ctl", "connect failed stage=welcome_timeout");
+            Code::NotConnected
+        })?;
         let Some(Ok(Message::Text(text))) = event else {
+            log.record("WARN", "ctl", "connect failed stage=welcome_closed");
             return Err(Code::NotConnected);
         };
         let (id, member, token, probe, udp_port, stun, is_admin, admin_token) =
@@ -270,7 +298,10 @@ impl Session {
                     admin_token,
                 ),
                 Event::Rejected { error } => return Err(error),
-                _ => return Err(Code::NotConnected),
+                _ => {
+                    log.record("WARN", "ctl", "connect failed stage=welcome_unexpected");
+                    return Err(Code::NotConnected);
+                }
             };
         let probe = match (udp_port, probe.len()) {
             (0, _) => None,
@@ -438,6 +469,7 @@ impl Worker {
         let mut health = ControlHealth::new(Instant::now(), SystemTime::now());
         let mut candidate_ticks: u8 = 0;
         let mut last_observation = Instant::now();
+        let mut last_observation_wall = SystemTime::now();
         let (observed, mut observations) = mpsc::channel(1);
         let (refresh, mut refreshes) = mpsc::channel(1);
         if let Some(stun) = self.stun.take() {
@@ -491,7 +523,10 @@ impl Worker {
                 tokio::select! {
                     biased;
                     _ = link.direct.cancel.cancelled() => return Ok(()),
-                    _ = tokio::time::sleep_until(expiry) => return Err(Code::NotConnected),
+                    _ = tokio::time::sleep_until(expiry) => {
+                        core.log.record("WARN", "ctl", "control lease expired; reconnecting");
+                        return Err(Code::NotConnected);
+                    }
                     _ = async {
                         match health.wake_probe_deadline {
                             Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -502,7 +537,17 @@ impl Worker {
                         return Err(Code::NotConnected);
                     }
                     data = self.ws.next() => {
-                        let Some(Ok(message)) = data else { return Err(Code::NotConnected) };
+                        let message = match data {
+                            Some(Ok(message)) => message,
+                            Some(Err(_)) => {
+                                core.log.record("WARN", "ctl", "control ws read failed; reconnecting");
+                                return Err(Code::NotConnected);
+                            }
+                            None => {
+                                core.log.record("WARN", "ctl", "control ws closed; reconnecting");
+                                return Err(Code::NotConnected);
+                            }
+                        };
                         match message {
                             Message::Text(text) => {
                                 core.traffic.add_control_rx(text.len() as u64);
@@ -555,12 +600,16 @@ impl Worker {
                                 }
                             }
                             Message::Ping(_) | Message::Pong(_) => {},
-                            _ => return Err(Code::NotConnected),
+                            _ => {
+                                core.log.record("WARN", "ctl", "control ws unexpected message; reconnecting");
+                                return Err(Code::NotConnected);
+                            }
                         }
                     }
                     Some((started, result)) = observations.recv() => {
                         if !result.is_empty() && started >= last_observation {
                             last_observation = started;
+                            last_observation_wall = SystemTime::now();
                             if mapped == result {
                                 continue;
                             }
@@ -585,11 +634,15 @@ impl Worker {
                             link.direct.probe(probe, *server);
                         }
                         let secondary_changed = link.direct.refresh_alternate(&*core.platform);
-                        let expired = !mapped.is_empty() && last_observation.elapsed() >= HEARTBEAT * 4;
-                        if secondary_changed || expired {
+                        let expired = !mapped.is_empty()
+                            && (last_observation.elapsed() >= HEARTBEAT * 4
+                                || last_observation_wall.elapsed().unwrap_or_default() >= HEARTBEAT * 4);
+                        let wake_clear = refresh_candidates && !mapped.is_empty();
+                        if secondary_changed || expired || wake_clear {
                             mapped.clear();
                             last_observation = Instant::now();
-                            core.log.record_info("ctl", || format!("cleared mappings secondary_changed={secondary_changed} expired={expired}"));
+                            last_observation_wall = SystemTime::now();
+                            core.log.record_info("ctl", || format!("cleared mappings secondary_changed={secondary_changed} expired={expired} wake={wake_clear}"));
                         }
                         if secondary_changed || expired || refresh_candidates {
                             let _ = refresh.try_send(());
@@ -606,13 +659,13 @@ impl Worker {
                                 .collect();
                             let next_v6 = if link.direct.has_ipv6() {
                                 link.direct.refresh_ipv6(platform_v6)
-                            } else if !platform_v6.is_empty() && platform_v6 != initial_platform_v6 {
+                            } else if initial_platform_v6.is_empty() && !platform_v6.is_empty() {
                                 core.log.record("INFO", "ctl", "ipv6 candidates appeared; reconnecting direct");
                                 return Err(Code::NotConnected);
                             } else {
                                 Vec::new()
                             };
-                            if secondary_changed || expired || next_host != host || next_v6 != local_ipv6 {
+                            if secondary_changed || expired || wake_clear || next_host != host || next_v6 != local_ipv6 {
                                 host = next_host;
                                 local_ipv6 = next_v6;
                                 let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, &local_ipv6) }).await?;
