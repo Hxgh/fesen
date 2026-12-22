@@ -248,19 +248,35 @@ function renderUpdateDialog(forceRebuild = false) {
   }
 
   if (u.status === "ready" || u.status === "installing") {
-    const noticeKey = !desktop
-      ? "update_confirm_android"
+    const chips = !desktop
+      ? [el("span", "impact-chip", t("impact_overwrite_install"))]
       : (state.status?.online || state.status?.running)
-        ? "update_confirm_active"
-        : "update_confirm_idle";
-    body.append(el("p", "muted", t(noticeKey)));
+        ? [
+          el("span", "impact-chip is-warn", t("impact_pause_conn")),
+          el("span", "impact-chip", t("impact_auto_restart")),
+        ]
+        : [el("span", "impact-chip", t("impact_auto_restart"))];
+    body.append(el("div", "impact-strip", ...chips));
   }
 
   if (u.status === "error") {
-    const msg = failure(u.message);
-    const alert = el("p", "feedback error", msg);
-    alert.setAttribute("role", "alert");
-    body.append(alert);
+    if (u.message === "install_permission" && !desktop) {
+      const step = (n: string, label: string) => el("span", "step-pill", el("span", "step-num", n), label);
+      body.append(el(
+        "div",
+        "step-strip",
+        step("1", t("step_sys_settings")),
+        el("span", "flow-arrow", "→"),
+        step("2", t("step_allow_install")),
+        el("span", "flow-arrow", "→"),
+        step("3", t("step_retry_install")),
+      ));
+    } else {
+      const msg = failure(u.message);
+      const alert = el("p", "feedback error", msg);
+      alert.setAttribute("role", "alert");
+      body.append(alert);
+    }
   }
 
   const footer = el("div", "dialog-footer");

@@ -134,9 +134,26 @@ toast.setAttribute("role", "status");
 document.body.append(toast);
 let toastTimer: number | undefined;
 
-export function notify(text: string, error = false) {
+export function notify(text: string, error = false, action?: { label: string; onClick: () => void }) {
   window.clearTimeout(toastTimer);
   toast.classList.toggle("problem", error);
-  toast.textContent = text;
-  toastTimer = window.setTimeout(() => { toast.textContent = ""; }, 3200);
+  toast.classList.toggle("has-action", !!action);
+  if (action) {
+    const btn = el("button", "toast-action", action.label);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      window.clearTimeout(toastTimer);
+      toast.classList.remove("has-action");
+      toast.replaceChildren();
+      action.onClick();
+    });
+    toast.replaceChildren(el("span", "", text), btn);
+    toastTimer = window.setTimeout(() => {
+      toast.classList.remove("has-action");
+      toast.replaceChildren();
+    }, 4500);
+  } else {
+    toast.textContent = text;
+    toastTimer = window.setTimeout(() => { toast.textContent = ""; }, 3200);
+  }
 }

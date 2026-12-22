@@ -86,6 +86,11 @@
   --warn-bg: light-dark(rgba(138, 90, 0, 0.1), rgba(201, 151, 56, 0.14));
   --bad: light-dark(#b91c1c, #e05d5d);
   --bad-bg: light-dark(rgba(185, 28, 28, 0.08), rgba(224, 93, 93, 0.14));
+  --bad-soft: color-mix(in srgb, var(--bad) 72%, var(--muted));
+  --warn-soft: color-mix(in srgb, var(--warn) 74%, var(--muted));
+  --seg-ok: color-mix(in srgb, var(--ink) 48%, transparent);
+  --host-head-bg: color-mix(in srgb, var(--soft) 42%, transparent);
+  --inset-line: color-mix(in srgb, var(--line) 62%, transparent);
   --scrim: light-dark(rgba(0, 0, 0, 0.36), rgba(0, 0, 0, 0.56));
   --caption-close-bg: #c42b1c;
   --caption-close-active: #a82518;

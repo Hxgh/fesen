@@ -140,7 +140,7 @@ export function createAdminWorkspace(opts) {
     }
   }
 
-  function openActionDialog(command, subject = "") {
+  function openActionDialog(command, subject = "", meta = null) {
     const key = command.op === "enable" && !command.enabled ? "disable" : command.op;
     const danger = key === "disable" || key === "revoke" || key === "remove_device";
     const needsUser = key === "create";
@@ -160,8 +160,22 @@ export function createAdminWorkspace(opts) {
     const header = el("div", "dialog-header", title, closeBtn);
 
     const body = el("div", "dialog-body");
-    if (subject) body.append(el("p", "subject", subject));
-    if (danger || key === "reset" || key === "change_password") body.append(el("p", "muted", t(`confirm_${key}`)));
+    if (subject) {
+      const statusNode = meta?.statusKey
+        ? el("span", `state-dot${meta.tone ? ` ${meta.tone}` : ""}`, t(meta.statusKey))
+        : null;
+      body.append(el("div", "confirm-card", el("div", "confirm-head", el("span", "confirm-addr", subject), ...(statusNode ? [statusNode] : []))));
+    }
+    const impactMap = {
+      disable: [["impact_disconnect", "is-bad"], ["impact_block_login", "is-bad"]],
+      revoke: [["impact_disconnect", "is-bad"], ["impact_revoke_cred", "is-bad"], ["impact_relogin", "is-warn"]],
+      remove_device: [["impact_remove_record", "is-bad"]],
+      reset: [["impact_relogin", "is-warn"]],
+      change_password: [["impact_other_relogin", "is-warn"]],
+    };
+    if (impactMap[key]) {
+      body.append(el("div", "impact-strip", ...impactMap[key].map(([ck, cls]) => el("span", `impact-chip ${cls}`, t(ck)))));
+    }
 
     let userInput = null;
     if (needsUser) {
@@ -468,16 +482,17 @@ export function createAdminWorkspace(opts) {
             menu.push({
               icon: "sliders",
               label: t("change_password"),
-              onSelect: () => openActionDialog({ op: "change_password" }, u.name),
+              onSelect: () => openActionDialog({ op: "change_password" }, u.name, { statusKey: "admin", tone: "good" }),
             });
           }
         } else {
-          menu.push({ icon: "sliders", label: t("reset"), onSelect: () => openActionDialog({ op: "reset", username: u.name }, u.name) });
+          const uMeta = { statusKey: u.disabled ? "disabled" : "enabled", tone: u.disabled ? "bad" : "good" };
+          menu.push({ icon: "sliders", label: t("reset"), onSelect: () => openActionDialog({ op: "reset", username: u.name }, u.name, uMeta) });
           menu.push({
             icon: u.disabled ? "check" : "alert",
             label: t(u.disabled ? "enable" : "disable"),
             danger: !u.disabled,
-            onSelect: () => openActionDialog({ op: "enable", username: u.name, enabled: u.disabled }, u.name),
+            onSelect: () => openActionDialog({ op: "enable", username: u.name, enabled: u.disabled }, u.name, uMeta),
           });
         }
         return entityRow(
@@ -518,10 +533,10 @@ export function createAdminWorkspace(opts) {
             d.revoked ? "revoked" : d.online ? "online_state" : "offline_state",
             d.revoked ? "bad" : d.online ? "good" : "",
             d.revoked
-              ? [{ icon: "close", label: t("remove_device"), danger: true, onSelect: () => openActionDialog({ op: "remove_device", device: d.id }, d.label) }]
+              ? [{ icon: "close", label: t("remove_device"), danger: true, onSelect: () => openActionDialog({ op: "remove_device", device: d.id }, d.label, { statusKey: "revoked", tone: "bad" }) }]
               : local
                 ? []
-                : [{ icon: "close", label: t("revoke"), danger: true, onSelect: () => openActionDialog({ op: "revoke", device: d.id }, d.label) }],
+                : [{ icon: "close", label: t("revoke"), danger: true, onSelect: () => openActionDialog({ op: "revoke", device: d.id }, d.label, { statusKey: d.online ? "online_state" : "offline_state", tone: d.online ? "good" : "" }) }],
             {
               metaNodes,
               osType: d.os || null,

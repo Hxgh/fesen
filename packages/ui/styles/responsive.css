@@ -11,7 +11,7 @@
 }
 
 @media (max-width: 640px) {
-  :root { --pad-card-x: 12px; --gutter: 12px; }
+  :root { --pad-card-x: 12px; --gutter: 12px; --sub-indent: calc(var(--pad-card-x) + 14px); }
   :root[data-scale="sm"] { --pad-card-x: 10px; }
   :root[data-scale="lg"] { --pad-card-x: 14px; }
   .wrap { width: calc(100% - 24px); }
@@ -28,6 +28,13 @@
   .port-row { padding: 3px var(--pad-card-x); gap: 6px; }
   .host-card.collapsible > .host-ports .port-row { padding-left: var(--sub-indent); }
   .port-num { min-width: 44px; }
+  dialog { width: calc(100% - 20px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)); }
+  .dialog-header { padding: 10px 10px 10px 14px; }
+  .dialog-body { padding: 14px; }
+  .dialog-footer { padding: 10px 14px; }
+  .entity-row:has(> .entity-actions > .icon-btn:last-child),
+  .host-head:has(> .host-controls > .icon-btn:last-child),
+  .port-row:has(> .port-actions > .icon-btn:last-child) { padding-right: 4px; }
 }
 @media (max-width: 767px) {
   .settings-shell {
@@ -72,6 +79,11 @@
 }
 @media (max-width: 440px) {
   .toolbar { gap: 6px; }
+  .topbar .toolbar { gap: 4px; }
+  .topbar .icon-btn.lg { --btn-sz: 36px; --ico-sz: 15px; }
+}
+@media (max-width: 380px) {
+  .topbar .icon-btn.lg { --btn-sz: 34px; --ico-sz: 14.5px; }
 }
 @media (max-height: 520px) { .signin { margin-top: 12px; } }
 @media (prefers-reduced-motion: reduce) {

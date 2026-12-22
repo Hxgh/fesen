@@ -28,7 +28,7 @@ export function customize(
   let targetIpVal = fixedIp ?? firstFwd?.target_ip ?? service.rules.ips[0]?.start ?? "";
   let targetPortVal = String(single ? service.rules.ports[0]!.start : firstFwd?.target_port ?? service.rules.ports[0]?.start ?? "");
   let localPortVal = firstFwd ? String(firstFwd.local_port) : "";
-  let aliasVal = label?.alias ?? "";
+  let aliasVal = (label?.alias ?? "").replace(/\.fesen\.?$/i, "");
   let aliasIpVal = fixedIp ?? label?.ip ?? service.rules.ips[0]?.start ?? "";
   let conflictPort: number | null = firstFwd?.error === "conflict" ? firstFwd.local_port : null;
   let suggestedPort: number | null = firstFwd?.suggested_port ?? null;
@@ -83,29 +83,45 @@ export function customize(
     remarkInput.addEventListener("input", () => { remarkVal = remarkInput.value; });
     body.append(el("label", "", t("remark"), remarkInput));
 
-    const forwardStatusEl = el("span", "access-card-status mono");
+    const forwardPreviewEl = el("div", "flow-strip");
+    const forwardDotEl = el("span", "state-dot good");
     const syncForwardStatus = () => {
       const p = Number(localPortVal.trim());
       if (Number.isInteger(p) && p >= 1 && p <= 65535) {
         const tIp = targetIpVal.trim() || service.rules.ips[0]?.start || "";
         const tPort = targetPortVal.trim() || String(service.rules.ports[0]?.start ?? "");
-        forwardStatusEl.textContent = `127.0.0.1:${p} → ${tIp}:${tPort}`;
-        forwardStatusEl.classList.add("is-on");
+        forwardPreviewEl.replaceChildren(
+          el("span", "flow-node", `127.0.0.1:${p}`),
+          el("span", "flow-arrow", "→"),
+          el("span", "flow-node", `${tIp}:${tPort}`),
+        );
+        forwardPreviewEl.hidden = false;
+        forwardDotEl.hidden = false;
       } else {
-        forwardStatusEl.textContent = t("access_off");
-        forwardStatusEl.classList.remove("is-on");
+        forwardPreviewEl.hidden = true;
+        forwardDotEl.hidden = true;
       }
     };
     syncForwardStatus();
+
+    const turnOffHeadBtn = single && firstFwd ? button(t("access_turn_off"), () => {
+      if (state.busy) return;
+      clearPortErr();
+      void switchForwardPort(firstFwd.service, firstFwd.target_ip, firstFwd.target_port, 0).then(() => {
+        if (dialogOpen && editor.open) {
+          customize(service, labelFor(service.id, state.status), routing, focusPort, onDone);
+        }
+      });
+    }, "button sm ghost text-danger") : null;
+    if (turnOffHeadBtn) turnOffHeadBtn.disabled = state.busy;
 
     const forwardChildren: HTMLElement[] = [
       el(
         "div",
         "access-card-head",
-        el("span", "access-card-title", t("access_forward_title")),
-        forwardStatusEl,
+        el("span", "inline-tags", el("span", "access-card-title", t("access_forward_title")), forwardDotEl),
+        ...(turnOffHeadBtn ? [turnOffHeadBtn] : []),
       ),
-      el("p", "access-card-desc", t(focusPort && !routing ? "need_local_forward" : "access_forward_desc")),
     ];
 
     if (!single && existingFwds.length > 0) {
@@ -179,34 +195,27 @@ export function customize(
       void suggestFree(p);
     }, "button");
     suggestBtn.disabled = state.busy;
-    const portRow = el("div", "host-ip-row", localPortInput, suggestBtn);
-    if (single && firstFwd) {
-      const turnOffBtn = button(t("access_turn_off"), () => {
-        if (state.busy) return;
-        clearPortErr();
-        void switchForwardPort(firstFwd.service, firstFwd.target_ip, firstFwd.target_port, 0).then(() => {
-          if (dialogOpen && editor.open) {
-            customize(service, labelFor(service.id, state.status), routing, focusPort, onDone);
-          }
-        });
-      }, "button");
-      turnOffBtn.disabled = state.busy;
-      portRow.append(turnOffBtn);
-    }
-    forwardChildren.push(portRow);
-    body.append(el("div", "access-card", ...forwardChildren));
+    const portField = el("div", "input-affix", el("span", "input-prefix mono", "127.0.0.1:"), localPortInput);
+    const portRow = el("div", "host-ip-row", portField, suggestBtn);
+    forwardChildren.push(portRow, forwardPreviewEl);
+    body.append(el("div", focusPort && !routing ? "access-card is-priority" : "access-card", ...forwardChildren));
 
     if (routing) {
-      const aliasStatusEl = el("span", "access-card-status mono");
+      const aliasPreviewEl = el("div", "flow-strip");
+      const aliasDotEl = el("span", "state-dot good");
       const syncAliasStatus = () => {
         const preview = normalizeAliasPreview(aliasVal);
         const target = fixedIp ?? (aliasIpVal.trim() || service.rules.ips[0]?.start || "");
         if (preview) {
-          aliasStatusEl.textContent = target ? `${preview} → ${target}` : preview;
-          aliasStatusEl.classList.add("is-on");
+          aliasPreviewEl.replaceChildren(
+            el("span", "flow-node", preview),
+            ...(target ? [el("span", "flow-arrow", "→"), el("span", "flow-node", target)] : []),
+          );
+          aliasPreviewEl.hidden = false;
+          aliasDotEl.hidden = false;
         } else {
-          aliasStatusEl.textContent = t("access_off");
-          aliasStatusEl.classList.remove("is-on");
+          aliasPreviewEl.hidden = true;
+          aliasDotEl.hidden = true;
         }
       };
       syncAliasStatus();
@@ -220,19 +229,21 @@ export function customize(
         spellcheck: false,
       });
       aliasInput.addEventListener("input", () => {
-        aliasVal = aliasInput.value;
+        const cleaned = aliasInput.value.replace(/\.fesen\.?$/i, "");
+        if (cleaned !== aliasInput.value) aliasInput.value = cleaned;
+        aliasVal = cleaned;
         syncAliasStatus();
       });
+      const aliasField = el("div", "input-affix", aliasInput, el("span", "input-suffix mono", ".fesen"));
 
       const aliasChildren: HTMLElement[] = [
         el(
           "div",
           "access-card-head",
-          el("span", "access-card-title", t("access_alias_title")),
-          aliasStatusEl,
+          el("span", "inline-tags", el("span", "access-card-title", t("access_alias_title")), aliasDotEl),
         ),
-        el("p", "access-card-desc", t("access_alias_desc")),
-        aliasInput,
+        aliasField,
+        aliasPreviewEl,
       ];
 
       if (fixedIp === null) {

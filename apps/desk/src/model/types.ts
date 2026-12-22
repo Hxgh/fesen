@@ -195,6 +195,7 @@ export type Probe = {
     detail?: string;
     visible?: true;
   };
+  prev?: Probe["result"];
 };
 
 export type SourceInfo = {

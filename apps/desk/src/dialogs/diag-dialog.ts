@@ -108,21 +108,34 @@ function flowResultLabel(res: string): string {
   }
 }
 
-function formatLogMessage(entry: LogEntry): { title: string; meta?: string } {
+type ChainNode = { text: string; fail?: boolean };
+
+function formatLogMessage(entry: LogEntry): { title: string; meta?: string; chain?: ChainNode[] } {
   const msg = entry.message.trim();
   const zh = isZh();
+  const localLabel = zh ? "本机" : "Local";
 
   if (entry.scope === "flow") {
     const m = msg.match(/^dir=(\S+)\s+peer=(.+?)\s+target=(\S+)\s+tx=(\d+)\s+rx=(\d+)\s+ms=(\d+)\s+res=(\S+)$/);
     if (m) {
       const [, dir = "", peer = "", target = "", txStr = "0", rxStr = "0", msStr = "0", res = ""] = m;
-      const peerText = peer === "-" ? "" : `${peer} · `;
+      const hasPeer = peer !== "-";
+      const peerText = hasPeer ? `${peer} · ` : "";
       const tx = formatBytes(Number(txStr));
       const rx = formatBytes(Number(rxStr));
       const dur = formatDuration(Number(msStr));
+      let chain: ChainNode[] | undefined;
+      if (res === "Offline" || res === "DirectFailed") {
+        chain = [{ text: localLabel }, { text: hasPeer ? peer : (zh ? "对端" : "Peer"), fail: true }];
+      } else if (res === "TargetUnavailable" || res === "TargetTimeout") {
+        chain = hasPeer
+          ? [{ text: localLabel }, { text: peer }, { text: target, fail: true }]
+          : [{ text: localLabel }, { text: target, fail: true }];
+      }
       return {
         title: `${flowDirTagLabel(dir)} · ${peerText}${target}`,
         meta: `↑ ${tx}  ↓ ${rx} · ${dur} · ${flowResultLabel(res)}`,
+        chain,
       };
     }
   }
@@ -154,6 +167,14 @@ function formatLogMessage(entry: LogEntry): { title: string; meta?: string } {
       return {
         title: zh ? `虚拟网卡应用失败（第 ${fail[1] ?? "1"} 次重试）` : `TUN apply failed (attempt ${fail[1] ?? "1"})`,
         meta: fail[2],
+      };
+    }
+    const localFail = msg.match(/^local connect failed target=(\S+)\s+err=(.+)$/);
+    if (localFail) {
+      return {
+        title: zh ? "本地目标连接失败" : "Local target failed",
+        chain: [{ text: localLabel }, { text: localFail[1] ?? "", fail: true }],
+        meta: localFail[2],
       };
     }
   }
@@ -560,6 +581,14 @@ function renderLogsTab(body: HTMLElement) {
     );
     const msg = el("div", "diag-log-msg", formatted.title);
     const card = el("div", entry.level === "ERR" ? "diag-log-row is-err" : "diag-log-row", head, msg);
+    if (formatted.chain?.length) {
+      const strip = el("div", "flow-strip is-compact");
+      formatted.chain.forEach((node, idx) => {
+        if (idx > 0) strip.append(el("span", node.fail ? "flow-arrow is-fail" : "flow-arrow", node.fail ? "×" : "→"));
+        strip.append(el("span", node.fail ? "flow-node is-fail" : "flow-node", node.text));
+      });
+      card.append(strip);
+    }
     if (formatted.meta) {
       card.append(el("div", "diag-log-meta mono", formatted.meta));
     }

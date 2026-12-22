@@ -24,18 +24,20 @@
   padding: 0 10px;
   font-size: var(--fs-sm);
 }
-.button:hover:not(:disabled) {
-  background: var(--elevated);
-  border-color: var(--line-strong);
-}
 .button:disabled, button:disabled { opacity: 0.45; cursor: default; }
 .button.primary { background: var(--action); color: var(--on-action); border-color: transparent; }
-.button.primary:hover:not(:disabled) { background: var(--action-hover); border-color: transparent; }
 .button.ghost { color: var(--muted); border-color: transparent; background: transparent; }
-.button.ghost:hover:not(:disabled) {
-  color: var(--ink);
-  background: var(--soft);
-  border-color: transparent;
+@media (hover: hover) {
+  .button:hover:not(:disabled) {
+    background: var(--elevated);
+    border-color: var(--line-strong);
+  }
+  .button.primary:hover:not(:disabled) { background: var(--action-hover); border-color: transparent; }
+  .button.ghost:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--soft);
+    border-color: transparent;
+  }
 }
 .inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .spinning .icon { animation: fesen-spin 0.8s linear infinite; }
@@ -67,22 +69,24 @@
 .icon-btn.md { --btn-sz: var(--btn-md); --ico-sz: var(--ico-md); --btn-r: 7px; }
 .icon-btn.lg { --btn-sz: var(--btn-lg); --ico-sz: var(--ico-lg); --btn-r: 7px; }
 .icon-btn:disabled { opacity: 0.45; cursor: default; }
-.icon-btn.solid:hover:not(:disabled) {
-  background: var(--elevated);
-  border-color: var(--line-strong);
-}
 .icon-btn.ghost {
   background: transparent;
   border-color: transparent;
   color: var(--muted);
 }
-.icon-btn.ghost:hover:not(:disabled) {
-  background: var(--soft);
-  border-color: var(--line);
-  color: var(--ink);
-}
 .icon-btn.muted { color: var(--muted); }
-.icon-btn.muted:hover:not(:disabled) { color: var(--ink); }
+@media (hover: hover) {
+  .icon-btn.solid:hover:not(:disabled) {
+    background: var(--elevated);
+    border-color: var(--line-strong);
+  }
+  .icon-btn.ghost:hover:not(:disabled) {
+    background: var(--soft);
+    border-color: var(--line);
+    color: var(--ink);
+  }
+  .icon-btn.muted:hover:not(:disabled) { color: var(--ink); }
+}
 .icon-btn.accent,
 .icon-btn.solid.is-active,
 .icon-btn.ghost.is-active,
@@ -103,9 +107,11 @@
   color: var(--faint);
   transition: transform var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.icon-btn.dropdown:hover:not(:disabled) .dropdown-caret,
 .icon-btn.dropdown[aria-expanded="true"] .dropdown-caret {
   color: var(--ink);
+}
+@media (hover: hover) {
+  .icon-btn.dropdown:hover:not(:disabled) .dropdown-caret { color: var(--ink); }
 }
 .icon-btn.dropdown.is-active .dropdown-caret {
   color: currentColor;
@@ -115,10 +121,12 @@
 }
 .button.danger, .button.text-danger { color: var(--bad); }
 .button.danger { background: var(--bad-bg); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
-.button.danger:hover:not(:disabled), .button.text-danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--bad) 16%, transparent);
-  border-color: color-mix(in srgb, var(--bad) 45%, transparent);
-  color: var(--bad);
+@media (hover: hover) {
+  .button.danger:hover:not(:disabled), .button.text-danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--bad) 16%, transparent);
+    border-color: color-mix(in srgb, var(--bad) 45%, transparent);
+    color: var(--bad);
+  }
 }
 
 .workspace {
@@ -217,7 +225,9 @@
   background: var(--ink);
   border-radius: 2px;
 }
-.tabs button:hover { color: var(--ink); }
+@media (hover: hover) {
+  .tabs button:hover { color: var(--ink); }
+}
 .count {
   display: inline-flex;
   align-items: center;
@@ -251,7 +261,9 @@
 .badge.warn { color: var(--warn); background: var(--warn-bg); }
 .badge.bad { color: var(--bad); background: var(--bad-bg); }
 button.badge { cursor: pointer; transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease); }
-button.badge:hover:not(:disabled) { border-color: var(--line-strong); }
+@media (hover: hover) {
+  button.badge:hover:not(:disabled) { border-color: var(--line-strong); }
+}
 
 .empty {
   display: grid;
@@ -287,10 +299,12 @@ input:not([type="checkbox"]):not([type="radio"]), textarea, select {
   background: var(--surface);
   transition: border-color var(--dur-fast) var(--ease);
 }
-input:not([type="checkbox"]):not([type="radio"]):hover:not(:disabled):not(:focus-visible),
-textarea:hover:not(:disabled):not(:focus-visible),
-select:hover:not(:disabled):not(:focus-visible) {
-  border-color: var(--line-strong);
+@media (hover: hover) {
+  input:not([type="checkbox"]):not([type="radio"]):hover:not(:disabled):not(:focus-visible),
+  textarea:hover:not(:disabled):not(:focus-visible),
+  select:hover:not(:disabled):not(:focus-visible) {
+    border-color: var(--line-strong);
+  }
 }
 input:not([type="checkbox"]):not([type="radio"]):focus-visible, textarea:focus-visible, select:focus-visible {
   border-color: var(--ink);
@@ -317,8 +331,10 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; cursor:
   cursor: pointer;
 }
 .select-wrap select:disabled { opacity: 0.45; cursor: default; }
-.select-wrap:not(.lg) select:hover:not(:disabled):not(:focus-visible) {
-  background: color-mix(in srgb, var(--soft) 55%, var(--surface));
+@media (hover: hover) {
+  .select-wrap:not(.lg) select:hover:not(:disabled):not(:focus-visible) {
+    background: color-mix(in srgb, var(--soft) 55%, var(--surface));
+  }
 }
 .select-wrap > .icon {
   position: absolute;
@@ -383,7 +399,9 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; cursor:
   outline-offset: 2px;
 }
 .switch[data-offline="true"] { opacity: 0.48; }
-.switch[data-offline="true"]:hover { opacity: 0.72; }
+@media (hover: hover) {
+  .switch[data-offline="true"]:hover { opacity: 0.72; }
+}
 .switch-fraction {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;

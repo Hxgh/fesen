@@ -357,7 +357,6 @@ export function openSettings() {
           }),
           createSettingsItem({
             title: t("restore_shares"),
-            sub: t("restore_shares_desc"),
             control: createSwitchControl({
               checked: prefAutoShare,
               label: t("restore_shares"),
@@ -381,7 +380,6 @@ export function openSettings() {
         const backupItems: HTMLElement[] = [
           createSettingsItem({
             title: t("cloud_backup"),
-            sub: t("cloud_backup_desc"),
             control: createSwitchControl({
               checked: prefCloudBackup,
               label: t("cloud_backup"),

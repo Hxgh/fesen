@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { osBadge, targetOsPill } from "../../../../packages/ui/icons.js";
+import { icon, osBadge, targetOsPill } from "../../../../packages/ui/icons.js";
 import { groupByHost, meaningfulHostName, resolveHostOs, singleIp } from "../../../../packages/ui/host-card.js";
 import { toggleCollapsed } from "../app/runtime";
 import { customize } from "../dialogs/access-dialog";
@@ -7,7 +7,7 @@ import { accessIpFor, effectiveKind, endpoint, kindBadgeText, ranges, sourceText
 import { isCollapsed, labelFor, probes, serviceKey, state } from "../model/state";
 import type { HostOs, Label, Offering, SourceInfo, Status } from "../model/types";
 import { collapseToggle, el } from "../ui/dom";
-import { hostProbeBadge, portConflictPill, probeVisual, rowActions } from "./service-actions";
+import { hostProbeBadge, portConflictIcon, portConflictPill, probeVisual, rowActions } from "./service-actions";
 
 export type HostEntry =
   | { grouped: true; ip: string; items: Offering[] }
@@ -47,24 +47,30 @@ function buildRemotePortRows(
     const rowRawName = label?.remark || service.name;
     const rawSub = rowRawName !== rawHostName ? meaningfulHostName(rowRawName, ip, hostOs) : "";
     const subName = rawSub.toUpperCase() === kindBadgeText(kind) ? "" : rawSub;
+    const fwdInline = singleFwd && singleFwd.error !== "conflict"
+      ? el("span", "fwd-inline", icon("cornerRight"), `:${singleFwd.local_port}` === portText ? "127.0.0.1" : `127.0.0.1:${singleFwd.local_port}`)
+      : null;
+    if (fwdInline && singleFwd) {
+      const tip = `127.0.0.1:${singleFwd.local_port} ← ${ip}${portText}`;
+      fwdInline.title = tip;
+      fwdInline.setAttribute("aria-label", tip);
+    }
     const row = el(
       "div",
       "port-row",
       el(
         "div",
         "port-main",
-        el("span", "port-num", singleFwd ? `127.0.0.1:${singleFwd.local_port}` : portText),
-        el("span", "proto-tag", kindBadgeText(kind)),
-        ...(httpTag ? [httpTag] : []),
+        el("span", "port-num", portText),
+        el("span", "inline-tags", el("span", "proto-tag", kindBadgeText(kind)), ...(httpTag ? [httpTag] : [])),
         ...(singleFwd?.error === "conflict"
-          ? [portConflictPill(singleFwd)]
-          : singleFwd
-            ? [el("span", "port-subname mono", `← ${portText}`)]
+          ? [portConflictIcon(singleFwd)]
+          : fwdInline
+            ? [fwdInline]
             : svcAccess !== firstAccess
               ? [el("span", "port-subname mono", svcAccess)]
-              : subName
-                ? [el("span", "port-subname", subName)]
-                : []),
+              : []),
+        ...(subName ? [el("span", "port-subname", subName)] : []),
       ),
       el(
         "div",
@@ -101,15 +107,17 @@ function groupSubSingleRow(service: Offering, data: Status, routing: boolean) {
   }
 
   const hostOsPill = targetOsPill(os);
-  const tags: HTMLElement[] = [];
-  if (hostOsPill) tags.push(hostOsPill);
-  if (kind !== "tcp") tags.push(el("span", "proto-tag", kindBadgeText(kind)));
-  if (httpTag) tags.push(httpTag);
+  const coreTags: HTMLElement[] = [];
+  if (hostOsPill) coreTags.push(hostOsPill);
+  if (kind !== "tcp") coreTags.push(el("span", "proto-tag", kindBadgeText(kind)));
+  if (httpTag) coreTags.push(httpTag);
+  const tags: HTMLElement[] = coreTags.length ? [el("span", "inline-tags", ...coreTags)] : [];
   if (singleFwd?.error === "conflict") {
-    tags.push(portConflictPill(singleFwd));
+    tags.push(portConflictIcon(singleFwd));
   } else if (!singleFwd && overlapped) {
-    const ov = el("span", "badge warn", t("overlap"));
+    const ov = el("span", "tag-ico is-warn", icon("swap"));
     ov.title = t("local_overlap");
+    ov.setAttribute("aria-label", t("local_overlap"));
     tags.push(ov);
   }
 
@@ -151,14 +159,16 @@ function groupSubHostBlock(owner: string, ip: string, items: Offering[], data: S
   const probeAll = hostProbeBadge(items, data, routing);
 
   const hostOsPill = targetOsPill(hostOs);
+  const hasHealth = probeAll?.dataset.hasHealth === "1";
   const titleParts: HTMLElement[] = [
     el("p", "endpoint", firstAccess),
     ...(hostOsPill ? [hostOsPill] : []),
-    el("span", "count", String(items.length)),
+    ...(!hasHealth ? [el("span", "count", String(items.length))] : []),
   ];
   if (overlapped) {
-    const ov = el("span", "badge warn", t("overlap"));
+    const ov = el("span", "tag-ico is-warn", icon("swap"));
     ov.title = t("local_overlap");
+    ov.setAttribute("aria-label", t("local_overlap"));
     titleParts.push(ov);
   }
   const metaParts: (HTMLElement | string)[] = [];
@@ -244,12 +254,13 @@ export function renderDeviceBucket(
 
   const label = includeMember ? bucket.src.text : bucket.src.deviceLabel;
   const devOsEl = osBadge(bucket.src.osType, { fallback: "device" });
+  const hasHealth = probeAll?.dataset.hasHealth === "1";
   const titleLine = el(
     "div",
     "host-title-line",
     ...(devOsEl ? [devOsEl] : []),
     el("span", bucket.src.self && includeMember ? "device-card-title self" : "device-card-title", label),
-    el("span", "count", String(bucket.items.length)),
+    ...(!hasHealth ? [el("span", "count", String(bucket.items.length))] : []),
   );
   const head = el(
     "div",
@@ -298,13 +309,16 @@ export function flatRemoteRow(
   const tags: HTMLElement[] = [];
   const hostOsPill = targetOsPill(os);
   if (hostOsPill) tags.push(hostOsPill);
-  if (kind !== "tcp") tags.push(el("span", "proto-tag", kindBadgeText(kind)));
-  if (httpTag) tags.push(httpTag);
+  const protoTags: HTMLElement[] = [];
+  if (kind !== "tcp") protoTags.push(el("span", "proto-tag", kindBadgeText(kind)));
+  if (httpTag) protoTags.push(httpTag);
+  if (protoTags.length) tags.push(el("span", "inline-tags", ...protoTags));
   if (singleFwd?.error === "conflict") {
-    tags.push(el("span", "badge warn", t("conflict")));
+    tags.push(portConflictIcon(singleFwd));
   } else if (!singleFwd && overlapped) {
-    const ov = el("span", "badge warn", t("overlap"));
+    const ov = el("span", "tag-ico is-warn", icon("swap"));
     ov.title = t("local_overlap");
+    ov.setAttribute("aria-label", t("local_overlap"));
     tags.push(ov);
   }
 

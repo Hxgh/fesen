@@ -16,15 +16,17 @@ export function confirmRemoveShare(share: Share) {
   const cleanName = ip
     ? meaningfulHostName(trimmedName, ip, share.host_os ?? null)
     : (trimmedName !== addr ? trimmedName : "");
+  const live = isActiveShare(share.id, state.status);
+  const headRight = el(
+    "span",
+    "inline-tags",
+    ...(live ? [el("span", "state-dot good", t("published"))] : []),
+    el("span", "proto-tag", effectiveKind(share).toUpperCase()),
+  );
   const card = el(
     "div",
     "confirm-card",
-    el(
-      "div",
-      "confirm-head",
-      el("span", "confirm-addr", addr),
-      el("span", "proto-tag", effectiveKind(share).toUpperCase()),
-    ),
+    el("div", "confirm-head", el("span", "confirm-addr", addr), headRight),
     ...(cleanName ? [el("span", "confirm-name", cleanName)] : []),
   );
   edit(
@@ -33,16 +35,12 @@ export function confirmRemoveShare(share: Share) {
     () => {
       void act({ op: "remove", id: share.id }, () => editor.close());
     },
-    el("p", "muted", t("confirm_remove_body")),
     card,
   );
 }
 
 export function confirmRemoveHost(ip: string, cleanName: string, items: Share[]) {
   state.message = "";
-  const prompt = cleanName
-    ? t("confirm_remove_host_named").replace("{host}", cleanName).replace("{n}", String(items.length))
-    : t("confirm_remove_host_body").replace("{n}", String(items.length));
   const sorted = [...items].sort((a, b) => (a.rules.ports[0]?.start ?? 0) - (b.rules.ports[0]?.start ?? 0));
   const card = el(
     "div",
@@ -53,15 +51,18 @@ export function confirmRemoveHost(ip: string, cleanName: string, items: Share[])
       el("span", "confirm-addr", ip),
       el("span", "count", t("ports_count").replace("{n}", String(items.length))),
     ),
-    el("div", "confirm-ports", ...sorted.map((s) => el("span", "confirm-port", `:${ranges(s.rules.ports)}`))),
+    ...(cleanName ? [el("span", "confirm-name", cleanName)] : []),
+    el("div", "confirm-ports", ...sorted.map((s) => {
+      const active = isActiveShare(s.id, state.status);
+      return el("span", "confirm-port", ...(active ? [el("span", "confirm-port-dot")] : []), `:${ranges(s.rules.ports)}`);
+    })),
   );
   edit(
     t("confirm_remove_host"),
-    submit(t("remove_host"), "danger"),
+    submit(`${t("remove")} (${items.length})`, "danger"),
     () => {
       void act({ op: "remove_many", ids: items.map((s) => s.id) }, () => editor.close());
     },
-    el("p", "muted", prompt),
     card,
   );
 }
@@ -176,7 +177,16 @@ export function confirmConnectAndShare(targetLabel: string, shareReq: Request) {
 
   showDialog(
     t("connect_prompt_title"),
-    [el("p", "muted", t("connect_prompt_body").replace("{target}", targetLabel))],
+    [
+      el(
+        "div",
+        "flow-strip",
+        el("span", "flow-node", t("flow_connect_server")),
+        el("span", "flow-arrow", "→"),
+        el("span", "flow-node", t("flow_enable_share")),
+      ),
+      el("div", "confirm-card", el("span", "confirm-addr", targetLabel)),
+    ],
     [cancelBtn, confirmBtn],
     true,
   );
@@ -502,7 +512,11 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
 
     const portsBox = el("div", "ports-box");
     if (items.length >= 6) portsBox.dataset.multi = "1";
-    if (emptyDetect && !items.length) portsBox.append(el("div", "ports-empty-note", t("host_none_open")));
+    if (emptyDetect && !items.length) {
+      const inlineDeepBtn = button(t("deep_scan_short"), () => void detectCommonServices(true), "button sm");
+      inlineDeepBtn.disabled = probingAll || state.busy || !isUsableHostIp(ipVal.trim());
+      portsBox.append(el("div", "ports-empty-note", el("span", "", t("host_none_open")), inlineDeepBtn));
+    }
     for (const item of items) {
       const cb = el("input");
       Object.assign(cb, { type: "checkbox", checked: item.checked, disabled: probingAll || state.busy });
@@ -611,6 +625,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       if (e.key === "Enter") { e.preventDefault(); commitPortInput(true); }
     });
     portsBox.append(portInput);
+    if (emptyDetect && !items.length && !probingAll) deepBtn.hidden = true;
     const portsHead = el(
       "div",
       "host-ip-head",
@@ -649,7 +664,13 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       const ipsText = ipVal.trim();
       if (!ipsText) { localError = t("invalid_host_ip"); draw(); return; }
       const chosen = items.filter((c) => c.checked);
-      if (!chosen.length) { localError = t(manageMode ? "host_select_or_remove" : "select_one_service"); draw(); return; }
+      if (!chosen.length) {
+        if (manageMode) {
+          confirmRemoveHost(initialIp, meaningfulHostName(oldHostName, initialIp, null), initialExisting);
+          return;
+        }
+        localError = t("select_one_service"); draw(); return;
+      }
       localError = "";
       const singleHost = isUsableHostIp(ipsText);
       const allDiscrete = chosen.every((c) => c.port !== undefined);
@@ -684,23 +705,27 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       }
     }, "button primary");
 
-    function updateSubmit() {
-      const count = items.filter((c) => c.checked).length;
-      const removeCount = manageMode ? items.filter((c) => c.saved && !c.checked).length : 0;
-      if (manageMode) {
-        saveBtn.textContent = removeCount > 0 ? `${t("save")} (-${removeCount})` : count > 1 ? `${t("save")} (${count})` : t("save");
-      } else {
-        saveBtn.textContent = count > 1 ? `${t("save")} (${count})` : t("save");
-      }
-      saveBtn.disabled = probingAll || state.busy || (count === 0 && !portDraft.trim());
-    }
-    syncHeaderMeta();
-    updateSubmit();
-
     const removeHostBtn = manageMode
       ? button(t("remove_host"), () => confirmRemoveHost(initialIp, meaningfulHostName(oldHostName, initialIp, null), initialExisting), "button ghost text-danger leading")
       : null;
     if (removeHostBtn) removeHostBtn.disabled = probingAll || state.busy;
+    function updateSubmit() {
+      const count = items.filter((c) => c.checked).length;
+      const removeCount = manageMode ? items.filter((c) => c.saved && !c.checked).length : 0;
+      const willDeleteHost = manageMode && count === 0 && !portDraft.trim();
+      saveBtn.className = willDeleteHost ? "button danger" : "button primary";
+      if (removeHostBtn) removeHostBtn.hidden = willDeleteHost;
+      if (willDeleteHost) {
+        saveBtn.textContent = t("remove_host");
+      } else if (manageMode) {
+        saveBtn.textContent = removeCount > 0 ? `${t("save")} (-${removeCount})` : count > 1 ? `${t("save")} (${count})` : t("save");
+      } else {
+        saveBtn.textContent = count > 1 ? `${t("save")} (${count})` : t("save");
+      }
+      saveBtn.disabled = probingAll || state.busy || (!manageMode && count === 0 && !portDraft.trim());
+    }
+    syncHeaderMeta();
+    updateSubmit();
     const footer = el(
       "div",
       "dialog-footer",

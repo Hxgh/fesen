@@ -41,7 +41,9 @@
   cursor: pointer;
   transition: opacity var(--dur-fast) var(--ease);
 }
-.deep-scan-btn:hover:not(:disabled) { text-decoration: underline; }
+@media (hover: hover) {
+  .deep-scan-btn:hover:not(:disabled) { text-decoration: underline; }
+}
 .deep-scan-btn:disabled { opacity: 0.4; cursor: default; }
 
 .ports-box {
@@ -81,9 +83,10 @@
   border-radius: var(--radius-sm);
   background: var(--track);
 }
+.access-card.is-priority { border-color: var(--line-strong); }
 .access-card-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
@@ -93,23 +96,6 @@
   font-weight: 600;
   color: var(--ink);
   flex: none;
-}
-.access-card-status {
-  font-size: var(--fs-xs);
-  color: var(--faint);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.access-card-status.is-on {
-  color: var(--ink);
-  font-weight: 560;
-}
-.access-card-desc {
-  font-size: var(--fs-xs);
-  color: var(--muted);
-  line-height: 1.4;
 }
 .fwd-chip {
   display: flex;
@@ -181,7 +167,17 @@
   font-size: var(--fs-md);
 }
 .ports-box input.port-inline-input:focus { border: 0; outline: none; }
-.ports-empty-note { padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: var(--fs-sm); color: var(--muted); }
+.ports-empty-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
 
 /* Compact web preview dialog: single 42px bar + 100% content area + expand toggle */
 #site-dialog {
@@ -215,6 +211,7 @@
 .site-tools { display: flex; align-items: center; gap: 4px; flex: none; }
 .site-tools .icon-btn { --btn-sz: var(--btn-md); }
 #site-stage { min-height: 0; display: grid; place-items: center; padding: 0 12px; text-align: center; color: var(--muted); font-size: var(--fs-md); }
+.site-error-box { display: grid; justify-items: center; gap: 12px; max-width: 100%; }
 
 .host-ip-row .button { height: var(--ctl-input); flex: none; }
 .inline-port-alert {
@@ -553,9 +550,11 @@
   color: var(--muted);
   white-space: nowrap;
 }
-.diag-drop-icon-btn:hover:not(:disabled) {
-  background: var(--bad-bg);
-  color: var(--bad);
+@media (hover: hover) {
+  .diag-drop-icon-btn:hover:not(:disabled) {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
 }
 .diag-log-bar {
   flex: none;
@@ -592,10 +591,12 @@
   color: var(--ink);
   font-weight: 600;
 }
-.diag-clear-btn:hover:not(:disabled) {
-  background: var(--bad-bg);
-  border-color: color-mix(in srgb, var(--bad) 36%, var(--line));
-  color: var(--bad);
+@media (hover: hover) {
+  .diag-clear-btn:hover:not(:disabled) {
+    background: var(--bad-bg);
+    border-color: color-mix(in srgb, var(--bad) 36%, var(--line));
+    color: var(--bad);
+  }
 }
 .diag-log-list {
   flex: 1;
@@ -681,16 +682,38 @@
 
 @media (max-width: 640px) {
   .host-sub-head { padding: calc(var(--pad-card-y) - 2px) var(--pad-card-x); }
-  .device-sub-row { padding: 5px var(--pad-card-x) 5px var(--sub-indent); }
+  .host-sub-head:has(> .host-controls > .icon-btn:last-child) { padding-right: 4px; }
+  .device-sub-row { padding: 5px var(--pad-card-x); }
+  .device-sub-row:has(> .service-actions > .icon-btn:last-child) { padding-right: 4px; }
   .host-sub-ports .port-row { padding-left: var(--sub-indent); }
   .port-row-wrap .probe-note { padding: 0 var(--pad-card-x) 6px; }
   .host-card.collapsible > .host-ports .port-row-wrap .probe-note,
   .host-sub-ports .port-row-wrap .probe-note { padding-left: var(--sub-indent); }
-  #site-dialog { width: calc(100% - 16px); height: min(560px, calc(100dvh - var(--dialog-top) - var(--dialog-bottom))); }
+  .access-card-head { flex-wrap: wrap; gap: 2px 8px; }
+  .fwd-chip > span { min-width: 0; overflow-wrap: anywhere; }
+  .diag-header { gap: 8px; padding-inline: 14px 10px; }
+  .diag-head-left { gap: 8px; }
+  .diag-head-tabs button { padding: 0 8px; }
+  .diag-hero-sub { white-space: normal; overflow-wrap: anywhere; }
+  .diag-flow-row { flex-wrap: wrap; gap: 6px 8px; padding: 9px 10px; }
+  .diag-flow-main { flex: 1 1 180px; }
+  .diag-flow-target { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .diag-flow-sub { padding-left: 20px; }
+  .diag-flow-side { margin-left: auto; }
+  .diag-log-bar { flex-wrap: wrap; gap: 6px 8px; }
+  .diag-log-actions { margin-left: auto; }
+  .diag-log-list { min-height: 160px; max-height: calc(100dvh - var(--dialog-top) - var(--dialog-bottom) - 148px); }
+  #site-dialog {
+    width: calc(100% - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+    height: min(560px, calc(100dvh - var(--dialog-top) - var(--dialog-bottom)));
+  }
   .site-expand-btn { display: none; }
 }
 @media (pointer: coarse) {
-  .list-toolbar { --tb-h: max(var(--ctl-sm), 32px); }
+  .list-toolbar { --tb-h: max(var(--ctl-sm), 38px); }
+  .diag-verbose-btn { height: max(var(--btn-sm), 34px); padding: 0 10px; }
+  .diag-filter-seg { height: max(var(--ctl-sm), 34px); }
+  .diag-filter-seg button { height: calc(max(var(--ctl-sm), 34px) - 6px); }
   .device-sub-row { min-height: max(var(--row-sub), 46px); padding-block: 6px; }
   .account-head { min-height: 30px; }
   .flat-row { min-height: max(var(--row-flat), 42px); padding-block: 5px; }

@@ -89,6 +89,7 @@ export function showSiteDialog(
   valid: () => boolean,
   report: (result: "visible" | { error: string }) => void,
   accessPort?: number,
+  onOpenExternal?: () => void,
 ) {
   stop();
   invalidate = valid;
@@ -132,7 +133,34 @@ export function showSiteDialog(
       stop();
       if (e === "cancelled" || e === "closed") { dialog.close(); return; }
       const error = typeof e === "string" ? e : "browser_failed";
-      stage.textContent = failure(error);
+      if (error === "preview_redirect_blocked") {
+        const box = document.createElement("div");
+        box.className = "site-error-box";
+        const strip = document.createElement("div");
+        strip.className = "flow-strip";
+        const from = document.createElement("span");
+        from.className = "flow-node";
+        from.textContent = `${access}:${accessPort ?? target.port}`;
+        const arrow = document.createElement("span");
+        arrow.className = "flow-arrow";
+        arrow.textContent = "↗";
+        const to = document.createElement("span");
+        to.className = "flow-node";
+        to.textContent = t("preview_redirect_blocked");
+        strip.append(from, arrow, to);
+        box.append(strip);
+        if (onOpenExternal) {
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "button primary";
+          openBtn.textContent = t("open_browser");
+          openBtn.addEventListener("click", () => { dialog.close(); onOpenExternal(); });
+          box.append(openBtn);
+        }
+        stage.replaceChildren(box);
+      } else {
+        stage.textContent = failure(error);
+      }
       setState("problem", t("unavailable"));
       report({ error });
     } finally {

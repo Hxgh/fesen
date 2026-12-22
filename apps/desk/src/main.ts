@@ -135,16 +135,21 @@ window.addEventListener("keydown", (event) => {
 function confirmDisconnect(data: Status) {
   const shares = data.active.length;
   const flows = data.active_flows ?? 0;
-  const msg = shares > 0 && flows > 0
-    ? t("confirm_disconnect_busy").replace("{shares}", String(shares)).replace("{flows}", String(flows))
-    : shares > 0
-      ? t("confirm_disconnect_shares").replace("{shares}", String(shares))
-      : flows > 0
-        ? t("confirm_disconnect_flows").replace("{flows}", String(flows))
-        : t("confirm_disconnect_idle");
+  if (shares === 0 && flows === 0) {
+    void act({ op: "stop" }, () => {
+      notify(t("status_disconnected"), false, {
+        label: t("connect_now"),
+        onClick: () => void act({ op: "start" }),
+      });
+    });
+    return;
+  }
+  const impacts: HTMLElement[] = [];
+  if (shares > 0) impacts.push(el("span", "impact-chip is-warn", t("impact_pause_shares").replace("{n}", String(shares))));
+  if (flows > 0) impacts.push(el("span", "impact-chip is-bad", t("impact_drop_flows").replace("{n}", String(flows))));
   showDialog(
     t("confirm_disconnect_title"),
-    [el("p", "muted", msg)],
+    [el("div", "impact-strip", ...impacts)],
     [
       button(t("cancel"), () => editor.close(), "button"),
       button(t("disconnect_now"), () => {

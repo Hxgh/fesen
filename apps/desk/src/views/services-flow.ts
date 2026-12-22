@@ -148,10 +148,10 @@ function flatUnifiedList(localShares: Share[], remoteServices: Offering[], data:
 }
 
 function restorePromptCard(profile: DeviceProfile) {
-  const bodyText = t("restore_banner_body")
-    .replace("{shares}", String(profile.shares.length))
-    .replace("{forwards}", String(profile.forwards.length));
   const osEl = osBadge(profile.os, { fallback: "device", local: true, prefix: t("badge_local") });
+  const chips: HTMLElement[] = [];
+  if (profile.shares.length) chips.push(el("span", "impact-chip", t("restore_shares_chip").replace("{n}", String(profile.shares.length))));
+  if (profile.forwards.length) chips.push(el("span", "impact-chip", t("restore_forwards_chip").replace("{n}", String(profile.forwards.length))));
   return el(
     "div",
     "restore-card",
@@ -165,7 +165,7 @@ function restorePromptCard(profile: DeviceProfile) {
         el("span", "restore-title", t("restore_banner_title")),
         el("span", "mono muted", `#${profile.machine_id.slice(0, 6)}`),
       ),
-      el("p", "muted", bodyText),
+      ...(chips.length ? [el("div", "impact-strip", ...chips)] : []),
     ),
     el(
       "div",

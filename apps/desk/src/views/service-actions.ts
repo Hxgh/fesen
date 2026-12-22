@@ -9,7 +9,7 @@ import { confirmRemoveShare, openAddShare } from "../dialogs/share-dialog";
 import { showSiteDialog } from "../dialogs/site-dialog";
 import { accessIpFor, addresses, effectiveKind, kindBadgeText, mapsForService, toInt, toIp } from "../model/net";
 import { forwardFor, forwardsOfService, labelFor, probes, serviceKey, state } from "../model/state";
-import type { LocalForwardStatus, MenuEntry, Offering, Probe, Share, Status } from "../model/types";
+import type { IconName, LocalForwardStatus, MenuEntry, Offering, Probe, Share, Status } from "../model/types";
 import { button, el, field, notify, str, submit } from "../ui/dom";
 import { tool } from "../ui/dom";
 
@@ -18,7 +18,7 @@ export async function testConnection(service: Offering, ip: string, port: number
   const previous = probes.get(key);
   if (state.busy || !state.status?.online || (previous && previous.result === undefined)) return;
   const kind = effectiveKind(service);
-  const current: Probe = { ip, port, access: accessIpFor(service.id, ip, state.status), kind };
+  const current: Probe = { ip, port, access: accessIpFor(service.id, ip, state.status), kind, prev: previous?.result };
   probes.set(key, current);
   render(true);
   try {
@@ -36,6 +36,7 @@ export async function testConnection(service: Offering, ip: string, port: number
   } catch (error) {
     current.result = { error: typeof error === "string" ? error : "internal" };
   }
+  current.prev = undefined;
   if (probes.get(key) === current) render(true);
 }
 
@@ -79,6 +80,17 @@ function probeSpinner(): SVGSVGElement {
   return svg;
 }
 
+function probeErrorIcon(code?: string): IconName {
+  if (code === "target_unavailable") return "xCircle";
+  if (code === "target_timeout") return "clock";
+  if (code === "direct_failed" || code === "offline") return "unlink";
+  return "alert";
+}
+
+function probeErrorTone(code?: string): "is-icon-warn" | "is-icon-bad" {
+  return code === "target_timeout" || code === "conflict" ? "is-icon-warn" : "is-icon-bad";
+}
+
 export function hostProbeBadge(items: Offering[], data: Status, routing: boolean): HTMLElement | null {
   const testable = items.filter((s) => singleIp(s) !== null && singlePort(s) !== null);
   if (!testable.length) return null;
@@ -88,18 +100,27 @@ export function hostProbeBadge(items: Offering[], data: Status, routing: boolean
   let badCount = 0;
   let firstOkRtt: number | undefined;
   let firstErr: string | undefined;
+  let firstErrCode: string | undefined;
+  const segStates: string[] = [];
   for (const s of testable) {
-    const res = probes.get(serviceKey(s))?.result;
+    const p = probes.get(serviceKey(s));
+    const isProbing = !!p && !p.result;
+    if (isProbing) pendingCount += 1;
+    const res = p?.result ?? p?.prev;
     if (!res) {
-      if (probes.has(serviceKey(s))) pendingCount += 1;
+      segStates.push(isProbing ? "pending" : "");
       continue;
     }
     const httpBad = res.httpStatus !== undefined && (res.httpStatus < 200 || res.httpStatus >= 400);
     if (res.error || httpBad) {
       badCount += 1;
+      segStates.push(isProbing ? "bad pending" : "bad");
       firstErr ??= res.error ? failure(res.error) : `HTTP ${res.httpStatus}`;
+      firstErrCode ??= res.error;
+      if (res.rttMs !== undefined) firstOkRtt ??= res.rttMs;
     } else {
       okCount += 1;
+      segStates.push(isProbing ? "ok pending" : "ok");
       firstOkRtt ??= res.rttMs;
     }
   }
@@ -107,7 +128,7 @@ export function hostProbeBadge(items: Offering[], data: Status, routing: boolean
   const doneCount = okCount + badCount;
   const pending = pendingCount > 0;
 
-  if (pending) {
+  if (pending && (testable.length === 1 || doneCount === 0)) {
     const badge = el("button", "probe-badge is-pending", probeSpinner()) as HTMLButtonElement;
     badge.type = "button";
     badge.title = t("test_host");
@@ -127,50 +148,53 @@ export function hostProbeBadge(items: Offering[], data: Status, routing: boolean
     return badge;
   }
 
-  if (testable.length === 1 && badCount === 0 && firstOkRtt === undefined) {
+  if (testable.length === 1) {
     const s = testable[0]!;
     const ip = singleIp(s)!;
     const port = singlePort(s)!;
     const fwd = forwardFor(s.id, ip, port, data);
-    const tone = (routing || !!fwd?.active) ? "good" : "";
-    const badge = el("button", `probe-badge is-ok${tone ? ` ${tone}` : ""}`, icon("check")) as HTMLButtonElement;
-    badge.type = "button";
-    badge.title = `${t("test_host")} · ${t("reachable")}`;
-    badge.setAttribute("aria-label", `${t("test_host")}：${t("reachable")}`);
+    let badge: HTMLButtonElement;
+    if (badCount === 1 && (firstErrCode || firstOkRtt === undefined)) {
+      const label = firstErr ?? t("unavailable");
+      badge = el("button", `probe-badge ${probeErrorTone(firstErrCode)}`, icon(probeErrorIcon(firstErrCode))) as HTMLButtonElement;
+      badge.type = "button";
+      badge.title = `${t("test_host")} · ${label}`;
+      badge.setAttribute("aria-label", `${t("test_host")}：${label}`);
+    } else if (firstOkRtt === undefined) {
+      const tone = (routing || !!fwd?.active) ? "good" : "";
+      badge = el("button", `probe-badge is-ok${tone ? ` ${tone}` : ""}`, icon("check")) as HTMLButtonElement;
+      badge.type = "button";
+      badge.title = `${t("test_host")} · ${t("reachable")}`;
+      badge.setAttribute("aria-label", `${t("test_host")}：${t("reachable")}`);
+    } else {
+      const caption = `${firstOkRtt}ms`;
+      badge = el("button", "probe-badge is-rtt", caption) as HTMLButtonElement;
+      badge.type = "button";
+      badge.title = `${t("test_host")} · ${firstErr ? `${firstErr} · ` : ""}${caption}`;
+      badge.setAttribute("aria-label", `${t("test_host")}：${caption}`);
+    }
     badge.disabled = !data.online || state.busy;
     badge.addEventListener("click", () => testHostServices(items));
     return badge;
   }
 
-  let caption: string;
-  let tone = "";
-  if (testable.length === 1) {
-    if (badCount === 1) {
-      caption = firstErr ?? t("unavailable");
-      tone = "bad";
-    } else {
-      caption = `${firstOkRtt}ms`;
-      const s = testable[0]!;
-      const ip = singleIp(s)!;
-      const port = singlePort(s)!;
-      const fwd = forwardFor(s.id, ip, port, data);
-      tone = (routing || !!fwd?.active) ? "good" : "";
-    }
-  } else if (badCount === testable.length) {
-    caption = `0/${testable.length}`;
-    tone = "bad";
-  } else if (badCount > 0) {
-    caption = `${okCount}/${testable.length}`;
-    tone = "warn";
-  } else {
-    caption = `${okCount}/${testable.length}`;
-    tone = "good";
+  const ratio = `${okCount}/${testable.length}`;
+  const showSeg = testable.length <= 8;
+  const children: HTMLElement[] = [];
+  if (showSeg) {
+    const segBar = el("span", "seg-bar", ...segStates.map((st) => el("i", st)));
+    segBar.setAttribute("aria-hidden", "true");
+    children.push(segBar);
   }
-
-  const badge = button(caption, () => testHostServices(items), `probe-badge badge ${tone}`);
-  badge.title = `${t("test_host")} · ${caption}`;
-  badge.setAttribute("aria-label", `${t("test_host")}：${caption}`);
-  badge.disabled = !data.online || state.busy;
+  children.push(el("span", pending && !showSeg ? "is-pulsing" : "", ratio));
+  const badge = el("button", pending ? "probe-badge is-health is-reprobing" : "probe-badge is-health", ...children) as HTMLButtonElement;
+  badge.type = "button";
+  badge.dataset.hasHealth = "1";
+  if (pending) badge.setAttribute("data-pending", "true");
+  badge.title = `${t("test_host")} · ${ratio}`;
+  badge.setAttribute("aria-label", `${t("test_host")}：${ratio}`);
+  badge.disabled = pending || !data.online || state.busy;
+  badge.addEventListener("click", () => testHostServices(items));
   return badge;
 }
 
@@ -285,7 +309,7 @@ export function openWebPreview(service: Share, owner?: string) {
             : result,
         });
         render(true);
-      }, accessPort);
+      }, accessPort, () => runServiceAction(service, owner, "browser", t("open_browser")));
     };
 
     const existing = owner ? forwardFor(service.id, ip, port, state.status) : undefined;
@@ -441,52 +465,75 @@ export function probeVisual(service: Offering, data: Status, routing: boolean) {
     badge.setAttribute("aria-label", `${t("refresh_status")}：${t("reachable")}`);
     badge.disabled = !data.online;
     badge.addEventListener("click", () => chooseTarget(service, t("test_connection"), (ip, port) => void testConnection(service, ip, port), probe));
+  } else if (errCode) {
+    const caption = failure(errCode);
+    badge = el("button", `probe-badge ${probeErrorTone(errCode)}`, icon(probeErrorIcon(errCode))) as HTMLButtonElement;
+    badge.type = "button";
+    badge.title = `${caption} · ${t("reprobe")}`;
+    badge.setAttribute("aria-label", `${t("refresh_status")}：${caption}`);
+    badge.disabled = !data.online;
+    badge.addEventListener("click", () => chooseTarget(service, t("test_connection"), (ip, port) => void testConnection(service, ip, port), probe));
+  } else if (httpBad && result.rttMs === undefined) {
+    const caption = `HTTP ${http}`;
+    badge = el("button", "probe-badge is-icon-bad", icon("alert")) as HTMLButtonElement;
+    badge.type = "button";
+    badge.title = `${caption} · ${t("reprobe")}`;
+    badge.setAttribute("aria-label", `${t("refresh_status")}：${caption}`);
+    badge.disabled = !data.online;
+    badge.addEventListener("click", () => chooseTarget(service, t("test_connection"), (ip, port) => void testConnection(service, ip, port), probe));
   } else {
-    let caption: string;
-    let tone = "";
-    let detailTip = t("reprobe");
-    if (errCode) {
-      caption = failure(errCode);
-      tone = errCode === "conflict" ? "warn" : "bad";
-      detailTip = `${caption} · ${t("reprobe")}`;
-    } else if (httpBad) {
-      caption = result.rttMs !== undefined ? `${result.rttMs}ms` : `HTTP ${http}`;
-      tone = "bad";
-      detailTip = `HTTP ${http}${result.rttMs !== undefined ? ` · ${result.rttMs}ms` : ""} · ${t("reprobe")}`;
-    } else {
-      caption = `${result.rttMs}ms`;
-      tone = (routing || !!singleFwd?.active) ? "good" : "";
-      detailTip = [http !== undefined ? `HTTP ${http}` : "", `${result.rttMs}ms`, t("reprobe")]
-        .filter(Boolean).join(" · ");
-    }
-    badge = button(
-      caption,
-      () => chooseTarget(service, t("test_connection"), (ip, port) => void testConnection(service, ip, port), probe),
-      `probe-badge badge ${tone}`,
-    );
+    const caption = `${result.rttMs}ms`;
+    const detailTip = [http !== undefined ? `HTTP ${http}` : "", caption, t("reprobe")].filter(Boolean).join(" · ");
+    badge = el("button", "probe-badge is-rtt", caption) as HTMLButtonElement;
+    badge.type = "button";
     badge.title = detailTip;
     badge.setAttribute("aria-label", `${t("refresh_status")}：${caption}`);
     badge.disabled = !data.online;
+    badge.addEventListener("click", () => chooseTarget(service, t("test_connection"), (ip, port) => void testConnection(service, ip, port), probe));
   }
 
+  const shown = result ?? probe?.prev;
+  const shownHttp = shown?.httpStatus;
+  const shownHttpBad = shownHttp !== undefined && (shownHttp < 200 || shownHttp >= 400);
+  const shownErr = shown?.error;
   let httpTag: HTMLElement | null = null;
-  if (http !== undefined && !pending && !errCode) {
-    httpTag = el("span", httpBad ? "http-code bad" : "http-code", String(http));
-    httpTag.title = `HTTP ${http}`;
+  if (shownHttp !== undefined && !shownErr) {
+    const cls = `${shownHttpBad ? "http-code bad" : "http-code"}${pending ? " is-stale" : ""}`;
+    httpTag = el("span", cls, String(shownHttp));
+    httpTag.title = `HTTP ${shownHttp}`;
   }
 
   let note: HTMLElement | null = null;
-  if (probe && result && !one) {
-    const outcome = errCode ? failure(errCode)
-      : result.rttMs !== undefined
-        ? (http !== undefined ? `HTTP ${http} · ${result.rttMs}ms` : `${result.rttMs}ms`)
-        : result.visible ? t("page_visible")
-        : http !== undefined ? `HTTP ${http}`
+  if (probe && shown && !one) {
+    const outcome = shownErr ? failure(shownErr)
+      : shown.rttMs !== undefined
+        ? (shownHttp !== undefined ? `HTTP ${shownHttp} · ${shown.rttMs}ms` : `${shown.rttMs}ms`)
+        : shown.visible ? t("page_visible")
+        : shownHttp !== undefined ? `HTTP ${shownHttp}`
         : kind === "tcp" ? t("reachable") : kindBadgeText(kind);
-    note = el("p", errCode || httpBad ? "probe-note problem" : "probe-note", `${probe.access}:${probe.port} · ${outcome}`);
+    note = el("p", shownErr || shownHttpBad ? "probe-note problem" : "probe-note", `${probe.access}:${probe.port} · ${outcome}`);
     note.setAttribute("role", "status");
   }
   return { ips, overlapped, fwds, singleFwd, badge, httpTag, note, pending, result };
+}
+
+export function portConflictIcon(fwd: LocalForwardStatus): HTMLElement {
+  const base = t("local_port_occupied").replace("{port}", String(fwd.local_port));
+  if (fwd.suggested_port) {
+    const tip = `${base} · ${t("switch_to_port").replace("{port}", String(fwd.suggested_port))}`;
+    const btn = el("button", "tag-ico is-warn", icon("alert")) as HTMLButtonElement;
+    btn.type = "button";
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+    btn.addEventListener("click", () => {
+      void switchForwardPort(fwd.service, fwd.target_ip, fwd.target_port, fwd.suggested_port!);
+    });
+    return btn;
+  }
+  const tag = el("span", "tag-ico is-warn", icon("alert"));
+  tag.title = base;
+  tag.setAttribute("aria-label", base);
+  return tag;
 }
 
 export function portConflictPill(fwd: LocalForwardStatus): HTMLElement {
