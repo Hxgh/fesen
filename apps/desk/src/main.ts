@@ -31,7 +31,7 @@ import { initUpdateUi, syncUpdateUi, updateTrigger } from "./dialogs/update-dial
 import { startUpdater } from "./app/updater";
 import { accessIpFor, effectiveKind, toInt } from "./model/net";
 import { desktop, loadCollapsed, mac, probes, serviceKey, state } from "./model/state";
-import type { IconName, Reply, Status } from "./model/types";
+import type { ExtensionStatus, IconName, Reply, Status } from "./model/types";
 import { button, el, field, notify, str, submit } from "./ui/dom";
 import { hardenDesktop } from "./kit/panel";
 import { initDesktopWindowSize, initWindowsChrome } from "./ui/window";
@@ -308,7 +308,8 @@ function renderApp(force = false) {
         "div",
         "inline-actions",
         button(t("system_settings"), () => {
-          void invoke("open_extension_settings").catch(() => { state.message = "extension_failed"; showError(); });
+          void invoke("open_extension_settings", { pane: "extensions" })
+            .catch(() => { state.message = "extension_failed"; showError(); });
         }),
         attach(t("continue")),
       ));
@@ -575,7 +576,25 @@ async function boot() {
       schedulePoll();
     }
   };
-  window.addEventListener("focus", () => { void pollOnce(); });
+  let checkingApproval = false;
+  const awaitingApproval = () => mac && !state.status && !state.busy && state.message === "extension_permission";
+  window.addEventListener("focus", async () => {
+    void pollOnce();
+    if (checkingApproval || !awaitingApproval()) return;
+    checkingApproval = true;
+    try {
+      const ext = await invoke<ExtensionStatus>("extension_status");
+      if (awaitingApproval() && (ext.state === "active" || ext.state === "ready" ||
+          (ext.state === "needs_setup" && ext.extension_installed))) {
+        await act({ op: "attach" });
+        refreshSettingsIfOpen();
+      }
+    } catch {
+      // Keep the manual Continue action available if the read-only check fails.
+    } finally {
+      checkingApproval = false;
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void pollOnce();
     else schedulePoll();

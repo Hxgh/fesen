@@ -87,14 +87,47 @@ final class AppleHost {
     private var tray: NSRunningApplication?
     private var launchingTray = false
 
-    func find() async throws -> NETunnelProviderManager? {
-        if let manager { return manager }
-        if let existing = try await NETunnelProviderManager.loadAllFromPreferences().first(where: {
-            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID
-        }) {
-            manager = existing
+    func find(refresh: Bool = false) async throws -> NETunnelProviderManager? {
+        if refresh || manager == nil {
+            manager = try await NETunnelProviderManager.loadAllFromPreferences().first {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID
+            }
         }
         return manager
+    }
+
+    func extensionStatus() async -> [String: Any] {
+        func status(_ state: String, installed: Bool = false, enable: Bool = false, pane: String? = nil) -> [String: Any] {
+            ["state": state, "signed": state != "unsigned", "extension_installed": installed,
+             "can_enable": enable, "can_open_settings": pane != nil, "settings_pane": pane as Any? ?? NSNull()]
+        }
+        guard invalidPackage == nil else { return status("unsigned") }
+        let probe = await PropertiesProbe.read()
+        let existing = try? await find(refresh: true)
+        if activation.blocker == .extensionRestart { return status("needs_restart") }
+        if activation.lastFailure == .extensionLocation || probe.failure == .extensionLocation {
+            return status("bad_location")
+        }
+        if activation.lastFailure == .extensionUnsigned || probe.failure == .extensionUnsigned {
+            return status("unsigned")
+        }
+        let enabled = probe.properties?.contains { $0.isEnabled && !$0.isUninstalling } == true
+        if enabled {
+            activation.markEnabled()
+        } else if probe.properties?.contains(where: { $0.isAwaitingUserApproval }) == true ||
+                    activation.blocker == .extensionPermission {
+            return status("needs_approval", pane: "extensions")
+        } else if probe.properties != nil {
+            activation.markMissing()
+        }
+        if enabled || probe.properties == nil, let existing {
+            if !existing.isEnabled { return status("profile_disabled", installed: true, enable: true, pane: "vpn") }
+            return status(existing.connection.status == .connected ? "active" : "ready", installed: true)
+        }
+        if activation.lastFailure == .extensionFailed {
+            return status("failed", enable: true, pane: "extensions")
+        }
+        return status("needs_setup", installed: enabled, enable: true)
     }
 
     private func install(_ existing: NETunnelProviderManager?) async throws -> NETunnelProviderManager {
@@ -131,10 +164,13 @@ final class AppleHost {
     func call(_ request: Data, launch: Bool, attaching: Bool = false) async throws -> Data {
         if launch || attaching, let invalidPackage { throw invalidPackage }
         let stored: NETunnelProviderManager?
-        do { stored = try await find() }
+        let refresh = launch && attaching && (self.manager?.isEnabled != true ||
+            [.invalid, .disconnected].contains(self.manager?.connection.status ?? .invalid))
+        do { stored = try await find(refresh: refresh) }
         catch { throw launch || attaching ? HostFailure.extensionFailed : HostFailure.offline }
         let manager: NETunnelProviderManager
-        if let stored, stored.isEnabled {
+        // A saved VPN profile can outlive the extension it references.
+        if let stored, stored.isEnabled, !(launch && attaching && activation.needsActivation) {
             manager = stored
         } else if launch && attaching {
             manager = try await install(stored)
@@ -175,7 +211,7 @@ final class AppleHost {
         }
     }
 
-    private final class OnceGate: @unchecked Sendable {
+    fileprivate final class OnceGate: @unchecked Sendable {
         private let lock = NSLock()
         private var done = false
         func claim() -> Bool {
@@ -305,12 +341,28 @@ final class AppleHost {
 private final class Activation: NSObject, @preconcurrency OSSystemExtensionRequestDelegate {
     private var request: OSSystemExtensionRequest?
     private var continuation: CheckedContinuation<Void, Error>?
-    private var activated = false
+    private var activated: Bool?
+    var needsActivation: Bool { activated == false }
     private(set) var blocker: HostFailure?
+    private(set) var lastFailure: HostFailure?
+
+    func markMissing() {
+        if request == nil { activated = false }
+    }
+
+    func markEnabled() {
+        activated = true
+        blocker = nil
+        lastFailure = nil
+        request = nil
+        complete(nil)
+    }
 
     func activate() async throws {
-        if activated { return }
-        if let blocker { throw blocker }
+        if activated == true { return }
+        if blocker == .extensionRestart { throw HostFailure.extensionRestart }
+        if blocker == .extensionPermission && request != nil { throw HostFailure.extensionPermission }
+        lastFailure = nil
         try await withCheckedThrowingContinuation { continuation in
             let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: providerID, queue: .main)
             self.request = request
@@ -339,7 +391,7 @@ private final class Activation: NSObject, @preconcurrency OSSystemExtensionReque
         guard self.request === request else { return }
         self.request = nil
         activated = result == .completed
-        blocker = activated ? nil : .extensionRestart
+        blocker = result == .completed ? nil : .extensionRestart
         complete(blocker)
     }
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
@@ -357,8 +409,51 @@ private final class Activation: NSObject, @preconcurrency OSSystemExtensionReque
         default:
             failure = .extensionFailed
         }
+        lastFailure = failure
         complete(failure)
     }
+}
+
+@MainActor
+private final class PropertiesProbe: NSObject, @preconcurrency OSSystemExtensionRequestDelegate {
+    // nil means unknown; an empty array confirms no installed extension.
+    typealias Result = (properties: [OSSystemExtensionProperties]?, failure: HostFailure?)
+    private let gate = AppleHost.OnceGate()
+    private var continuation: CheckedContinuation<Result, Never>?
+
+    static func read() async -> Result {
+        await withCheckedContinuation { continuation in
+            let probe = PropertiesProbe()
+            probe.continuation = continuation
+            let request = OSSystemExtensionRequest.propertiesRequest(forExtensionWithIdentifier: providerID, queue: .main)
+            request.delegate = probe
+            // The delegate is weak. Keep it alive through the bounded timeout.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { probe.finish(nil) }
+            OSSystemExtensionManager.shared.submitRequest(request)
+        }
+    }
+
+    private func finish(_ properties: [OSSystemExtensionProperties]?, _ failure: HostFailure? = nil) {
+        guard gate.claim() else { return }
+        continuation?.resume(returning: (properties, failure))
+        continuation = nil
+    }
+
+    func request(_ request: OSSystemExtensionRequest, foundProperties properties: [OSSystemExtensionProperties]) {
+        finish(properties)
+    }
+    func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
+        switch (error as? OSSystemExtensionError)?.code {
+        case .unsupportedParentBundleLocation: finish(nil, .extensionLocation)
+        case .missingEntitlement, .codeSignatureInvalid, .validationFailed: finish(nil, .extensionUnsigned)
+        case .extensionNotFound: finish([])
+        default: finish(nil)
+        }
+    }
+    func request(_ request: OSSystemExtensionRequest, actionForReplacingExtension existing: OSSystemExtensionProperties,
+                 withExtension replacement: OSSystemExtensionProperties) -> OSSystemExtensionRequest.ReplacementAction { .cancel }
+    func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {}
+    func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {}
 }
 
 @_cdecl("ph_host_publisher_main")
@@ -422,17 +517,25 @@ func hostCall(_ bytes: UnsafePointer<UInt8>?, _ count: Int, _ mode: Int32, _ con
     }
 }
 
+@_cdecl("ph_host_extension_status")
+func hostExtensionStatus(_ context: UInt, _ callback: Callback) {
+    Task { @MainActor in
+        let status = await AppleHost.shared.extensionStatus()
+        let reply = (try? JSONSerialization.data(withJSONObject: status)) ?? Data()
+        reply.withUnsafeBytes { callback(context, $0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count) }
+    }
+}
+
 @_cdecl("ph_host_open_settings")
-func hostOpenSettings() -> Int32 {
+func hostOpenSettings(_ pane: Int32) -> Int32 {
     let open: () -> Int32 = {
-        let uri: String
-        if #available(macOS 15.0, *) {
-            uri = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
-        } else {
-            uri = "x-apple.systempreferences:com.apple.preference.security?General"
-        }
+        let panes = pane == 1
+            ? ["com.apple.NetworkExtensionSettingsUI.NESettingsUIExtension", "com.apple.Network-Settings.extension"]
+            : ["com.apple.LoginItems-Settings.extension"]
         let workspace = NSWorkspace.shared
-        if let url = URL(string: uri), workspace.open(url) { return 1 }
+        for id in panes {
+            if let url = URL(string: "x-apple.systempreferences:\(id)"), workspace.open(url) { return 1 }
+        }
         return workspace.open(URL(fileURLWithPath: "/System/Applications/System Settings.app")) ? 1 : 0
     }
     return Thread.isMainThread ? open() : DispatchQueue.main.sync(execute: open)

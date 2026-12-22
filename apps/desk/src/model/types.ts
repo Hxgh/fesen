@@ -5,6 +5,18 @@ export type ServiceKind = "tcp" | "http" | "https" | "ssh" | "rdp" | "smb";
 export type HostOs = "linux" | "windows";
 export type DeviceOs = "macos" | "windows" | "android" | "linux";
 
+export type ExtensionState = "active" | "ready" | "needs_setup" | "needs_approval" |
+  "profile_disabled" | "bad_location" | "needs_restart" | "unsigned" | "failed";
+
+export type ExtensionStatus = {
+  state: ExtensionState;
+  signed: boolean;
+  extension_installed: boolean;
+  can_open_settings: boolean;
+  can_enable: boolean;
+  settings_pane: "extensions" | "vpn" | null;
+};
+
 export type Share = {
   id: string;
   follow_local?: boolean;

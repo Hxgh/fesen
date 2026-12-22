@@ -277,3 +277,33 @@ body {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
 .routing-note { margin-top: 12px; color: var(--muted); font-size: var(--fs-sm); }
+.routing-note.is-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-self: start;
+  gap: 4px 12px;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.routing-note.is-action:focus-visible {
+  background: var(--track);
+  color: var(--ink);
+}
+@media (hover: hover) {
+  .routing-note.is-action:hover {
+    background: var(--track);
+    color: var(--ink);
+  }
+}
+.routing-note.is-action .state-dot { white-space: normal; }
+.routing-note.is-action > span:last-child { display: inline-flex; align-items: center; gap: 2px; }
+.routing-note.is-action svg { width: 14px; height: 14px; transform: rotate(-90deg); }

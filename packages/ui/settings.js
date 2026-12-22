@@ -181,10 +181,15 @@ const activeCleanups = new WeakMap();
  *   scale?: { get: () => string, set: (v: string) => void },
  *   i18n: { getMode?: () => string, getLocale: () => string, setLocale: (v: string) => void },
  *   onLocaleChange?: () => void,
+ *   initialSection?: string,
+ *   onSectionSelect?: (id: string) => void,
+ *   onClose?: () => void,
  *   sections?: (redraw: () => void) => Array<{
  *     id: string,
  *     label: string,
  *     icon?: string,
+ *     action?: HTMLElement | null,
+ *     note?: HTMLElement | null,
  *     items?: HTMLElement[],
  *     groups?: Array<{ title?: string, items: HTMLElement[] }>,
  *   }>,
@@ -193,7 +198,7 @@ const activeCleanups = new WeakMap();
 export function openSettingsModal(dialog, opts) {
   activeCleanups.get(dialog)?.();
   const { t } = opts;
-  let activeId = "general";
+  let activeId = opts.initialSection || "general";
   let navEl = null;
   let scrollEl = null;
   let currentSections = [];
@@ -206,7 +211,7 @@ export function openSettingsModal(dialog, opts) {
     return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   }
 
-  function syncActiveNav(id, centerMobile = false) {
+  function syncActiveNav(id, centerMobile = false, immediate = false) {
     activeId = id;
     const idx = Math.max(0, currentSections.findIndex((s) => s.id === id));
     if (navEl) navEl.dataset.activeIdx = String(idx);
@@ -217,7 +222,7 @@ export function openSettingsModal(dialog, opts) {
     }
     if (centerMobile && window.innerWidth <= 767) {
       navButtons.get(id)?.scrollIntoView({
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
+        behavior: immediate || prefersReducedMotion() ? "auto" : "smooth",
         inline: "center",
         block: "nearest",
       });
@@ -251,8 +256,9 @@ export function openSettingsModal(dialog, opts) {
     syncActiveNav(picked, true);
   }
 
-  function scrollToSection(id) {
-    syncActiveNav(id, true);
+  function scrollToSection(id, immediate = false) {
+    syncActiveNav(id, true, immediate);
+    if (!immediate) opts.onSectionSelect?.(id);
     if (!scrollEl) return;
     const target = sectionEls.get(id);
     if (!target) return;
@@ -261,7 +267,7 @@ export function openSettingsModal(dialog, opts) {
     const padTop = Number.parseFloat(getComputedStyle(scrollEl).paddingTop) || 20;
     const delta = target.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top - padTop;
     const nextTop = Math.max(0, Math.min(maxScroll, scrollEl.scrollTop + delta));
-    const reduced = prefersReducedMotion();
+    const reduced = immediate || prefersReducedMotion();
     lockUntil = reduced ? 0 : Date.now() + 450;
     scrollEl.scrollTo({ top: nextTop, behavior: reduced ? "auto" : "smooth" });
   }
@@ -358,8 +364,10 @@ export function openSettingsModal(dialog, opts) {
       const wrap = el(
         "section",
         "settings-section",
-        el("h3", "settings-section-title", sec.label),
+        el("h3", "settings-section-title", sec.label,
+          ...(sec.action ? [el("span", "settings-section-action", sec.action)] : [])),
         el("div", "settings-groups", ...groupNodes),
+        ...(sec.note ? [sec.note] : []),
       );
       wrap.dataset.section = sec.id;
       sectionEls.set(sec.id, wrap);
@@ -383,7 +391,10 @@ export function openSettingsModal(dialog, opts) {
 
     dialog.append(el("div", "settings-shell", ...shellChildren));
 
-    if (prevScroll > 0) {
+    if (Date.now() < lockUntil) {
+      // An async section refresh can replace the scroller mid-navigation.
+      scrollToSection(activeId, true);
+    } else if (prevScroll > 0) {
       scroll.scrollTop = prevScroll;
       syncFromScroll();
     } else {
@@ -405,12 +416,15 @@ export function openSettingsModal(dialog, opts) {
     dialog.showModal();
     dialog.focus();
   }
+  if (opts.initialSection) scrollToSection(activeId, true);
   const cleanup = () => {
+    dialog.removeEventListener("close", cleanup);
     if (scrollRaf) {
       window.cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;
     }
     if (activeCleanups.get(dialog) === cleanup) activeCleanups.delete(dialog);
+    opts.onClose?.();
   };
   activeCleanups.set(dialog, cleanup);
   dialog.addEventListener("close", cleanup, { once: true });

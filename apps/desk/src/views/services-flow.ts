@@ -3,12 +3,24 @@ import { icon, osBadge } from "../../../../packages/ui/icons.js";
 import { groupByHost, resolveHostOs, singleIp } from "../../../../packages/ui/host-card.js";
 import { act, render, setViewMode, toggleCollapsed } from "../app/runtime";
 import { addShare, openAddShare } from "../dialogs/share-dialog";
+import { openSettings } from "../dialogs/settings-dialog";
 import { localSearchHaystack, matchesTokens, parseSearchTokens, remoteSearchHaystack, sortLocalShares, sortRemoteServices } from "../model/net";
-import { isCollapsed, persistViewMode, probes, serviceKey, setCollapsedKeys, state } from "../model/state";
+import { isCollapsed, mac, persistViewMode, probes, serviceKey, setCollapsedKeys, state } from "../model/state";
 import type { DeviceProfile, HostOs, IconName, Offering, Share, Status } from "../model/types";
 import { button, collapseToggle, el, empty, notify } from "../ui/dom";
 import { flatMineRow, renderLocalBucket, type LocalEntry } from "./local-cards";
 import { buildRemoteAccounts, flatRemoteRow, renderDeviceBucket } from "./remote-cards";
+
+function routingNotice(routing: boolean, hasRemote: boolean) {
+  if (routing || !hasRemote) return [];
+  if (!mac) return [el("p", "routing-note", t("routing_unavailable"))];
+  const notice = button("", () => openSettings("routing"), "routing-note is-action");
+  notice.append(
+    el("span", "state-dot warn", t("routing_notice")),
+    el("span", "", t("routing_details"), icon("chevron")),
+  );
+  return [notice];
+}
 
 export const searchInput = document.createElement("input");
 searchInput.className = "search-input";
@@ -309,7 +321,7 @@ export function updateServicesFlow(data: Status) {
     const flatEl = flatUnifiedList(localShares, remoteServices, data, routing);
     mainFlowSection.replaceChildren(
       flatEl,
-      ...(!routing && hasRemote ? [el("p", "routing-note", t("routing_unavailable"))] : []),
+      ...routingNotice(routing, hasRemote),
     );
     return;
   }
@@ -380,6 +392,6 @@ export function updateServicesFlow(data: Status) {
 
   mainFlowSection.replaceChildren(
     el("div", "service-list", ...listNodes),
-    ...(!routing && hasRemote ? [el("p", "routing-note", t("routing_unavailable"))] : []),
+    ...routingNotice(routing, hasRemote),
   );
 }

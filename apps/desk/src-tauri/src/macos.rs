@@ -12,7 +12,8 @@ unsafe extern "C" {
     fn ph_site_viewport_top(view: *mut std::ffi::c_void) -> i32;
     fn ph_host_configure_window_mode(window: *mut std::ffi::c_void, compact: i32);
     fn ph_host_call(bytes: *const u8, count: usize, mode: i32, context: usize, callback: Reply);
-    fn ph_host_open_settings() -> i32;
+    fn ph_host_extension_status(context: usize, callback: Reply);
+    fn ph_host_open_settings(pane: i32) -> i32;
     fn ph_host_menu_bar_setting(value: i32) -> i32;
     fn ph_host_can_route() -> i32;
     fn ph_host_notify_status(state: i32);
@@ -184,8 +185,47 @@ async fn publisher(value: &Value, start: bool) -> Result<Value, String> {
     Err(unavailable())
 }
 
-pub fn open_settings() -> Result<(), String> {
-    if unsafe { ph_host_open_settings() } != 0 {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExtensionStatus {
+    pub state: String,
+    pub signed: bool,
+    pub extension_installed: bool,
+    pub can_open_settings: bool,
+    pub can_enable: bool,
+    pub settings_pane: Option<String>,
+}
+
+fn fallback(signed: bool) -> ExtensionStatus {
+    ExtensionStatus {
+        state: if signed { "failed" } else { "unsigned" }.into(),
+        signed,
+        extension_installed: false,
+        can_open_settings: signed,
+        can_enable: signed,
+        settings_pane: signed.then(|| "extensions".into()),
+    }
+}
+
+pub async fn extension_status() -> ExtensionStatus {
+    let (tx, rx) = oneshot::channel::<Result<Value, String>>();
+    unsafe { ph_host_extension_status(Box::into_raw(Box::new(tx)) as usize, done) };
+    if let Ok(Ok(Ok(value))) = tokio::time::timeout(Duration::from_secs(5), rx).await
+        && let Ok(status) = serde_json::from_value(value)
+    {
+        return status;
+    }
+    fallback(can_route())
+}
+
+fn pane_id(pane: Option<&str>) -> i32 {
+    i32::from(pane == Some("vpn"))
+}
+
+pub fn open_settings(pane: Option<&str>) -> Result<(), String> {
+    if !can_route() {
+        return Err("extension_unsigned".into());
+    }
+    if unsafe { ph_host_open_settings(pane_id(pane)) } != 0 {
         Ok(())
     } else {
         Err("extension_failed".into())
@@ -205,5 +245,36 @@ pub fn menu_bar_setting(enabled: Option<bool>) -> Result<bool, String> {
         0 => Ok(false),
         1 => Ok(true),
         _ => Err("internal".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_extension_status() {
+        let value = serde_json::json!({
+            "state": "profile_disabled", "signed": true, "extension_installed": true,
+            "can_open_settings": true, "can_enable": true, "settings_pane": "vpn"
+        });
+        let status: ExtensionStatus = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(status).unwrap(), value);
+    }
+
+    #[test]
+    fn unsigned_has_no_actions() {
+        let status = fallback(false);
+        assert_eq!(status.state, "unsigned");
+        assert!(!status.signed && !status.can_open_settings && !status.can_enable);
+        assert!(status.settings_pane.is_none());
+    }
+
+    #[test]
+    fn maps_settings_panes() {
+        assert_eq!(pane_id(Some("vpn")), 1);
+        for pane in [None, Some("extensions"), Some("other")] {
+            assert_eq!(pane_id(pane), 0);
+        }
     }
 }

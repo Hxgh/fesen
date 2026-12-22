@@ -523,6 +523,8 @@ dialog::backdrop {
   flex: none;
 }
 .state-dot.good::before { background: var(--good); }
+.state-dot.warn { color: var(--warn); }
+.state-dot.warn::before { background: var(--warn); }
 .state-dot.bad { color: var(--bad); }
 .state-dot.bad::before { background: var(--bad); }
 
@@ -797,6 +799,8 @@ dialog::backdrop {
 .settings-section-title {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   min-height: 26px;
   font-size: var(--fs-base);
   font-weight: 640;
@@ -804,6 +808,34 @@ dialog::backdrop {
   color: var(--ink);
   line-height: 1.3;
 }
+.settings-section-action { display: flex; flex: none; }
+.settings-section-action > .button, .settings-note-row > .button {
+  flex: none;
+  height: var(--btn-sm);
+  font-size: var(--fs-xs);
+}
+.settings-note {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--track);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.settings-note.is-warn {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--warn) 22%, transparent);
+}
+.settings-note.is-bad {
+  color: var(--bad);
+  background: var(--bad-bg);
+  border-color: color-mix(in srgb, var(--bad) 22%, transparent);
+}
+.settings-note-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.settings-note-row > span { flex: 1 1 200px; }
 .settings-groups {
   display: grid;
   gap: 12px;
