@@ -16,10 +16,11 @@ fn main() {
     #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let host = "../native/macos/Host.swift";
+        let launch = "../native/macos/AppLaunch.swift";
         let preference = "../native/macos/MenuBarPreference.swift";
         let physical = "../../core/native/macos/PhysicalNetwork.swift";
         let header = "../../core/native/macos/Core.h";
-        for input in [host, preference, physical, header] {
+        for input in [host, launch, preference, physical, header] {
             println!("cargo:rerun-if-changed={input}");
         }
         let out =
@@ -42,6 +43,7 @@ fn main() {
                 header,
                 "-emit-object",
                 host,
+                launch,
                 preference,
                 physical,
                 "-o",

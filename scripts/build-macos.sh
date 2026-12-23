@@ -80,6 +80,7 @@ plutil -replace NSSupportsAutomaticTermination -bool false "$menu_contents/Info.
 plutil -remove CFBundleURLTypes "$menu_contents/Info.plist" 2>/dev/null || true
 plutil -remove CFBundleIconFile "$menu_contents/Info.plist" 2>/dev/null || true
 swiftc -target arm64-apple-macos15.0 -swift-version 5 -O -module-name FesenMenu \
+  "$desk/native/macos/AppLaunch.swift" \
   "$desk/native/macos/Accessory.swift" "$desk/native/macos/MenuBarPreference.swift" "$desk/native/macos/Menu.swift" \
   -framework NetworkExtension \
   -o "$menu_contents/MacOS/fesen-menu"

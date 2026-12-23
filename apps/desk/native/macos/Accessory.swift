@@ -32,8 +32,7 @@ import AppKit
         if instance(.regular)?.activate() == true {
             return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = true
+        let config = AppLaunch.configuration()
         NSWorkspace.shared.openApplication(at: bundle, configuration: config) { [weak self] _, _ in
             DispatchQueue.main.async { self?.demoteIfPromoted() }
         }
@@ -64,8 +63,7 @@ import AppKit
               ["http", "https"].contains(server.scheme), server.host != nil,
               server.user == nil, server.password == nil, server.query == nil, server.fragment == nil,
               (server.path.isEmpty || server.path == "/"), url.absoluteString.utf8.count <= 1024 else { return }
-        let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = true
+        let config = AppLaunch.configuration()
         config.arguments = ["--fesen-join", url.absoluteString]
         NSWorkspace.shared.open([url], withApplicationAt: bundle, configuration: config) { [weak self] _, _ in
             DispatchQueue.main.async { self?.demoteIfPromoted() }

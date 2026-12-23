@@ -256,22 +256,32 @@ final class AppleHost {
 
     func openTray(force: Bool = false) {
         guard force || MenuBarPreference.local.enabled else { closeTray(); return }
-        for app in NSWorkspace.shared.runningApplications where MenuBarPreference.isMenu(app.executableURL, in: bundleURLIfAny()) {
-            if !app.isTerminated {
-                tray = app
-                return
-            }
-        }
-        if tray?.isTerminated == false || launchingTray { return }
+        guard !launchingTray else { return }
         let executable = MenuBarPreference.menuAppURL(in: Bundle.main.bundleURL)
             .appendingPathComponent("Contents/MacOS/fesen-menu")
+        for app in NSWorkspace.shared.runningApplications where !app.isTerminated &&
+            MenuBarPreference.isMenu(app.executableURL, in: Bundle.main.bundleURL) {
+            let owner = MenuSession.owner(executable, pid: app.processIdentifier)
+            if app.isFinishedLaunching {
+                // Legacy menus cancel normal quit while the menu preference is on.
+                // Only retire the idle, same-bundle instance left by an upgrade.
+                if (owner == .legacy || owner == .replaced), MenuSession.publisherIdle(),
+                   (owner == .legacy ? app.forceTerminate() : app.terminate()) {
+                    continue
+                }
+            }
+            tray = app
+            if force && owner == .current {
+                DistributedNotificationCenter.default().postNotificationName(
+                    MenuBarPreference.ensurePublisher, object: Bundle.main.bundleURL.standardizedFileURL.path,
+                    userInfo: ["pid": app.processIdentifier], deliverImmediately: true
+                )
+            }
+            return
+        }
+        tray = nil
         let mode = invalidPackage == nil ? "--extension" : "--local"
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = ["--spawn", mode]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        let process = AppLaunch.helper(executable, arguments: ["--spawn", mode])
         launchingTray = true
         process.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
@@ -467,10 +477,10 @@ func hostPublisherMain() {
     signal(SIGTERM, SIG_IGN)
     signal(SIGINT, SIG_IGN)
     let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
-    term.setEventHandler { ph_publisher_stop() }
+    term.setEventHandler { ph_publisher_stop(SIGTERM) }
     term.resume()
     let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: queue)
-    intr.setEventHandler { ph_publisher_stop() }
+    intr.setEventHandler { ph_publisher_stop(SIGINT) }
     intr.resume()
     defer {
         term.cancel()
@@ -492,12 +502,6 @@ func hostLaunchPublisher(_ context: UInt, _ done: @escaping @convention(c) (UInt
             done(context, 0); return
         }
         AppleHost.shared.openTray(force: true)
-        DistributedNotificationCenter.default().postNotificationName(
-            MenuBarPreference.ensurePublisher,
-            object: bundle.bundleURL.standardizedFileURL.path,
-            userInfo: nil,
-            deliverImmediately: true
-        )
         done(context, 1)
     }
 }

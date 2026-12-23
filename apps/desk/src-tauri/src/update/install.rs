@@ -101,26 +101,32 @@ pub(super) async fn platform_install<R: tauri::Runtime>(
     .await
     .map_err(|_| "update_failed".to_owned())??;
 
-    crate::macos::prepare_update().await;
+    let lease = match crate::macos::prepare_update().await {
+        Ok(lease) => lease,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(stage);
+            return Err(err);
+        }
+    };
 
     let target = app_bundle.clone();
     let swap_res = tokio::task::spawn_blocking(move || swap_macos_bundle(&stage, &target))
         .await
         .map_err(|_| "update_failed".to_owned())?;
     swap_res?;
+    lease.finish();
 
+    use std::os::unix::process::CommandExt;
     let pid = std::process::id().to_string();
-    let _ = std::process::Command::new("/bin/sh")
+    let _ = crate::macos::session_command(Path::new("/bin/sh"))
+        .process_group(0)
         .args([
             "-c",
-            "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 80 ]; do i=$((i+1)); sleep 0.05; done; sleep 0.1; /usr/bin/open -n \"$2\"",
+            "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 80 ]; do i=$((i+1)); sleep 0.05; done; sleep 0.1; exec /usr/bin/open -n \"$2\"",
             "_",
             &pid,
             &bundle_str,
         ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .spawn();
     Ok(true)
 }

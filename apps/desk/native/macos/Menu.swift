@@ -14,26 +14,18 @@ import NetworkExtension
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard (NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String) == "io.fesen.client" else { return }
         if args.count == 3, args[1] == "--spawn", ["--local", "--extension"].contains(args[2]) {
-            // Relaunch via LaunchServices from a non-AppKit process so the GUI never owns parentASN.
-            let config = NSWorkspace.OpenConfiguration()
-            config.createsNewApplicationInstance = true
-            config.activates = false
-            config.arguments = [args[2]]
-            let done = DispatchSemaphore(value: 0)
-            NSWorkspace.shared.openApplication(at: menuApp, configuration: config) { _, _ in
-                done.signal()
-            }
-            _ = done.wait(timeout: .now() + 5)
+            AppLaunch.openMenu(menuApp, mode: args[2])
             return
         }
         guard args.count == 2, ["--local", "--extension"].contains(args[1]) else { return }
-        let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/io.fesen.client")
+        let cache = MenuSession.lock.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-        let fd = open(cache.appendingPathComponent("menu.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        let fd = open(MenuSession.lock.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return }
         defer { close(fd) }
         var locked = false
-        for _ in 0..<10 {
+        // A previous menu may still be returning from its final IPC request.
+        for _ in 0..<40 {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
                 locked = true
                 break
@@ -41,6 +33,9 @@ import NetworkExtension
             usleep(50_000)
         }
         guard locked else { return }
+        if let identity = MenuSession.identity(executable, pid: getpid()) {
+            MenuSession.record(fd, identity: identity)
+        }
         MainActor.assumeIsolated {
             Menu(bundle: bundle, usesExtension: args[1] == "--extension").run()
         }
@@ -188,8 +183,8 @@ private let trigramPaths: [[UInt8]] = [
     private var queue: [UInt8] = []
     private var animTimer: Timer?
     private var pollTicks = 0
-    private var publisherRunning = false
     private var publisherProcess: Process?
+    private var publisherRunning: Bool { publisherProcess?.isRunning == true }
     private var allowTerminate = false
 
     init(bundle: URL, usesExtension: Bool) {
@@ -420,6 +415,9 @@ private let trigramPaths: [[UInt8]] = [
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let executable = Bundle.main.executableURL, MenuSession.owner(executable, pid: getpid()) == .replaced {
+            return .terminateNow
+        }
         if allowTerminate || (!MenuBarPreference.local.refresh() && (usesExtension || !publisherRunning)) {
             return .terminateNow
         }
@@ -473,40 +471,27 @@ private let trigramPaths: [[UInt8]] = [
 
     @discardableResult
     private func ensurePublisherRunning() -> Bool {
-        guard !usesExtension else { return false }
-        if publisherProcess?.isRunning == true {
-            publisherRunning = true
-            return true
-        }
+        guard !usesExtension, !allowTerminate else { return false }
+        if publisherRunning { return true }
         let executable = bundle.appendingPathComponent("Contents/MacOS/fesen")
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = ["--publisher"]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        publisherRunning = true
-        process.terminationHandler = { [weak self] _ in
+        let process = AppLaunch.helper(executable, arguments: ["--publisher"])
+        process.terminationHandler = { [weak self] finished in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.publisherProcess === finished else { return }
                 self.publisherProcess = nil
-                self.publisherRunning = false
                 self.setMark(.idle)
                 if !MenuBarPreference.local.refresh() {
                     self.quitMenu()
                 }
             }
         }
-        if (try? process.run()) != nil {
-            publisherProcess = process
-            return true
-        } else {
-            publisherRunning = false
-            return false
-        }
+        guard (try? process.run()) != nil else { return false }
+        publisherProcess = process
+        return true
     }
 
     @objc private func ensurePublisherRequested(_ notification: Notification) {
+        guard notification.userInfo?["pid"] as? pid_t == getpid() else { return }
         ensurePublisherRunning()
     }
 

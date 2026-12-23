@@ -71,6 +71,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desk/src-tauri -> target
+      - name: Check menu and background process isolation
+        working-directory: apps/desk/native/macos
+        run: |
+          swiftc -swift-version 5 -typecheck AppLaunch.swift Accessory.swift MenuBarPreference.swift Menu.swift
+          swiftc -swift-version 5 AppLaunch.swift MenuBarPreference.swift tests/AppLaunchTests.swift -o "$RUNNER_TEMP/launch-tests"
+          T3CODE_THREAD_ID=test UNRELATED_TASK_ID=test PRIVATE_BUILD_TOKEN=test "$RUNNER_TEMP/launch-tests"
       - name: Clippy Tauri crate
         run: cargo clippy --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib -- -D warnings
       - name: Test Tauri crate

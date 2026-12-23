@@ -13,4 +13,4 @@ void ph_core_stop(void *);
 
 void ph_publisher_run(void);
 void ph_publisher_changed(void);
-void ph_publisher_stop(void);
+void ph_publisher_stop(int32_t signal);

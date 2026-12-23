@@ -4,10 +4,7 @@ use std::{
     ffi::{CStr, c_char},
     io,
     path::PathBuf,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -26,40 +23,52 @@ pub fn publisher_dir() -> io::Result<PathBuf> {
 }
 
 struct Publisher {
-    handle: tokio::runtime::Handle,
-    core: Arc<Core>,
+    active: bool,
+    running: Option<(tokio::runtime::Handle, Arc<Core>)>,
+    stop_signal: Option<&'static str>,
 }
 
-static PUBLISHER: Mutex<Option<Publisher>> = Mutex::new(None);
-static PUBLISHER_ACTIVE: AtomicBool = AtomicBool::new(false);
-static STOP_PUBLISHER: AtomicBool = AtomicBool::new(false);
+impl Publisher {
+    const EMPTY: Self = Self {
+        active: false,
+        running: None,
+        stop_signal: None,
+    };
+}
 
-fn serve_publisher() -> io::Result<()> {
-    if PUBLISHER_ACTIVE.swap(true, Ordering::AcqRel) {
-        return Err(io::Error::other("publisher already started"));
+static PUBLISHER: Mutex<Publisher> = Mutex::new(Publisher::EMPTY);
+
+fn serve_publisher(dir: PathBuf) -> io::Result<()> {
+    {
+        let mut publisher = PUBLISHER.lock().unwrap();
+        if publisher.active {
+            return Err(io::Error::other("publisher already started"));
+        }
+        publisher.active = true;
     }
     struct ActiveGuard;
     impl Drop for ActiveGuard {
         fn drop(&mut self) {
-            *PUBLISHER.lock().unwrap() = None;
-            PUBLISHER_ACTIVE.store(false, Ordering::Release);
+            *PUBLISHER.lock().unwrap() = Publisher::EMPTY;
         }
     }
     let _active_guard = ActiveGuard;
-    STOP_PUBLISHER.store(false, Ordering::Release);
 
-    let dir = publisher_dir()?;
     let runtime = runtime()?;
     let result = runtime.block_on(async {
         let endpoint = ipc::Endpoint::bind(&dir).await?;
         let host = Arc::new(Apple::new(None));
         let core = Core::new(dir, host, true)?;
-        *PUBLISHER.lock().unwrap() = Some(Publisher {
-            handle: tokio::runtime::Handle::current(),
-            core: core.clone(),
-        });
-        if STOP_PUBLISHER.load(Ordering::Acquire) {
-            core.stop();
+        // Swift installs its signal sources before entering ph_publisher_run.
+        let pending = {
+            let mut publisher = PUBLISHER.lock().unwrap();
+            if publisher.stop_signal.is_none() {
+                publisher.running = Some((tokio::runtime::Handle::current(), core.clone()));
+            }
+            publisher.stop_signal
+        };
+        if let Some(signal) = pending {
+            stop_for_signal(&core, signal);
         }
         endpoint.serve(core).await;
         Ok(())
@@ -70,16 +79,12 @@ fn serve_publisher() -> io::Result<()> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ph_publisher_run() {
-    let _ = serve_publisher();
+    let _ = publisher_dir().and_then(serve_publisher);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ph_publisher_changed() {
-    let target = PUBLISHER
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|p| (p.handle.clone(), p.core.clone()));
+    let target = PUBLISHER.lock().unwrap().running.clone();
     if let Some((handle, core)) = target {
         handle.spawn(async move {
             core.check_network().await;
@@ -88,10 +93,32 @@ pub extern "C" fn ph_publisher_changed() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ph_publisher_stop() {
-    STOP_PUBLISHER.store(true, Ordering::Release);
-    let core = PUBLISHER.lock().unwrap().as_ref().map(|p| p.core.clone());
-    if let Some(core) = core {
+pub extern "C" fn ph_publisher_stop(signal: i32) {
+    let signal = match signal {
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGINT => "SIGINT",
+        _ => return,
+    };
+    let running = {
+        let mut publisher = PUBLISHER.lock().unwrap();
+        if publisher.stop_signal.is_some() {
+            return;
+        }
+        publisher.stop_signal = Some(signal);
+        publisher.running.take()
+    };
+    if let Some((_, core)) = running {
+        stop_for_signal(&core, signal);
+    }
+}
+
+fn stop_for_signal(core: &Core, signal: &str) {
+    if !core.quit.is_cancelled() {
+        core.log.record(
+            "WARN",
+            "core",
+            &format!("publisher stopping signal={signal}"),
+        );
         core.stop();
     }
 }
@@ -234,4 +261,24 @@ pub unsafe extern "C" fn ph_core_stop(engine: *mut Engine) {
     e.core.stop();
     e.runtime.block_on(e.core.wait_stopped());
     e.runtime.shutdown_timeout(Duration::from_secs(4));
+}
+
+#[test]
+fn publisher_preserves_only_the_first_signal_during_startup() {
+    for (first, second, name) in [
+        (libc::SIGTERM, libc::SIGINT, "SIGTERM"),
+        (libc::SIGINT, libc::SIGTERM, "SIGINT"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        ph_publisher_stop(first);
+        ph_publisher_stop(second);
+        serve_publisher(dir.path().to_owned()).unwrap();
+        let events = crate::local::Log::new(dir.path()).tail(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].message,
+            format!("publisher stopping signal={name}")
+        );
+        assert!(!dir.path().join("ipc.json").exists());
+    }
 }
