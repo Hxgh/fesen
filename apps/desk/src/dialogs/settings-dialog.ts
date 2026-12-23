@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { failure, i18n, t } from "../i18n";
-import { osBadge } from "../../../../packages/ui/icons.js";
+import { icon, osBadge } from "../../../../packages/ui/icons.js";
 import { groupByHost, singleIp } from "../../../../packages/ui/host-card.js";
 import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import {
@@ -25,6 +25,50 @@ let redrawSettingsFooter: (() => void) | null = null;
 
 export function refreshSettingsIfOpen() {
   if (settingsDialog.open) redrawSettingsFooter?.();
+}
+
+type LanPermission = "unneeded" | "granted" | "prompt" | "prompt-with-rationale" | "denied";
+let lanPermission: LanPermission | undefined;
+let checkingLan = false;
+
+export async function checkLocalNetwork(request = false) {
+  if (desktop || checkingLan || lanPermission === "unneeded") return;
+  checkingLan = true;
+  try {
+    const next = await invoke<LanPermission>("local_network_permission", { request });
+    if (lanPermission === next) return;
+    lanPermission = next;
+    refreshSettingsIfOpen();
+    // A permission check must never rebuild a sign-in form in progress.
+    if (state.status?.member) render(true);
+    else syncLanNotice(document.querySelector(".signin"));
+  } catch (error) {
+    if (request) notify(failure(error), true);
+  } finally {
+    checkingLan = false;
+  }
+}
+
+function lanAction() {
+  return t(lanPermission === "denied" ? "system_settings" : "lan_allow");
+}
+
+function lanReason() {
+  if (lanPermission === "prompt-with-rationale") return t("lan_limited");
+  return t(lanPermission === "denied" ? "lan_settings" : "lan_reason");
+}
+
+export function syncLanNotice(host: Element | null) {
+  if (desktop || !host) return;
+  host.querySelector("[data-lan-notice]")?.remove();
+  if (!lanPermission || lanPermission === "unneeded" || lanPermission === "granted") return;
+  const notice = button("", () => void checkLocalNetwork(true), "routing-note is-action");
+  notice.dataset.lanNotice = "1";
+  notice.append(
+    el("span", "state-dot warn", lanReason()),
+    el("span", "", lanAction(), icon("chevron")),
+  );
+  host.append(notice);
 }
 
 function openRenameDevice(currentName: string) {
@@ -357,6 +401,17 @@ export function openSettings(initialSection?: string) {
       }, redraw);
 
       if (!desktop) {
+        if (lanPermission && lanPermission !== "unneeded") {
+          const granted = lanPermission === "granted";
+          const control = granted ? el("span", "state-dot good", t("lan_granted"))
+            : button(lanAction(), () => void checkLocalNetwork(true));
+          control.dataset.settingFocus = "local-network";
+          generalItems.push(createSettingsItem({
+            title: t("lan_permission"),
+            sub: granted ? null : lanReason(),
+            control,
+          }));
+        }
         const tileBtn = button(t("quick_tile_add"), () => {
           tileBtn.disabled = true;
           void invoke<string>("add_quick_tile")
@@ -639,6 +694,7 @@ export function openSettings(initialSection?: string) {
             title: ver,
             titleAttrs: { "data-app-version": "1" },
             sub: upd.sub || null,
+            subAttrs: { "data-update-status": "1" },
             badSub: upd.badSub,
             control: upd.control,
           }),

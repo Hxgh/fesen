@@ -1,11 +1,15 @@
 package io.fesen.bridge
 
+import android.Manifest
+import android.app.Activity
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.Activity
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.DnsResolver
 import android.net.LinkProperties
@@ -13,6 +17,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
@@ -272,6 +277,34 @@ class FesenVpn : VpnService() {
     @Suppress("unused")
     fun coreExpired() { display.post { halt() } }
 
+    // Called once per engine startup, off the IPC thread. Never return an OEM's free-form description.
+    @Suppress("unused")
+    fun previousCoreExit(): String = runCatching {
+        val exits = getSystemService(ActivityManager::class.java)
+            ?.getHistoricalProcessExitReasons(packageName, 0, 16) ?: return ""
+        val now = System.currentTimeMillis()
+        for (exit in exits) {
+            val age = now - exit.timestamp
+            if (exit.processName != "$packageName:core" || age !in 0L..TimeUnit.DAYS.toMillis(7)) continue
+            val reason = listOf("LockScreenClean", "SwipeUpClean", "umms_pressure", "umms_selfcheck")
+                .firstOrNull { exit.description.orEmpty().contains(it, ignoreCase = true) }
+                ?: when (exit.reason) {
+                    ApplicationExitInfo.REASON_CRASH -> "crash"
+                    ApplicationExitInfo.REASON_CRASH_NATIVE -> "native_crash"
+                    ApplicationExitInfo.REASON_ANR -> "anr"
+                    ApplicationExitInfo.REASON_LOW_MEMORY -> "low_memory"
+                    ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "excessive_resource_usage"
+                    ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization_failure"
+                    else -> continue
+                }
+            val prefs = getSharedPreferences("core_diagnostics", MODE_PRIVATE)
+            if (exit.timestamp <= prefs.getLong("last_exit", 0L)) return ""
+            prefs.edit().putLong("last_exit", exit.timestamp).apply()
+            return "previous_exit reason=$reason age=${age / 1000}s"
+        }
+        ""
+    }.getOrDefault("")
+
     @Suppress("DEPRECATION")
     private fun underlying(): List<Pair<Network, LinkProperties>> {
         val active = networks.activeNetwork
@@ -323,23 +356,46 @@ class FesenVpn : VpnService() {
     private fun currentNetwork() = (cachedUnderlying ?: underlying()).firstOrNull()?.first
 
     @Suppress("unused")
+    fun networkSummary(): String = runCatching {
+        val capabilities = currentNetwork()?.let { networks.getNetworkCapabilities(it) }
+        val path = when {
+            capabilities == null -> "none"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        if (Build.VERSION.SDK_INT < 37 || applicationInfo.targetSdkVersion < 37) return "path=$path"
+        val granted = checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        "path=$path lan=${if (granted) "granted" else "denied"}"
+    }.getOrDefault("")
+
+    @Suppress("unused")
     fun resolveIpv4(host: String): String = runCatching {
-        val network = currentNetwork() ?: return ""
-        val result = CompletableFuture<List<InetAddress>>()
+        val network = currentNetwork() ?: return "err:no_network"
+        val result = CompletableFuture<Pair<List<InetAddress>, Int>>()
         val cancel = CancellationSignal()
-        try {
+        val answer = try {
             DnsResolver.getInstance().query(network, host, DnsResolver.TYPE_A, DnsResolver.FLAG_EMPTY, { it.run() }, cancel,
                 object : DnsResolver.Callback<List<InetAddress>> {
-                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(answer) }
+                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) { result.complete(answer to rcode) }
                     override fun onError(error: DnsResolver.DnsException) { result.completeExceptionally(error) }
                 })
-            val answer = result.get(3, TimeUnit.SECONDS).filterIsInstance<Inet4Address>()
-            if (currentNetwork() != network) return ""
-            answer.joinToString(",") { it.hostAddress.orEmpty() }
+            val (records, rcode) = result.get(3, TimeUnit.SECONDS)
+            if (rcode != 0) "err:rcode:$rcode"
+            else records.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }.joinToString(",")
+        } catch (_: java.util.concurrent.TimeoutException) {
+            "err:timeout"
+        } catch (e: java.util.concurrent.ExecutionException) {
+            val cause = e.cause
+            if (cause is DnsResolver.DnsException) "err:resolver_error:${cause.code}" else "err:resolver_error"
+        } catch (_: Exception) {
+            "err:resolver_error"
         } finally {
             if (!result.isDone) cancel.cancel()
         }
-    }.getOrDefault("")
+        if (currentNetwork() != network) "err:network_changed" else answer
+    }.getOrDefault("err:resolver_error")
 
     @Suppress("unused")
     fun resolveDns(query: ByteArray): ByteArray = runCatching {

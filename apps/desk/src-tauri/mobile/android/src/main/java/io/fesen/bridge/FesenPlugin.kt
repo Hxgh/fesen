@@ -1,5 +1,6 @@
 package io.fesen.bridge
 
+import android.Manifest
 import android.app.Activity
 import android.app.StatusBarManager
 import android.content.ComponentName
@@ -10,6 +11,7 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -26,15 +28,20 @@ import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import app.tauri.PermissionState
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
 
-@TauriPlugin
+private const val LAN = "localNetwork"
+
+@TauriPlugin(permissions = [Permission(alias = LAN, strings = [Manifest.permission.ACCESS_LOCAL_NETWORK])])
 class FesenPlugin(private val activity: Activity) : Plugin(activity) {
     private val main = Handler(Looper.getMainLooper())
     private var service: Messenger? = null
@@ -150,6 +157,35 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject("update_failed")
             }
         }
+    }
+
+    @Command
+    fun localNetwork(invoke: Invoke) {
+        main.post {
+            if (Build.VERSION.SDK_INT < 37 || activity.applicationInfo.targetSdkVersion < 37) {
+                invoke.resolve(JSObject().put("status", "unneeded"))
+                return@post
+            }
+            // Only an explicit action in the foreground may open system UI.
+            runCatching {
+                val status = getPermissionState(LAN)
+                if (!invoke.getArgs().optBoolean("request") || status == PermissionState.GRANTED) {
+                    localNetworkResult(invoke)
+                } else if (status == PermissionState.DENIED) {
+                    activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${activity.packageName}")))
+                    localNetworkResult(invoke)
+                } else {
+                    requestPermissionForAlias(LAN, invoke, "localNetworkResult")
+                }
+            }.onFailure { invoke.reject("internal") }
+        }
+    }
+
+    @PermissionCallback
+    private fun localNetworkResult(invoke: Invoke) {
+        val status = getPermissionState(LAN) ?: return invoke.reject("internal")
+        invoke.resolve(JSObject().put("status", status.toString()))
     }
 
     @Command

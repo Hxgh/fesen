@@ -494,6 +494,20 @@ export function initUpdateUi(onSettingsRedraw: () => void) {
 
   onUpdateState((next, prev) => {
     syncUpdateUi();
+    if (
+      next.status === "downloading"
+      && prev.status === "downloading"
+      && next.version === prev.version
+    ) {
+      const subText = document.querySelector<HTMLElement>(
+        '#settings-dialog[open] .settings-item-sub-text[data-update-status="1"]',
+      );
+      if (subText) {
+        subText.textContent = progressSummary(next);
+        return;
+      }
+      if (!document.querySelector("#settings-dialog[open]")) return;
+    }
     onSettingsRedraw();
     if (next.status === "ready" && prev.status === "downloading") {
       notify(t("update_ready_toast").replace("{ver}", next.version));

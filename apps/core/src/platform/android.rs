@@ -97,6 +97,9 @@ impl PhysicalDns {
             .get_string(&JString::from(ips))
             .map_err(Phone::error)?
             .into();
+        if let Some(reason) = ips.strip_prefix("err:") {
+            return Err(io::Error::other(super::DnsReason::from_android(reason)));
+        }
         Ok(ips.split(',').filter_map(|ip| ip.parse().ok()).collect())
     }
 
@@ -138,6 +141,20 @@ struct Alternate {
 impl Phone {
     fn error(e: impl std::fmt::Display) -> io::Error {
         io::Error::other(e.to_string())
+    }
+
+    // Diagnostics must not leave a pending Java exception on a core worker.
+    fn diagnostic(&self, method: &str) -> String {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return String::new();
+        };
+        env.call_method(self.service.as_obj(), method, "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .and_then(|s| env.get_string(&JString::from(s)).map(String::from))
+            .unwrap_or_else(|_| {
+                let _ = env.exception_clear();
+                String::new()
+            })
     }
 
     fn bind(&self, socket: &Socket, target: Option<Ipv4Addr>, alternate: &str) -> io::Result<()> {
@@ -192,6 +209,9 @@ impl Platform for Phone {
                 .iter()
                 .filter(default_route)
                 .eq(after.routes.iter().filter(default_route))
+    }
+    fn network_summary(&self) -> String {
+        self.diagnostic("networkSummary")
     }
     fn physical_dns(&self) -> Option<PhysicalDns> {
         Some(PhysicalDns {
@@ -479,6 +499,14 @@ impl Engine {
             let _enter = runtime.enter();
             Core::new(PathBuf::from(path), host.clone(), true).ok()?
         };
+        let phone = host.clone();
+        let log = core.log.clone();
+        runtime.spawn_blocking(move || {
+            let exit = phone.diagnostic("previousCoreExit");
+            if !exit.is_empty() {
+                log.record("WARN", "android", &exit);
+            }
+        });
         let watched = core.clone();
         runtime.spawn(async move {
             watched.wait_stopped().await;

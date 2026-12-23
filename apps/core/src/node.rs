@@ -430,6 +430,7 @@ impl Core {
     }
 
     async fn connect(self: &Arc<Self>, credential: Credential, member: &str) -> Result<(), Code> {
+        let started = Instant::now();
         let (address, existing_identity, mut network_changed) = {
             let s = self.state.lock().unwrap();
             (
@@ -460,7 +461,7 @@ impl Core {
             }
             Err(err) => return Err(err),
         };
-        {
+        let reconnecting = {
             let mut state = self.state.lock().unwrap();
             if network_changed.has_changed().unwrap_or(true) || self.quit.is_cancelled() {
                 session.link.direct.close();
@@ -480,6 +481,7 @@ impl Core {
                 next.save(&self.dir)?;
                 state.local = next;
             }
+            let reconnecting = state.wanted;
             state.wanted = true;
             state.is_admin = session.is_admin;
             state.admin_token = session.admin_token.clone();
@@ -487,10 +489,12 @@ impl Core {
                 state.error = None;
             }
             state.link = Some(session.link.clone());
-        }
-        self.log.record_info("ctl", || {
-            format!("connected member={} admin={}", session.member, session.is_admin)
-        });
+            reconnecting
+        };
+        let event = if reconnecting { "reconnected" } else { "connected" };
+        self.log.transition("ctl", format!(
+            "{event} handshake_ms={} {}", started.elapsed().as_millis(), self.platform.network_summary()
+        ));
         tokio::spawn(self.clone().incoming(session.link.clone()));
         session.spawn(self.clone());
         self.changed();
@@ -643,7 +647,7 @@ impl Core {
             return false;
         };
         *sampled = Instant::now();
-        let (link, was_sharing, prev_marker, next_marker, prev_addrs, next_addrs) = {
+        let (link, wanted, was_sharing, previous, known) = {
             let mut state = self.state.lock().unwrap();
             if state.network == network {
                 return false;
@@ -675,11 +679,7 @@ impl Core {
                 return false;
             }
             self.network_epoch.send_replace(());
-            let prev_marker = state.network.marker.clone();
-            let next_marker = network.marker.clone();
-            let prev_addrs = state.network.addresses.clone();
-            let next_addrs = network.addresses.clone();
-            state.network = network;
+            let previous = std::mem::replace(&mut state.network, network);
             let was_sharing = !state.sharing.is_empty();
             state.restore_pending = false;
             for (_, s) in state.sharing.drain() {
@@ -690,27 +690,23 @@ impl Core {
             state.profile_synced = false;
             state.admin_token = None;
             state.forward_states.clear();
-            (
-                state.link.take(),
-                was_sharing,
-                prev_marker,
-                next_marker,
-                prev_addrs,
-                next_addrs,
-            )
+            (state.link.take(), state.wanted, was_sharing, previous, state.network.known())
         };
         if let Some(link) = link {
             link.direct.close();
         }
         crate::admin_client::clear_pool();
-        self.log.record(
-            if was_sharing { "WARN" } else { "INFO" },
-            "net",
-            &format!(
-                "changed sharing={} addrs={:?}->{:?} gw={}->{}",
-                was_sharing, prev_addrs, next_addrs, prev_marker, next_marker
-            ),
-        );
+        if wanted || was_sharing {
+            self.log.transition("net", format!(
+                "changed available={}->{} sharing={was_sharing} {}",
+                previous.known(), known, self.platform.network_summary()
+            ));
+        }
+        self.log.record_info("net", || {
+            let current = self.network();
+            format!("addrs={:?}->{:?} gw={}->{}", previous.addresses, current.addresses,
+                previous.marker, current.marker)
+        });
         if was_sharing {
             self.report(Code::NetworkChanged);
         }

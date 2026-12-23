@@ -203,13 +203,20 @@ impl Session {
         let (mut ws, server_ip) = timeout(Duration::from_secs(11), async {
             let addresses = match platform::resolve_ipv4(platform, host, port).await {
                 Ok(addresses) => addresses,
-                Err(_) => {
-                    log.record("WARN", "ctl", "connect failed stage=dns_error");
+                Err(err) => {
+                    if let Some(reason) = err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<platform::DnsReason>())
+                    {
+                        log.connect_failed(&format!("dns_error reason={}", reason.0));
+                    } else {
+                        log.connect_failed(&format!("dns_error kind={:?}", err.kind()));
+                    }
                     return Err(Code::NotConnected);
                 }
             };
             if addresses.is_empty() {
-                log.record("WARN", "ctl", "connect failed stage=dns_empty");
+                log.connect_failed("dns_empty");
                 return Err(Code::NotConnected);
             }
             let count = addresses.len().min(4);
@@ -226,11 +233,7 @@ impl Session {
                 }
             }
             let Some((tcp, ip)) = connected else {
-                log.record(
-                    "WARN",
-                    "ctl",
-                    &format!("connect failed stage=tcp count={count} err={last_tcp:?}"),
-                );
+                log.connect_failed(&format!("tcp count={count} err={last_tcp:?}"));
                 return Err(Code::NotConnected);
             };
             let tls = if url.scheme() == "wss" {
@@ -244,19 +247,21 @@ impl Session {
             let (ws, _) = client_async_tls_with_config(url.as_str(), tcp, Some(options), tls)
                 .await
                 .map_err(|_| {
-                    log.record("WARN", "ctl", "connect failed stage=tls_ws");
+                    log.connect_failed("tls_ws");
                     Code::NotConnected
                 })?;
             Ok((ws, ip))
         })
         .await
         .map_err(|_| {
-            log.record("WARN", "ctl", "connect failed stage=timeout");
+            log.connect_failed("timeout");
             Code::NotConnected
         })??;
         let info = platform.device_info();
         send(
             &mut ws,
+            log,
+            "hello",
             &Hello {
                 version: PROTOCOL,
                 certificate: identity.cert.clone(),
@@ -266,15 +271,21 @@ impl Session {
                 os: Some(info.os),
             },
         )
-        .await
-        .inspect_err(|_| log.record("WARN", "ctl", "connect failed stage=hello_send"))?;
+        .await?;
         let event = timeout(HEARTBEAT, ws.next()).await.map_err(|_| {
-            log.record("WARN", "ctl", "connect failed stage=welcome_timeout");
+            log.connect_failed("welcome_timeout");
             Code::NotConnected
         })?;
-        let Some(Ok(Message::Text(text))) = event else {
-            log.record("WARN", "ctl", "connect failed stage=welcome_closed");
-            return Err(Code::NotConnected);
+        let text = match event {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Err(err)) => {
+                log.connect_failed(&format!("welcome_closed err={}", ws_error_kind(&err)));
+                return Err(Code::NotConnected);
+            }
+            _ => {
+                log.connect_failed("welcome_closed");
+                return Err(Code::NotConnected);
+            }
         };
         let (id, member, token, probe, udp_port, stun, is_admin, admin_token) =
             match serde_json::from_str(&text).map_err(|_| Code::Invalid)? {
@@ -299,7 +310,7 @@ impl Session {
                 ),
                 Event::Rejected { error } => return Err(error),
                 _ => {
-                    log.record("WARN", "ctl", "connect failed stage=welcome_unexpected");
+                    log.connect_failed("welcome_unexpected");
                     return Err(Code::NotConnected);
                 }
             };
@@ -313,7 +324,19 @@ impl Session {
         };
         let stun = stun.filter(|s| probe.is_none() && stun_endpoint(s).is_some());
         let direct =
-            Direct::new(identity, platform, cancel, stun.is_some()).map_err(|_| Code::Internal)?;
+            Direct::new(identity, platform, cancel, stun.is_some()).map_err(|err| {
+                if let Some(udp_err) = err.downcast_ref::<direct::UdpBindError>() {
+                    log.connect_failed(&format!(
+                        "direct_udp kind={:?} os={:?}",
+                        udp_err.0.kind(),
+                        udp_err.0.raw_os_error()
+                    ));
+                    Code::NotConnected
+                } else {
+                    log.connect_failed("direct_init");
+                    Code::Internal
+                }
+            })?;
         let (control, calls) = mpsc::channel(64);
         let (signals, _) = broadcast::channel(64);
         let link = Arc::new(Link {
@@ -343,24 +366,137 @@ impl Session {
     }
 }
 
-async fn send(ws: &mut Wire, value: &impl serde::Serialize) -> Result<u64, Code> {
-    let text = serde_json::to_string(value).map_err(|_| Code::Internal)?;
-    let bytes = text.len() as u64;
-    timeout(Duration::from_secs(3), ws.send(Message::Text(text.into())))
-        .await
-        .map_err(|_| Code::NotConnected)?
-        .map_err(|_| Code::NotConnected)?;
-    Ok(bytes)
+fn ws_error_kind(err: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::Error;
+    match err {
+        Error::ConnectionClosed | Error::AlreadyClosed => "closed",
+        Error::Io(_) => "io",
+        Error::Tls(_) => "tls",
+        Error::Protocol(_) => "protocol",
+        Error::Capacity(_) => "capacity",
+        Error::WriteBufferFull(_) => "write_buf_full",
+        Error::Http(_) | Error::HttpFormat(_) => "http",
+        _ => "other",
+    }
 }
 
-fn candidates(host: &[SocketAddrV4], observed: &[SocketAddrV4], ipv6: &[SocketAddrV6]) -> Call {
+async fn send(
+    ws: &mut Wire,
+    log: &Log,
+    stage: &str,
+    value: &impl serde::Serialize,
+) -> Result<u64, Code> {
+    let text = serde_json::to_string(value).map_err(|_| Code::Internal)?;
+    let bytes = text.len() as u64;
+    match timeout(Duration::from_secs(3), ws.send(Message::Text(text.into()))).await {
+        Ok(Ok(())) => Ok(bytes),
+        Ok(Err(err)) => {
+            log.record(
+                "WARN",
+                "ctl",
+                &format!("ws_write_error stage={stage} err={}", ws_error_kind(&err)),
+            );
+            Err(Code::NotConnected)
+        }
+        Err(_) => {
+            log.record("WARN", "ctl", &format!("ws_write_timeout stage={stage}"));
+            Err(Code::NotConnected)
+        }
+    }
+}
+
+struct StunMapping {
+    address: SocketAddrV4,
+    started: Instant,
+    wall: SystemTime,
+}
+
+#[derive(Default)]
+struct StunCache {
+    primary: Option<StunMapping>,
+    alternate: Option<StunMapping>,
+    last_query: Option<Instant>,
+    alternate_reset: Option<Instant>,
+}
+
+impl StunCache {
+    fn addresses(&self) -> [Option<SocketAddrV4>; 2] {
+        let primary = self.primary.as_ref().map(|m| m.address);
+        let alternate = self.alternate.as_ref().map(|m| m.address);
+        match (primary, alternate) {
+            (None, _) => [alternate, None],
+            _ if primary == alternate => [primary, None],
+            _ => [primary, alternate],
+        }
+    }
+
+    fn observe(
+        &mut self,
+        started: Instant,
+        wall: SystemTime,
+        result: &direct::StunObservation,
+    ) -> bool {
+        if self.last_query.is_some_and(|last| started <= last) {
+            return false;
+        }
+        self.last_query = Some(started);
+        // A miss neither erases nor renews a path. A secondary replacement
+        // invalidates only its own in-flight reply, not the primary's.
+        if let Some(address) = result.primary {
+            self.primary = Some(StunMapping {
+                address,
+                started,
+                wall,
+            });
+        }
+        if let Some(address) = result.alternate
+            && self.alternate_reset.is_none_or(|reset| started > reset)
+        {
+            self.alternate = Some(StunMapping {
+                address,
+                started,
+                wall,
+            });
+        }
+        true
+    }
+
+    fn refresh(&mut self, now: Instant, wall: SystemTime, wake: bool, secondary_changed: bool) {
+        if wake {
+            // Invalidate outstanding requests even if neither path has replied yet.
+            *self = Self {
+                last_query: Some(now),
+                ..Self::default()
+            };
+            return;
+        }
+        if secondary_changed {
+            self.alternate_reset = Some(now);
+            self.alternate = None;
+        }
+        for slot in [&mut self.primary, &mut self.alternate] {
+            if slot.as_ref().is_some_and(|m| {
+                now.saturating_duration_since(m.started) >= HEARTBEAT * 4
+                    || wall.duration_since(m.wall).unwrap_or_default() >= HEARTBEAT * 4
+            }) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn candidates(
+    host: &[SocketAddrV4],
+    observed: [Option<SocketAddrV4>; 2],
+    ipv6: &[SocketAddrV6],
+) -> Call {
     let private = |a: &SocketAddrV4| a.ip().is_private() || a.ip().is_link_local();
     // Keep both observed sockets, without displacing the first local path.
     let mut all = Vec::with_capacity(MAX_CANDIDATES);
     for &addr in host
         .iter()
         .take(1)
-        .chain(observed)
+        .chain(observed.iter().flatten())
         .chain(host.iter().skip(1))
     {
         if all.len() == MAX_CANDIDATES {
@@ -379,7 +515,7 @@ fn candidates(host: &[SocketAddrV4], observed: &[SocketAddrV4], ipv6: &[SocketAd
 }
 
 const WAKE_WALL_JUMP: Duration = Duration::from_secs(15);
-const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const CONTROL_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TickDecision {
@@ -390,12 +526,31 @@ enum TickDecision {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Wake,
+    Idle,
+}
+
+impl Probe {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Idle => "idle",
+        }
+    }
+}
+
 struct ControlHealth {
     last_ping: Instant,
     last_ping_wall: SystemTime,
     last_wall: SystemTime,
+    last_view_mono: Instant,
     last_view_wall: SystemTime,
-    wake_probe_deadline: Option<Instant>,
+    last_rx_mono: Instant,
+    last_rx_wall: SystemTime,
+    last_wall_jump: Duration,
+    probe: Option<(Instant, Probe)>,
 }
 
 impl ControlHealth {
@@ -404,35 +559,102 @@ impl ControlHealth {
             last_ping: now_mono - HEARTBEAT,
             last_ping_wall: now_wall.checked_sub(HEARTBEAT).unwrap_or(now_wall),
             last_wall: now_wall,
+            last_view_mono: now_mono,
             last_view_wall: now_wall,
-            wake_probe_deadline: None,
+            last_rx_mono: now_mono,
+            last_rx_wall: now_wall,
+            last_wall_jump: Duration::ZERO,
+            probe: None,
         }
     }
 
-    fn on_view(&mut self, now_wall: SystemTime) {
-        self.last_view_wall = now_wall;
-        self.last_wall = now_wall;
-        self.wake_probe_deadline = None;
+    fn on_rx(&mut self, event: &Event, now_mono: Instant, now_wall: SystemTime) {
+        self.last_rx_mono = now_mono;
+        self.last_rx_wall = now_wall;
+        if matches!(event, Event::View { .. }) {
+            self.last_view_mono = now_mono;
+            self.last_view_wall = now_wall;
+        }
+        if matches!(event, Event::View { .. } | Event::Result { .. })
+            || matches!(self.probe, Some((_, Probe::Idle)))
+        {
+            self.probe = None;
+            self.last_wall_jump = Duration::ZERO;
+        }
     }
 
-    fn on_result(&mut self) {
-        self.wake_probe_deadline = None;
+    async fn probe_timeout(&self) -> Probe {
+        if let Some((deadline, reason)) = self.probe {
+            tokio::time::sleep_until(deadline).await;
+            reason
+        } else {
+            std::future::pending().await
+        }
     }
 
-    fn on_tick(&mut self, now_mono: Instant, now_wall: SystemTime) -> TickDecision {
+    fn defer_idle_probe(&mut self, busy: bool) -> bool {
+        if busy && matches!(self.probe, Some((_, Probe::Idle))) {
+            self.probe = None;
+            self.last_wall_jump = Duration::ZERO;
+            return true;
+        }
+        false
+    }
+
+    fn diag(&self, now_mono: Instant, now_wall: SystemTime) -> String {
+        let view_m = now_mono
+            .saturating_duration_since(self.last_view_mono)
+            .as_secs();
+        let view_w = now_wall
+            .duration_since(self.last_view_wall)
+            .unwrap_or_default()
+            .as_secs();
+        let rx_m = now_mono
+            .saturating_duration_since(self.last_rx_mono)
+            .as_secs();
+        let rx_w = now_wall
+            .duration_since(self.last_rx_wall)
+            .unwrap_or_default()
+            .as_secs();
+        let ping_m = now_mono.saturating_duration_since(self.last_ping).as_secs();
+        let jump = self.last_wall_jump.as_secs();
+        let probe = self.probe.map_or("none", |(_, reason)| reason.name());
+        format!(
+            "view_age_m={view_m}s view_age_w={view_w}s rx_age_m={rx_m}s rx_age_w={rx_w}s ping_age_m={ping_m}s wall_jump={jump}s probe={probe}"
+        )
+    }
+
+    fn on_tick(&mut self, now_mono: Instant, now_wall: SystemTime, busy: bool) -> TickDecision {
         let wall_jump = now_wall.duration_since(self.last_wall).unwrap_or_default();
         let view_stale = now_wall
             .duration_since(self.last_view_wall)
             .unwrap_or_default();
         self.last_wall = now_wall;
-        if view_stale > LEASE {
+        if view_stale >= LEASE {
+            self.last_wall_jump = wall_jump;
             return TickDecision::Reconnect;
         }
         let woke = wall_jump > WAKE_WALL_JUMP;
-        if woke && self.wake_probe_deadline.is_none() {
-            self.wake_probe_deadline = Some(now_mono + WAKE_PROBE_TIMEOUT);
+        // The server sends a View every heartbeat and replies to Ping. Probe
+        // a silent link early; a live reply still cannot renew the View lease.
+        self.defer_idle_probe(busy || woke);
+        let idle = !busy
+            && (now_mono.saturating_duration_since(self.last_rx_mono) >= HEARTBEAT * 3
+                || now_wall
+                    .duration_since(self.last_rx_wall)
+                    .unwrap_or_default()
+                    >= HEARTBEAT * 3);
+        // A View can arrive before the first tick after wake. It confirms
+        // liveness, but the old NAT bindings must still be invalidated.
+        let probe_due = self.probe.is_none() && (woke && view_stale > WAKE_WALL_JUMP || idle);
+        if probe_due {
+            self.last_wall_jump = wall_jump;
+            self.probe = Some((
+                now_mono + CONTROL_PROBE_TIMEOUT,
+                if woke { Probe::Wake } else { Probe::Idle },
+            ));
         }
-        let ping_due = woke
+        let ping_due = probe_due
             || now_mono.saturating_duration_since(self.last_ping) >= HEARTBEAT
             || now_wall
                 .duration_since(self.last_ping_wall)
@@ -457,7 +679,7 @@ impl Worker {
         let mut seq = 1u64;
         let mut registered = interval(HEARTBEAT / 2);
         registered.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut expiry = Instant::now() + LEASE;
+        let mut health = ControlHealth::new(Instant::now(), SystemTime::now());
         let mut host = link.direct.candidates(core.network().addresses);
         let mut local_ipv6 = link.direct.candidates6();
         let initial_platform_v6: Vec<_> = core
@@ -466,10 +688,21 @@ impl Worker {
             .into_iter()
             .filter(|ip| (ip.octets()[0] & 0xe0) == 0x20)
             .collect();
-        let mut health = ControlHealth::new(Instant::now(), SystemTime::now());
+        if !initial_platform_v6.is_empty() && !link.direct.has_ipv6() {
+            core.log
+                .record("WARN", "ctl", "ipv6 udp unavailable at connect");
+        }
+        let discovery = if self.probe.is_some() {
+            "probe"
+        } else if self.stun.is_some() {
+            "stun"
+        } else {
+            "off"
+        };
         let mut candidate_ticks: u8 = 0;
-        let mut last_observation = Instant::now();
-        let mut last_observation_wall = SystemTime::now();
+        let mut mappings = StunCache::default();
+        let mut last_issue = None;
+        let mut stun_misses = 0u8;
         let (observed, mut observations) = mpsc::channel(1);
         let (refresh, mut refreshes) = mpsc::channel(1);
         if let Some(stun) = self.stun.take() {
@@ -491,18 +724,19 @@ impl Worker {
                         _ = tokio::time::sleep_until(earliest) => {}
                     }
                     let started = Instant::now();
+                    let wall = SystemTime::now();
                     earliest = started + Duration::from_secs(1);
                     let result = tokio::select! {
                         _ = direct.cancel.cancelled() => break,
                         result = direct.discover(&*platform, &stun) => result,
                     };
                     next = started
-                        + if result.is_empty() {
+                        + if result.issue.is_some() {
                             HEARTBEAT
                         } else {
                             HEARTBEAT * 2
                         };
-                    if observed.send((started, result)).await.is_err() {
+                    if observed.send((started, wall, result)).await.is_err() {
                         break;
                     }
                 }
@@ -510,58 +744,88 @@ impl Worker {
         } else {
             drop(observed);
         }
-        let mut mapped: Vec<SocketAddrV4> = vec![];
         if let Some((server, probe)) = &self.probe {
             link.direct.probe(probe, *server);
         }
         let result = async {
-            let init = candidates(&host, &[], &local_ipv6);
-            core.log.record_info("ctl", || format!("candidates init host={host:?} v6={local_ipv6:?}"));
-            let n = send(&mut self.ws, &Request { seq: 0, call: init }).await?;
+            let init = candidates(&host, mappings.addresses(), &local_ipv6);
+            core.log.record_info("ctl", || {
+                format!("candidates init discovery={discovery} host={host:?} v6={local_ipv6:?}")
+            });
+            let n = send(&mut self.ws, &core.log, "candidates_init", &Request { seq: 0, call: init }).await?;
             core.traffic.add_control_tx(n);
             loop {
                 tokio::select! {
                     biased;
                     _ = link.direct.cancel.cancelled() => return Ok(()),
-                    _ = tokio::time::sleep_until(expiry) => {
-                        core.log.record("WARN", "ctl", "control lease expired; reconnecting");
+                    _ = tokio::time::sleep_until(health.last_view_mono + LEASE) => {
+                        core.log.record(
+                            "WARN",
+                            "ctl",
+                            &format!(
+                                "control lease expired; reconnecting {}",
+                                health.diag(Instant::now(), SystemTime::now())
+                            ),
+                        );
                         return Err(Code::NotConnected);
                     }
-                    _ = async {
-                        match health.wake_probe_deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending::<()>().await,
+                    probe = health.probe_timeout() => {
+                        // A flow may have started since the last tick. Preserve its
+                        // existing lease window unless this was a wake probe.
+                        if health.defer_idle_probe(core.traffic.active_count() > 0) {
+                            continue;
                         }
-                    } => {
-                        core.log.record("WARN", "ctl", "system wake or control stall detected; reconnecting");
+                        core.log.record(
+                            "WARN",
+                            "ctl",
+                            &format!(
+                                "{} probe timeout; reconnecting {}",
+                                probe.name(),
+                                health.diag(Instant::now(), SystemTime::now())
+                            ),
+                        );
                         return Err(Code::NotConnected);
                     }
                     data = self.ws.next() => {
                         let message = match data {
                             Some(Ok(message)) => message,
-                            Some(Err(_)) => {
-                                core.log.record("WARN", "ctl", "control ws read failed; reconnecting");
+                            Some(Err(err)) => {
+                                core.log.record(
+                                    "WARN",
+                                    "ctl",
+                                    &format!(
+                                        "control ws read failed err={}; reconnecting {}",
+                                        ws_error_kind(&err),
+                                        health.diag(Instant::now(), SystemTime::now())
+                                    ),
+                                );
                                 return Err(Code::NotConnected);
                             }
                             None => {
-                                core.log.record("WARN", "ctl", "control ws closed; reconnecting");
+                                core.log.record(
+                                    "WARN",
+                                    "ctl",
+                                    &format!(
+                                        "control ws closed; reconnecting {}",
+                                        health.diag(Instant::now(), SystemTime::now())
+                                    ),
+                                );
                                 return Err(Code::NotConnected);
                             }
                         };
                         match message {
                             Message::Text(text) => {
                                 core.traffic.add_control_rx(text.len() as u64);
-                                match serde_json::from_str::<Event>(&text).map_err(|_| Code::Invalid)? {
+                                let event = serde_json::from_str::<Event>(&text).map_err(|_| Code::Invalid)?;
+                                health.on_rx(&event, Instant::now(), SystemTime::now());
+                                match event {
                                 Event::View { view } => {
-                                    expiry = Instant::now() + LEASE;
-                                    health.on_view(SystemTime::now());
                                     core.update_view(&link, view);
                                 }
                                 Event::Sync { prefs, profiles } => {
                                     core.update_sync(&link, prefs, profiles);
                                 }
                                 Event::Result { seq, error } => {
-                                    health.on_result();
                                     if let Some((_, ret)) = pending.remove(&seq) {
                                         let _ = ret.send(error.map_or(Ok(()), Err));
                                     }
@@ -606,23 +870,50 @@ impl Worker {
                             }
                         }
                     }
-                    Some((started, result)) = observations.recv() => {
-                        if !result.is_empty() && started >= last_observation {
-                            last_observation = started;
-                            last_observation_wall = SystemTime::now();
-                            if mapped == result {
-                                continue;
+                    Some((started, wall, result)) = observations.recv() => {
+                        let before = mappings.addresses();
+                        // A completed lookup can be queued across sleep, ahead of the wake tick.
+                        if started.elapsed() > WAKE_WALL_JUMP || wall.elapsed().unwrap_or_default() > WAKE_WALL_JUMP {
+                            let _ = refresh.try_send(());
+                            continue;
+                        }
+                        if !mappings.observe(started, wall, &result) {
+                            continue;
+                        }
+                        mappings.refresh(Instant::now(), SystemTime::now(), false, false);
+                        let mapped = mappings.addresses();
+                        // A single missed reply or a working fallback isn't an outage.
+                        if mapped[0].is_some() {
+                            if stun_misses >= 3 {
+                                core.log.transition("stun", "mapping restored".into());
                             }
-                            mapped = result;
-                            core.log.record_info("ctl", || format!("stun observed={mapped:?}"));
-                            let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, &local_ipv6) }).await?;
+                            stun_misses = 0;
+                        } else if let Some(reason) = &result.issue {
+                            stun_misses = stun_misses.saturating_add(1);
+                            if stun_misses == 3 {
+                                core.log.record("WARN", "stun", &format!("no mapping reason={reason}"));
+                            }
+                        }
+                        if before != mapped || last_issue != result.issue {
+                            core.log.record_info("ctl", || format!("stun observed={mapped:?} status={}", result.issue.as_deref().unwrap_or("ok")));
+                            last_issue = result.issue;
+                        }
+                        if before != mapped {
+                            let n = send(&mut self.ws, &core.log, "candidates_stun", &Request { seq: 0, call: candidates(&host, mapped, &local_ipv6) }).await?;
                             core.traffic.add_control_tx(n);
                         }
                     }
                     _ = registered.tick() => {
-                        let (refresh_candidates, send_ping) = match health.on_tick(Instant::now(), SystemTime::now()) {
+                        let (refresh_candidates, send_ping) = match health.on_tick(Instant::now(), SystemTime::now(), core.traffic.active_count() > 0) {
                             TickDecision::Reconnect => {
-                                core.log.record("WARN", "ctl", "system wake or control stall detected; reconnecting");
+                                core.log.record(
+                                    "WARN",
+                                    "ctl",
+                                    &format!(
+                                        "wall view expired; reconnecting {}",
+                                        health.diag(Instant::now(), SystemTime::now())
+                                    ),
+                                );
                                 return Err(Code::NotConnected);
                             }
                             TickDecision::Active {
@@ -630,25 +921,29 @@ impl Worker {
                                 send_ping,
                             } => (refresh_candidates, send_ping),
                         };
+                        if send_ping {
+                            let n = send(&mut self.ws, &core.log, "ping", &Request { seq: 0, call: Call::Ping }).await?;
+                            core.traffic.add_control_tx(n);
+                        }
                         if let Some((server, probe)) = &self.probe {
                             link.direct.probe(probe, *server);
                         }
                         let secondary_changed = link.direct.refresh_alternate(&*core.platform);
-                        let expired = !mapped.is_empty()
-                            && (last_observation.elapsed() >= HEARTBEAT * 4
-                                || last_observation_wall.elapsed().unwrap_or_default() >= HEARTBEAT * 4);
-                        let wake_clear = refresh_candidates && !mapped.is_empty();
-                        if secondary_changed || expired || wake_clear {
-                            mapped.clear();
-                            last_observation = Instant::now();
-                            last_observation_wall = SystemTime::now();
-                            core.log.record_info("ctl", || format!("cleared mappings secondary_changed={secondary_changed} expired={expired} wake={wake_clear}"));
+                        if refresh_candidates || secondary_changed {
+                            stun_misses = 0;
                         }
-                        if secondary_changed || expired || refresh_candidates {
+                        let before = mappings.addresses();
+                        mappings.refresh(Instant::now(), SystemTime::now(), refresh_candidates, secondary_changed);
+                        let mapped = mappings.addresses();
+                        let changed = before != mapped;
+                        if changed {
+                            core.log.record_info("ctl", || format!("stun retained={mapped:?} secondary_changed={secondary_changed} wake={refresh_candidates}"));
+                        }
+                        if secondary_changed || changed || refresh_candidates {
                             let _ = refresh.try_send(());
                         }
                         candidate_ticks = candidate_ticks.wrapping_add(1);
-                        if secondary_changed || expired || refresh_candidates || candidate_ticks >= 6 {
+                        if secondary_changed || changed || refresh_candidates || candidate_ticks >= 6 {
                             candidate_ticks = 0;
                             let next_host = link.direct.candidates(core.network().addresses);
                             let platform_v6: Vec<_> = core
@@ -665,22 +960,18 @@ impl Worker {
                             } else {
                                 Vec::new()
                             };
-                            if secondary_changed || expired || wake_clear || next_host != host || next_v6 != local_ipv6 {
+                            if changed || next_host != host || next_v6 != local_ipv6 {
                                 host = next_host;
                                 local_ipv6 = next_v6;
-                                let n = send(&mut self.ws, &Request { seq: 0, call: candidates(&host, &mapped, &local_ipv6) }).await?;
+                                let n = send(&mut self.ws, &core.log, "candidates_tick", &Request { seq: 0, call: candidates(&host, mapped, &local_ipv6) }).await?;
                                 core.traffic.add_control_tx(n);
                             }
-                        }
-                        if send_ping {
-                            let n = send(&mut self.ws, &Request { seq: 0, call: Call::Ping }).await?;
-                            core.traffic.add_control_tx(n);
                         }
                         pending.retain(|_, (sent, _)| sent.elapsed() < Duration::from_secs(7));
                     }
                     Some((call, ret)) = self.calls.recv() => {
                         if ret.is_closed() { continue; }
-                        let n = send(&mut self.ws, &Request { seq, call }).await?;
+                        let n = send(&mut self.ws, &core.log, "call", &Request { seq, call }).await?;
                         core.traffic.add_control_tx(n);
                         pending.insert(seq, (Instant::now(), ret));
                         seq = seq.wrapping_add(1).max(1);
@@ -696,6 +987,141 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stun_paths_renew_and_expire_independently_on_either_clock() {
+        let mut cache = StunCache::default();
+        let t = Instant::now();
+        let w = SystemTime::UNIX_EPOCH;
+        let a = Some("192.0.2.1:4001".parse().unwrap());
+        let b = Some("198.51.100.1:4002".parse().unwrap());
+        let c = Some("198.51.100.1:4003".parse().unwrap());
+        let reply = |primary, alternate| direct::StunObservation {
+            primary,
+            alternate,
+            issue: None,
+        };
+
+        cache.observe(t, w, &reply(a, b));
+        cache.observe(t + HEARTBEAT, w + HEARTBEAT, &reply(None, c));
+        assert_eq!(cache.addresses(), [a, c]);
+        cache.observe(t + HEARTBEAT * 2, w + HEARTBEAT * 2, &reply(a, None));
+        cache.observe(t + HEARTBEAT * 3, w + HEARTBEAT * 3, &reply(None, None));
+        assert_eq!(cache.addresses(), [a, c]);
+        cache.refresh(t + HEARTBEAT * 5, w, false, false);
+        assert_eq!(cache.addresses(), [a, None]);
+        cache.refresh(t + HEARTBEAT * 5, w + HEARTBEAT * 6, false, false);
+        assert_eq!(cache.addresses(), [None, None]);
+    }
+
+    #[test]
+    fn stun_ignores_old_replies_across_swap_and_wake_even_when_empty() {
+        let mut cache = StunCache::default();
+        let t = Instant::now();
+        let w = SystemTime::UNIX_EPOCH;
+        let a = Some("192.0.2.1:4001".parse().unwrap());
+        let b = Some("198.51.100.1:4002".parse().unwrap());
+        let reply = |primary, alternate| direct::StunObservation {
+            primary,
+            alternate,
+            issue: None,
+        };
+
+        cache.observe(t, w, &reply(a, a));
+        assert_eq!(cache.addresses(), [a, None]);
+        cache.refresh(t + HEARTBEAT * 2, w, false, true);
+        assert_eq!(cache.addresses(), [a, None]);
+        cache.observe(t + HEARTBEAT, w, &reply(b, a));
+        assert_eq!(cache.addresses(), [b, None]);
+        cache.observe(t + HEARTBEAT * 3, w, &reply(None, a));
+        assert_eq!(cache.addresses(), [b, a]);
+        assert!(!cache.observe(t, w, &reply(a, b)));
+        cache.refresh(t + HEARTBEAT * 4, w, true, false);
+        cache.refresh(t + HEARTBEAT * 6, w, true, false);
+        assert!(!cache.observe(t + HEARTBEAT * 5, w, &reply(a, b)));
+        assert_eq!(cache.addresses(), [None, None]);
+        cache.observe(t + HEARTBEAT * 7, w, &reply(None, b));
+        assert_eq!(cache.addresses(), [b, None]);
+    }
+
+    #[test]
+    fn candidates_keep_first_host_and_both_distinct_mappings_within_limit() {
+        let host: Vec<_> = (1..=MAX_CANDIDATES)
+            .map(|p| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), p as u16))
+            .collect();
+        let a = "198.51.100.1:4002".parse().unwrap();
+        let b = host[MAX_CANDIDATES - 1];
+        let Call::Candidates { extra, .. } = candidates(&host, [Some(a), Some(b)], &[]) else {
+            unreachable!()
+        };
+        assert_eq!(&extra[..3], &[host[0], a, b]);
+        assert_eq!(extra.len(), MAX_CANDIDATES);
+    }
+
+    #[tokio::test]
+    async fn quiet_control_probes_once_and_responses_do_not_renew_view() {
+        let t = Instant::now() - HEARTBEAT * 4;
+        let w = SystemTime::UNIX_EPOCH;
+        let mut health = ControlHealth::new(t, w);
+        for i in 0..6 {
+            let delay = HEARTBEAT * i / 2;
+            health.on_tick(t + delay, w + delay, false);
+            assert!(health.probe.is_none());
+        }
+        let t1 = t + HEARTBEAT * 3;
+        let w1 = w + HEARTBEAT * 3;
+        assert_eq!(
+            health.on_tick(t1, w1, false),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true
+            },
+        );
+        health.on_tick(t1 + HEARTBEAT / 2, w1 + HEARTBEAT / 2, false);
+        assert_eq!(
+            health.probe,
+            Some((t1 + CONTROL_PROBE_TIMEOUT, Probe::Idle))
+        );
+        assert_eq!(health.probe_timeout().await, Probe::Idle);
+        health.on_rx(
+            &Event::Result {
+                seq: 0,
+                error: None,
+            },
+            t1 + HEARTBEAT,
+            w1 + HEARTBEAT,
+        );
+        assert!(health.probe.is_none());
+        assert_eq!(
+            health.on_tick(t + LEASE, w + LEASE, false),
+            TickDecision::Reconnect
+        );
+    }
+
+    #[test]
+    fn active_flows_suppress_idle_probe_before_and_during_the_deadline() {
+        let t = Instant::now();
+        let w = SystemTime::UNIX_EPOCH;
+        let mut health = ControlHealth::new(t, w);
+        for i in 1..=4 {
+            health.on_tick(t + HEARTBEAT * i, w + HEARTBEAT * i, true);
+            assert!(health.probe.is_none());
+        }
+        let elapsed = HEARTBEAT * 4 + HEARTBEAT / 2;
+        assert_eq!(
+            health.on_tick(t + elapsed, w + elapsed, false),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true
+            },
+        );
+        assert!(health.defer_idle_probe(true));
+        assert!(health.probe.is_none());
+        assert_eq!(
+            health.on_tick(t + LEASE, w + LEASE, true),
+            TickDecision::Reconnect
+        );
+    }
 
     #[test]
     fn punch_bursts_coalesce_only_for_the_same_peer_session_and_candidates() {
@@ -730,6 +1156,29 @@ mod tests {
     }
 
     #[test]
+    fn first_view_after_wake_keeps_control_but_refreshes_nat_bindings() {
+        let t = Instant::now();
+        let w = SystemTime::UNIX_EPOCH;
+        let mut health = ControlHealth::new(t, w);
+        let awake = w + HEARTBEAT * 4;
+        health.on_rx(
+            &Event::View {
+                view: Default::default(),
+            },
+            t,
+            awake,
+        );
+        assert!(matches!(
+            health.on_tick(t, awake, false),
+            TickDecision::Active {
+                refresh_candidates: true,
+                ..
+            }
+        ));
+        assert_eq!(health.probe, None);
+    }
+
+    #[test]
     fn wall_jump_triggers_wake_probe_and_recovers_on_pong_without_disconnect() {
         let t0 = Instant::now();
         let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -739,17 +1188,31 @@ mod tests {
         let t1 = t0 + Duration::from_secs(2);
         let w1 = w0 + Duration::from_secs(28);
         assert_eq!(
-            health.on_tick(t1, w1),
+            health.on_tick(t1, w1, true),
             TickDecision::Active {
                 refresh_candidates: true,
                 send_ping: true,
             }
         );
-        assert_eq!(health.wake_probe_deadline, Some(t1 + WAKE_PROBE_TIMEOUT));
+        assert_eq!(
+            health.probe,
+            Some((t1 + CONTROL_PROBE_TIMEOUT, Probe::Wake))
+        );
+        assert!(!health.defer_idle_probe(true));
+        health.on_tick(t1 + HEARTBEAT / 2, w1 + HEARTBEAT / 2, true);
+        assert_eq!(health.last_wall_jump, Duration::from_secs(28));
 
         // Server answers Ping (Event::Result) -> clears wake probe without reconnecting.
-        health.on_result();
-        assert_eq!(health.wake_probe_deadline, None);
+        health.on_rx(
+            &Event::Result {
+                seq: 0,
+                error: None,
+            },
+            t1 + HEARTBEAT / 2,
+            w1 + HEARTBEAT / 2,
+        );
+        assert_eq!(health.probe, None);
+        assert_eq!(health.last_view_wall, w0);
     }
 
     #[test]
@@ -758,7 +1221,7 @@ mod tests {
         let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
         let mut health = ControlHealth::new(t0, w0);
         assert_eq!(
-            health.on_tick(t0, w0),
+            health.on_tick(t0, w0, false),
             TickDecision::Active {
                 refresh_candidates: false,
                 send_ping: true,
@@ -769,19 +1232,25 @@ mod tests {
         let t1 = t0 + Duration::from_secs(1);
         let w1 = w0 + Duration::from_secs(12);
         assert_eq!(
-            health.on_tick(t1, w1),
+            health.on_tick(t1, w1, false),
             TickDecision::Active {
                 refresh_candidates: false,
                 send_ping: true,
             }
         );
-        assert_eq!(health.wake_probe_deadline, None);
+        assert_eq!(health.probe, None);
 
-        // Receiving Event::View right after wake resets last_wall and view freshness.
+        // A new View restores the control lease, even if the monotonic clock froze.
         let w2 = w1 + Duration::from_secs(2);
-        health.on_view(w2);
+        health.on_rx(
+            &Event::View {
+                view: Default::default(),
+            },
+            t1 + Duration::from_secs(1),
+            w2,
+        );
         assert_eq!(
-            health.on_tick(t1 + Duration::from_secs(1), w2),
+            health.on_tick(t1 + Duration::from_secs(1), w2, false),
             TickDecision::Active {
                 refresh_candidates: false,
                 send_ping: false,
@@ -790,7 +1259,11 @@ mod tests {
 
         // Sleeping past LEASE (60s) with no View must reconnect immediately.
         assert_eq!(
-            health.on_tick(t1 + Duration::from_secs(2), w2 + LEASE + Duration::from_secs(1)),
+            health.on_tick(
+                t1 + Duration::from_secs(2),
+                w2 + LEASE + Duration::from_secs(1),
+                true
+            ),
             TickDecision::Reconnect
         );
     }
@@ -801,7 +1274,7 @@ mod tests {
         let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000_000);
         let mut health = ControlHealth::new(t0, w0);
         assert_eq!(
-            health.on_tick(t0, w0),
+            health.on_tick(t0, w0, false),
             TickDecision::Active {
                 refresh_candidates: false,
                 send_ping: true,
@@ -812,12 +1285,12 @@ mod tests {
         let t1 = t0 + HEARTBEAT;
         let w_back = w0 - Duration::from_secs(300);
         assert_eq!(
-            health.on_tick(t1, w_back),
+            health.on_tick(t1, w_back, false),
             TickDecision::Active {
                 refresh_candidates: false,
                 send_ping: true,
             }
         );
-        assert_eq!(health.wake_probe_deadline, None);
+        assert_eq!(health.probe, None);
     }
 }

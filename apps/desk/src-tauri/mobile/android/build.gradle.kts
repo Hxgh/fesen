@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "io.fesen.bridge"
-    compileSdk = 36
+    compileSdk = 37
     defaultConfig {
         minSdk = 33
         consumerProguardFiles("consumer-rules.pro")

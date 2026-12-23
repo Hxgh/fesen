@@ -139,11 +139,8 @@ impl PunchInbox {
         if !valid {
             return;
         }
-        if let Some(log) = self.log.get() {
-            log.record_info("direct", || format!("punch rx from={addr}"));
-        }
         let now = Instant::now();
-        {
+        let first = {
             let mut list = self.recent.lock().unwrap();
             while list
                 .front()
@@ -151,11 +148,19 @@ impl PunchInbox {
             {
                 list.pop_front();
             }
-            list.retain(|(existing, _)| *existing != addr);
+            let first = list
+                .iter()
+                .position(|(existing, _)| *existing == addr)
+                .and_then(|index| list.remove(index))
+                .is_none_or(|(_, ts)| now.duration_since(ts) > punch_window());
             if list.len() >= 16 {
                 list.pop_front();
             }
             list.push_back((addr, now));
+            first
+        };
+        if first && let Some(log) = self.log.get() {
+            log.record_info("direct", || format!("punch rx from={addr}"));
         }
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -281,6 +286,23 @@ struct Alternate {
     identity: (String, Vec<Ipv4Addr>),
 }
 
+// Preserve which socket replied, even when both map to the same address.
+pub(crate) struct StunObservation {
+    pub primary: Option<SocketAddrV4>,
+    pub alternate: Option<SocketAddrV4>,
+    pub issue: Option<String>,
+}
+
+impl StunObservation {
+    fn empty(reason: impl Into<String>) -> Self {
+        Self {
+            primary: None,
+            alternate: None,
+            issue: Some(reason.into()),
+        }
+    }
+}
+
 pub struct Direct {
     primary: Arc<Path>,
     alternate: watch::Sender<Option<Arc<Alternate>>>,
@@ -325,6 +347,17 @@ fn transport() -> Arc<quinn::TransportConfig> {
         .clone()
 }
 
+#[derive(Debug)]
+pub(crate) struct UdpBindError(pub(crate) io::Error);
+
+impl std::fmt::Display for UdpBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "direct udp init failed: {}", self.0.kind())
+    }
+}
+
+impl std::error::Error for UdpBindError {}
+
 impl Direct {
     pub fn new(
         identity: Identity,
@@ -344,11 +377,12 @@ impl Direct {
         config.transport = transport();
         let punches = Arc::new(PunchInbox::new());
         let primary = Path::new(
-            platform::udp(platform, None)?,
+            platform::udp(platform, None).map_err(UdpBindError)?,
             config.clone(),
             observe,
             punches.clone(),
-        )?;
+        )
+        .map_err(UdpBindError)?;
         let ipv6 = platform.ipv6_udp().and_then(|(raw, addresses)| {
             let path = Path::new(raw, config.clone(), false, punches.clone()).ok()?;
             let bound = format_ipv6_candidates(addresses, path.port());
@@ -471,17 +505,31 @@ impl Direct {
             .filter(|path| path.alive.load(Ordering::Acquire))
     }
 
-    pub async fn discover(&self, platform: &dyn Platform, endpoint: &str) -> Vec<SocketAddrV4> {
+    pub(crate) async fn discover(
+        &self,
+        platform: &dyn Platform,
+        endpoint: &str,
+    ) -> StunObservation {
         let Some((host, port)) = stun_endpoint(endpoint) else {
-            return vec![];
+            return StunObservation::empty("invalid_endpoint");
         };
-        let Ok(Ok(hosts)) = timeout(
+        let hosts = match timeout(
             Duration::from_secs(2),
             platform::resolve_ipv4(platform, host, port),
         )
         .await
-        else {
-            return vec![];
+        {
+            Ok(Ok(hosts)) => hosts,
+            Ok(Err(err)) => {
+                if let Some(reason) = err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<platform::DnsReason>())
+                {
+                    return StunObservation::empty(format!("dns_error({})", reason.0));
+                }
+                return StunObservation::empty(format!("dns_error({:?})", err.kind()));
+            }
+            Err(_) => return StunObservation::empty("dns_timeout"),
         };
         let servers: Vec<SocketAddrV4> = hosts
             .into_iter()
@@ -490,10 +538,14 @@ impl Direct {
             })
             .take(3)
             .collect();
+        if servers.is_empty() {
+            return StunObservation::empty("dns_empty");
+        }
+        let count = servers.len();
+        let secondary = self.alternate.borrow().clone();
         for server in servers {
             let alternate = async {
-                let alt = self.alternate.borrow().clone()?;
-                let path = &alt.path;
+                let path = &secondary.as_ref()?.path;
                 if !path.alive.load(Ordering::Acquire) {
                     return None;
                 }
@@ -501,12 +553,19 @@ impl Direct {
                 path.alive.load(Ordering::Acquire).then_some(mapped)
             };
             let (primary, alternate) = tokio::join!(self.primary.observe(server), alternate);
-            let found: Vec<SocketAddrV4> = [primary, alternate].into_iter().flatten().collect();
-            if !found.is_empty() {
-                return found;
-            }
+            let issue = match (primary, alternate) {
+                (None, None) => continue,
+                (None, Some(_)) => Some("primary_no_reply".to_owned()),
+                (Some(_), None) if secondary.is_some() => Some("alternate_no_reply".to_owned()),
+                _ => None,
+            };
+            return StunObservation {
+                primary,
+                alternate,
+                issue,
+            };
         }
-        vec![]
+        StunObservation::empty(format!("no_reply count={count}"))
     }
 
     pub fn probe(&self, data: &[u8], to: SocketAddrV4) {

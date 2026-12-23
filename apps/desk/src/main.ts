@@ -23,7 +23,7 @@ import {
   syncSigninSubmit,
   theme,
 } from "./app/runtime";
-import { openSettings, refreshSettingsIfOpen } from "./dialogs/settings-dialog";
+import { checkLocalNetwork, openSettings, refreshSettingsIfOpen, syncLanNotice } from "./dialogs/settings-dialog";
 import { openDiagnostics, refreshDiagI18n, syncDiagDialog } from "./dialogs/diag-dialog";
 import { addShare } from "./dialogs/share-dialog";
 import { checkSiteDialog, refreshSiteDialogI18n } from "./dialogs/site-dialog";
@@ -388,6 +388,7 @@ function renderApp(force = false) {
         ),
       ));
     }
+    syncLanNotice(content.querySelector(".signin"));
     showError();
     syncSigninSubmit();
     return;
@@ -484,6 +485,7 @@ async function boot() {
     render(true);
   });
   if (!desktop) {
+    void checkLocalNetwork();
     void onBackButtonPress(() => {
       if (isPopoverOpen()) { closePopoverMenu(); return; }
       if (siteDialogEl.open) { siteDialogEl.close(); return; }
@@ -579,6 +581,7 @@ async function boot() {
   let checkingApproval = false;
   const awaitingApproval = () => mac && !state.status && !state.busy && state.message === "extension_permission";
   window.addEventListener("focus", async () => {
+    void checkLocalNetwork();
     void pollOnce();
     if (checkingApproval || !awaitingApproval()) return;
     checkingApproval = true;
@@ -596,8 +599,10 @@ async function boot() {
     }
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void pollOnce();
-    else schedulePoll();
+    if (document.visibilityState === "visible") {
+      void checkLocalNetwork();
+      void pollOnce();
+    } else schedulePoll();
   });
   schedulePoll();
 }

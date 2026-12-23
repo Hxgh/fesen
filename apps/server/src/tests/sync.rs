@@ -733,8 +733,10 @@ async fn local_127_forward_relays_real_tcp_payload_to_overlapping_peers() {
     res2.unwrap();
     eventually(|| consumer.status().services.len() == 2).await;
 
+    // The conflict test deliberately releases and reclaims a default-range port.
+    // Keep concurrent forwarding scenarios out of that handoff window.
     let lp1 = consumer
-        .execute(Command::SuggestLocalPort { preferred: None })
+        .execute(Command::SuggestLocalPort { preferred: Some(18100) })
         .await
         .unwrap()
         .suggested_port
@@ -885,7 +887,7 @@ async fn device_identity_os_reinstall_restore_and_cloud_sync() {
     assert_eq!(mac.status().device_name, "Office-Mac");
 
     let fwd_port = mac
-        .execute(Command::SuggestLocalPort { preferred: None })
+        .execute(Command::SuggestLocalPort { preferred: Some(18200) })
         .await
         .unwrap()
         .suggested_port

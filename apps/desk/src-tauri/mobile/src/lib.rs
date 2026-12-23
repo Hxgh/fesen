@@ -31,6 +31,21 @@ pub async fn site<R: Runtime>(app: &tauri::AppHandle<R>, request: Value) -> Resu
         .map_err(|_| "browser_failed".to_owned())
 }
 
+pub async fn local_network<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    request: bool,
+) -> Result<String, String> {
+    let reply = app
+        .state::<PluginHandle<R>>()
+        .run_mobile_plugin_async::<Value>("localNetwork", json!({ "request": request }))
+        .await
+        .map_err(|_| "internal".to_owned())?;
+    reply["status"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "internal".to_owned())
+}
+
 pub async fn add_tile<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<String, String> {
     let reply = app
         .state::<PluginHandle<R>>()

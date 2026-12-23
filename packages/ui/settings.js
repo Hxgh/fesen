@@ -211,6 +211,20 @@ export function openSettingsModal(dialog, opts) {
     return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   }
 
+  function scrollNavTo(id, immediate = false) {
+    if (!navEl || window.innerWidth > 767) return;
+    const btn = navButtons.get(id);
+    if (!btn) return;
+    const target = btn.offsetLeft + btn.offsetWidth / 2 - navEl.clientWidth / 2;
+    const maxLeft = Math.max(0, navEl.scrollWidth - navEl.clientWidth);
+    const left = Math.max(0, Math.min(maxLeft, target));
+    if (Math.abs(navEl.scrollLeft - left) <= 1) return;
+    navEl.scrollTo({
+      left,
+      behavior: immediate || prefersReducedMotion() ? "auto" : "smooth",
+    });
+  }
+
   function syncActiveNav(id, centerMobile = false, immediate = false) {
     activeId = id;
     const idx = Math.max(0, currentSections.findIndex((s) => s.id === id));
@@ -220,16 +234,10 @@ export function openSettingsModal(dialog, opts) {
       if (selected) btn.setAttribute("aria-current", "true");
       else btn.removeAttribute("aria-current");
     }
-    if (centerMobile && window.innerWidth <= 767) {
-      navButtons.get(id)?.scrollIntoView({
-        behavior: immediate || prefersReducedMotion() ? "auto" : "smooth",
-        inline: "center",
-        block: "nearest",
-      });
-    }
+    if (centerMobile) scrollNavTo(id, immediate);
   }
 
-  function syncFromScroll() {
+  function syncFromScroll(allowCenter = true) {
     if (!scrollEl || !currentSections.length || Date.now() < lockUntil) return;
     const maxScroll = scrollEl.scrollHeight - scrollEl.clientHeight;
     if (maxScroll <= 2) {
@@ -237,11 +245,13 @@ export function openSettingsModal(dialog, opts) {
       return;
     }
     if (scrollEl.scrollTop <= 4) {
-      syncActiveNav(currentSections[0].id, true);
+      const firstId = currentSections[0].id;
+      syncActiveNav(firstId, allowCenter && firstId !== activeId);
       return;
     }
     if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 8) {
-      syncActiveNav(currentSections[currentSections.length - 1].id, true);
+      const lastId = currentSections[currentSections.length - 1].id;
+      syncActiveNav(lastId, allowCenter && lastId !== activeId);
       return;
     }
     const baseTop = scrollEl.getBoundingClientRect().top;
@@ -253,7 +263,7 @@ export function openSettingsModal(dialog, opts) {
         picked = sec.id;
       }
     }
-    syncActiveNav(picked, true);
+    syncActiveNav(picked, allowCenter && picked !== activeId);
   }
 
   function scrollToSection(id, immediate = false) {
@@ -284,6 +294,7 @@ export function openSettingsModal(dialog, opts) {
 
   function draw() {
     const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+    const prevNavScroll = navEl ? navEl.scrollLeft : 0;
     const activeEl = dialog.contains(document.activeElement) ? document.activeElement : null;
     const focusKey = activeEl instanceof HTMLElement ? (activeEl.dataset.settingFocus || "") : "";
     const focusNav = activeEl instanceof HTMLElement ? (activeEl.dataset.settingsNav || "") : "";
@@ -394,11 +405,15 @@ export function openSettingsModal(dialog, opts) {
     if (Date.now() < lockUntil) {
       // An async section refresh can replace the scroller mid-navigation.
       scrollToSection(activeId, true);
-    } else if (prevScroll > 0) {
-      scroll.scrollTop = prevScroll;
-      syncFromScroll();
     } else {
-      syncActiveNav(activeId, false);
+      if (prevScroll > 0) {
+        scroll.scrollTop = prevScroll;
+        syncFromScroll(false);
+      } else {
+        syncActiveNav(activeId, false);
+      }
+      // The selected label can be wider; restore against the final scroll range.
+      if (navEl && prevNavScroll > 0) navEl.scrollLeft = prevNavScroll;
     }
 
     if (focusKey) {

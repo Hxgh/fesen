@@ -11,7 +11,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn default_true() -> bool {
@@ -466,6 +466,14 @@ pub struct Log {
     path: PathBuf,
     lock: Mutex<()>,
     verbose: AtomicBool,
+    failure: Mutex<Option<ConnectFailure>>,
+}
+
+#[derive(Debug)]
+struct ConnectFailure {
+    stage: String,
+    last_write: Instant,
+    suppressed: u32,
 }
 
 fn sanitize_log_text(raw: &str) -> String {
@@ -509,6 +517,7 @@ impl Log {
             path: dir.join("events.log"),
             lock: Mutex::new(()),
             verbose: AtomicBool::new(false),
+            failure: Mutex::new(None),
         }
     }
 
@@ -524,6 +533,39 @@ impl Log {
         if self.is_verbose() {
             self.record("INFO", scope, &build());
         }
+    }
+
+    // Coalesce only consecutive retries of the same control handshake stage.
+    // No timer or queue: a new cause, path or session ends the run.
+    pub(crate) fn connect_failed(&self, stage: &str) {
+        let mut failure = self.failure.lock().unwrap();
+        let now = Instant::now();
+        if let Some(prev) = failure.as_mut()
+            && prev.stage == stage
+            && now.duration_since(prev.last_write) < Duration::from_secs(60)
+            && !self.is_verbose()
+        {
+            prev.suppressed = prev.suppressed.saturating_add(1);
+            return;
+        }
+        let mut message = format!("connect failed stage={stage}");
+        if let Some(prev) = failure.as_ref()
+            && prev.suppressed != 0
+        {
+            message.push_str(&format!(" previous_retries={}", prev.suppressed));
+        }
+        *failure = Some(ConnectFailure { stage: stage.into(), last_write: now, suppressed: 0 });
+        self.record("WARN", "ctl", &message);
+    }
+
+    // Low-frequency milestones stay visible without collecting verbose addresses or peer names.
+    pub(crate) fn transition(&self, scope: &str, mut message: String) {
+        if let Some(prev) = self.failure.lock().unwrap().take()
+            && prev.suppressed != 0
+        {
+            message.push_str(&format!(" previous_retries={}", prev.suppressed));
+        }
+        self.write_record("INFO", scope, &message);
     }
 
     fn now() -> u64 {
@@ -595,6 +637,10 @@ impl Log {
         if lvl == "INFO" && !self.is_verbose() {
             return;
         }
+        self.write_record(lvl, scope, message);
+    }
+
+    fn write_record(&self, lvl: &str, scope: &str, message: &str) {
         let clean = sanitize_log_text(message);
         if clean.is_empty() {
             return;
@@ -676,6 +722,7 @@ impl Log {
     }
 
     pub fn clear(&self) -> io::Result<()> {
+        self.failure.lock().unwrap().take();
         let _lock = self.lock.lock().unwrap();
         if self.path.exists() {
             save(&self.path, b"")?;
@@ -798,6 +845,36 @@ mod tests {
         net.marker = "office/[]".into();
         local.record_share_active("svc", Some(&net));
         assert!(local.restorable_share_ids(&net).is_empty());
+    }
+
+    #[test]
+    fn log_coalesces_retries_until_cause_or_session_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::new(dir.path());
+        for _ in 0..4 {
+            log.connect_failed("dns_empty");
+        }
+        log.connect_failed("tcp");
+        log.connect_failed("tcp");
+        log.transition("net", "changed".into());
+        log.connect_failed("tcp");
+        log.failure.lock().unwrap().as_mut().unwrap().last_write -= Duration::from_secs(60);
+        log.connect_failed("tcp");
+        log.transition("ctl", "connected".into());
+        let entries = log.tail(10);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].message, "connect failed stage=dns_empty");
+        assert_eq!(entries[1].message, "connect failed stage=tcp previous_retries=3");
+        assert_eq!(entries[2].message, "changed previous_retries=1");
+        assert_eq!(entries[5].level, "INFO");
+        log.set_verbose(true);
+        log.connect_failed("tcp");
+        log.connect_failed("tcp");
+        assert_eq!(log.tail(10).len(), 8);
+        log.clear().unwrap();
+        log.set_verbose(false);
+        log.connect_failed("tcp");
+        assert_eq!(log.tail(10).len(), 1);
     }
 
     #[test]

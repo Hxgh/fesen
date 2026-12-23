@@ -112,6 +112,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn android_dns_errors_only_expose_known_reasons_and_numeric_codes() {
+        for (raw, expected) in [
+            ("no_network", "no_network"),
+            ("network_changed", "network_changed"),
+            ("timeout", "timeout"),
+            ("rcode:3", "rcode=3"),
+            ("resolver_error:-1", "resolver_error(-1)"),
+            ("resolver_error:--1", "resolver_error"),
+            ("resolver_error:1:example.com", "resolver_error"),
+            ("rcode:65536", "resolver_error"),
+            ("rcode:", "resolver_error"),
+            ("example.com", "resolver_error"),
+        ] {
+            assert_eq!(DnsReason::from_android(raw).0, expected);
+        }
+    }
+
+    #[test]
     fn same_underlay_tolerates_transient_empty_gateway_mac_but_detects_mac_change() {
         let base = Network {
             marker: "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000001\"]".into(),
@@ -248,6 +266,9 @@ pub trait Platform: Send + Sync + 'static {
         None
     }
     fn network(&self) -> io::Result<Network>;
+    fn network_summary(&self) -> String {
+        String::new()
+    }
     fn protect(&self, socket: &Socket, target: Option<Ipv4Addr>) -> io::Result<()>;
     fn system_routing(&self) -> bool {
         true
@@ -275,6 +296,39 @@ pub trait Platform: Send + Sync + 'static {
     fn write_packet(&self, packet: &[u8]);
     fn set_input(&self, input: mpsc::Sender<Vec<u8>>);
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DnsReason(pub(crate) String);
+
+#[cfg(any(target_os = "android", test))]
+impl DnsReason {
+    fn from_android(raw: &str) -> Self {
+        if matches!(raw, "no_network" | "network_changed" | "timeout") {
+            return Self(raw.to_owned());
+        }
+        if let Some(code) = raw
+            .strip_prefix("rcode:")
+            .and_then(|n| n.parse::<u16>().ok())
+        {
+            return Self(format!("rcode={code}"));
+        }
+        if let Some(code) = raw
+            .strip_prefix("resolver_error:")
+            .and_then(|n| n.parse::<i32>().ok())
+        {
+            return Self(format!("resolver_error({code})"));
+        }
+        Self("resolver_error".to_owned())
+    }
+}
+
+impl std::fmt::Display for DnsReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DnsReason {}
 
 pub(crate) async fn resolve_ipv4(
     platform: &dyn Platform,

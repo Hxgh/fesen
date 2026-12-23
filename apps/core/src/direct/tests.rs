@@ -33,6 +33,44 @@ impl Platform for DualPath {
 }
 
 #[tokio::test]
+async fn stun_reply_from_only_the_second_socket_is_not_assigned_to_the_primary() {
+    let direct = Direct::new(
+        Identity::new().unwrap(),
+        &DualPath,
+        CancellationToken::new(),
+        true,
+    )
+    .unwrap();
+    let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = server.local_addr().unwrap().to_string();
+    let answer = async {
+        let mut packet = [0; 32];
+        loop {
+            let (len, peer) = server.recv_from(&mut packet).await.unwrap();
+            assert_eq!(len, 20);
+            if peer.port() != direct.local_port() {
+                packet[0] = 1;
+                packet[3] = 12;
+                packet[20..].copy_from_slice(&[0, 1, 0, 8, 0, 1, 0x10, 0, 192, 0, 2, 2]);
+                server.send_to(&packet, peer).await.unwrap();
+                break;
+            }
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(direct.discover(&DualPath, &endpoint), answer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.primary, None);
+    assert_eq!(result.alternate, Some("192.0.2.2:4096".parse().unwrap()));
+    assert_eq!(result.issue.as_deref(), Some("primary_no_reply"));
+    direct.close();
+}
+
+#[tokio::test]
 async fn alternate_candidates_advertise_and_accept_on_their_own_socket() {
     let origin = Identity::new().unwrap();
     let target = Identity::new().unwrap();

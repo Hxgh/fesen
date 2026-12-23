@@ -205,6 +205,19 @@ async fn call(_app: &tauri::AppHandle, request: Value, launch: bool) -> Result<V
 
 #[cfg(target_os = "android")]
 #[tauri::command]
+async fn local_network_permission(
+    window: tauri::Webview,
+    app: tauri::AppHandle,
+    request: bool,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    tauri_plugin_fesen::local_network(&app, request).await
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
 async fn add_quick_tile(window: tauri::Webview, app: tauri::AppHandle) -> Result<String, String> {
     if window.label() != "main" {
         return Err("unauthorized".into());
@@ -397,6 +410,7 @@ pub fn run() {
         install_update,
         open_release_url,
         add_quick_tile,
+        local_network_permission,
         sync_android_theme,
         android_move_to_back
     ]);
