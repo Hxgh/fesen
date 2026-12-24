@@ -30,7 +30,8 @@ import { checkSiteDialog, refreshSiteDialogI18n } from "./dialogs/site-dialog";
 import { initUpdateUi, syncUpdateUi, updateTrigger } from "./dialogs/update-dialog";
 import { startUpdater } from "./app/updater";
 import { accessIpFor, effectiveKind, toInt } from "./model/net";
-import { desktop, loadCollapsed, mac, probes, serviceKey, state } from "./model/state";
+import { syncProbeScope } from "./model/probes";
+import { desktop, forwardFor, loadCollapsed, mac, probes, serviceKey, state } from "./model/state";
 import type { ExtensionStatus, IconName, Reply, Status } from "./model/types";
 import { button, el, field, notify, str, submit } from "./ui/dom";
 import { hardenDesktop } from "./kit/panel";
@@ -230,6 +231,7 @@ function buildTrafficControl(data: Status): HTMLElement {
 let pendingShareNotice: ReturnType<typeof setTimeout> | undefined;
 
 function renderApp(force = false) {
+  syncProbeScope(state.status);
   checkSiteDialog();
   syncDiagDialog();
   showError();
@@ -253,16 +255,18 @@ function renderApp(force = false) {
     clearSearchInput();
   }
   loadCollapsed(owner);
-  if (!data?.online) probes.clear();
-  else if (probes.size) {
+  if (data?.online && probes.size) {
     const listed = new Map(data.services.map((s) => [serviceKey(s), s]));
     for (const [key, probe] of probes) {
       const s = listed.get(key);
       const ip = toInt(probe.ip);
+      const forward = s && probe.localPort ? forwardFor(s.id, probe.ip, probe.port, data) : undefined;
       if (
         !s
         || effectiveKind(s) !== probe.kind
-        || accessIpFor(s.id, probe.ip, data) !== probe.access
+        || (probe.localPort !== undefined
+          ? !forward?.active || forward.local_port !== probe.localPort
+          : accessIpFor(s.id, probe.ip, data) !== probe.access)
         || !s.rules.ips.some((r) => toInt(r.start) <= ip && ip <= toInt(r.end))
         || !s.rules.ports.some((r) => r.start <= probe.port && probe.port <= r.end)
       ) {
@@ -535,13 +539,14 @@ async function boot() {
       return;
     }
     state.polling = true;
+    const snapshot = state.status;
     try {
-      const since = state.status?.version ?? 0;
+      const since = snapshot?.version ?? 0;
       const reply = await invoke<Reply>("core_command", {
         request: since ? { op: "status", ui: true, since } : { op: "status", ui: true },
         launch: false,
       });
-      if (reply.unchanged) return;
+      if (reply.unchanged || snapshot !== state.status) return;
       if (!reply.data) throw reply.error ?? "internal";
       if (!state.busy) {
         state.status = reply.data;
@@ -549,16 +554,18 @@ async function boot() {
         refreshSettingsIfOpen();
       }
     } catch {
+      if (state.busy || snapshot !== state.status) return;
       if (mac && state.status) {
         try {
           const reattached = await request({ op: "attach" }, false);
-          if (!state.busy) {
-            state.status = reattached;
-            render();
-            return;
-          }
+          if (state.busy || snapshot !== state.status) return;
+          state.status = reattached;
+          render();
+          refreshSettingsIfOpen();
+          return;
         } catch {}
       }
+      if (state.busy || snapshot !== state.status) return;
       if (state.status?.online || state.status?.running) {
         state.status = {
           ...state.status,
@@ -572,6 +579,7 @@ async function boot() {
           aliases: {},
         };
         render();
+        refreshSettingsIfOpen();
       }
     } finally {
       state.polling = false;

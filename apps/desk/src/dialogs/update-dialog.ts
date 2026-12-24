@@ -2,6 +2,7 @@ import { createIconButton } from "../../../../packages/ui/icons.js";
 import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import { failure, t } from "../i18n";
 import {
+  RELEASES_PAGE_URL,
   cancelUpdateDownload,
   checkForUpdates,
   confirmInstallUpdate,
@@ -280,7 +281,8 @@ function renderUpdateDialog(forceRebuild = false) {
   }
 
   const footer = el("div", "dialog-footer");
-  const releaseUrl = "release_url" in u ? u.release_url : null;
+  const manual = u.status === "error" && u.message === "update_rollback_failed";
+  const releaseUrl = manual ? u.release_url || RELEASES_PAGE_URL : "release_url" in u ? u.release_url : null;
   if (releaseUrl) {
     const linkBtn = button(t("update_view_github"), () => void openUpdateReleaseUrl(releaseUrl), "button ghost leading");
     footer.append(linkBtn);
@@ -318,7 +320,7 @@ function renderUpdateDialog(forceRebuild = false) {
     footer.append(btn);
   } else if (u.status === "error") {
     footer.append(button(t("close"), () => updateDialog.close(), "button"));
-    if (u.stage === "install" && u.version) {
+    if (u.stage === "install" && u.version && !manual) {
       if (u.message === "update_verify_failed" || u.message === "update_not_ready") {
         footer.append(button(t("update_redownload"), () => void startUpdateDownload(), "button primary"));
       } else if (u.message === "install_permission" && !desktop) {
@@ -328,7 +330,7 @@ function renderUpdateDialog(forceRebuild = false) {
       }
     } else if (u.stage === "download" && u.version) {
       footer.append(button(t("update_retry"), () => void startUpdateDownload(), "button primary"));
-    } else {
+    } else if (!manual) {
       footer.append(button(t("update_retry"), () => void checkForUpdates(false), "button primary"));
     }
   } else {
@@ -399,7 +401,7 @@ export function syncUpdateUi() {
   if (updateDialog.open) renderUpdateDialog();
 }
 
-export function buildSettingsUpdateControl(redrawSettings: () => void): {
+export function buildSettingsUpdateControl(): {
   sub: string;
   badSub: boolean;
   control: HTMLButtonElement;
@@ -410,7 +412,7 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): {
   let btnCls = "button";
   let disabled = false;
   let onClick = () => {
-    void checkForUpdates(false).then(() => redrawSettings());
+    void checkForUpdates(false);
   };
 
   if (u.status === "checking") {
@@ -422,25 +424,16 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): {
     statusText = t("update_available_short").replace("{ver}", u.version);
     btnText = t("update_download_now");
     btnCls = "button primary";
-    onClick = () => {
-      void startUpdateDownload();
-      redrawSettings();
-    };
+    onClick = () => void startUpdateDownload();
   } else if (u.status === "downloading") {
     statusText = progressSummary(u);
     btnText = t("update_pause_download");
-    onClick = () => {
-      void pauseUpdateDownload();
-      redrawSettings();
-    };
+    onClick = () => void pauseUpdateDownload();
   } else if (u.status === "paused") {
     statusText = progressSummary(u);
     btnText = t("update_resume_download");
     btnCls = "button primary";
-    onClick = () => {
-      void startUpdateDownload();
-      redrawSettings();
-    };
+    onClick = () => void startUpdateDownload();
   } else if (u.status === "ready") {
     statusText = t("update_ready_title").replace("{ver}", u.version);
     btnText = t("update_ready_short").replace("{ver}", u.version);
@@ -457,13 +450,14 @@ export function buildSettingsUpdateControl(redrawSettings: () => void): {
     const needsRedownload = u.stage === "install"
       && !!u.version
       && (u.message === "update_verify_failed" || u.message === "update_not_ready");
-    btnText = t(needsRedownload ? "update_redownload" : "update_retry");
+    const manual = u.message === "update_rollback_failed";
+    btnText = t(manual ? "update_view_github" : needsRedownload ? "update_redownload" : "update_retry");
     onClick = () => {
-      if (needsRedownload) void startUpdateDownload();
+      if (manual) void openUpdateReleaseUrl(u.release_url || RELEASES_PAGE_URL);
+      else if (needsRedownload) void startUpdateDownload();
       else if (u.stage === "install" && u.version) void confirmInstallUpdate();
       else if (u.stage === "download" && u.version) void startUpdateDownload();
       else void checkForUpdates(false);
-      redrawSettings();
     };
   }
 
@@ -502,11 +496,8 @@ export function initUpdateUi(onSettingsRedraw: () => void) {
       const subText = document.querySelector<HTMLElement>(
         '#settings-dialog[open] .settings-item-sub-text[data-update-status="1"]',
       );
-      if (subText) {
-        subText.textContent = progressSummary(next);
-        return;
-      }
-      if (!document.querySelector("#settings-dialog[open]")) return;
+      if (subText) subText.textContent = progressSummary(next);
+      return;
     }
     onSettingsRedraw();
     if (next.status === "ready" && prev.status === "downloading") {

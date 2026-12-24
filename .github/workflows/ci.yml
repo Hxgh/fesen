@@ -58,6 +58,7 @@ jobs:
       - name: Install & build frontend
         run: |
           pnpm -C apps/desk install --frozen-lockfile
+          node --experimental-strip-types --test apps/desk/tests/probes.test.mjs
           pnpm -C apps/desk build
 
   desk-macos-unit:

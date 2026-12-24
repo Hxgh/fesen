@@ -145,6 +145,7 @@ export type TrafficSnapshot = {
 export type Status = {
   local_ipv4?: string;
   version?: number;
+  network_generation?: number;
   server: string;
   member: string | null;
   device_id?: string | null;
@@ -198,6 +199,7 @@ export type Probe = {
   ip: string;
   port: number;
   access: string;
+  localPort?: number;
   kind: ServiceKind;
   result?: {
     error?: string;

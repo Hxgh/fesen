@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { failure, t } from "../i18n";
+import { probes } from "../model/probes";
 import { icon, setIconButton } from "../../../../packages/ui/icons.js";
 
 const dialog = document.querySelector<HTMLDialogElement>("#site-dialog")!;
@@ -15,6 +16,7 @@ let expanded = false;
 let attempt = 0;
 let sequence = Date.now();
 let invalidate: (() => boolean) | undefined;
+let previewScope: typeof probes | undefined;
 
 function setBtn(btn: HTMLButtonElement, name: Parameters<typeof icon>[0], label: string) {
   setIconButton(btn, name, label);
@@ -61,6 +63,7 @@ dialog.onclose = () => {
   if (!dialog.open) {
     stop();
     invalidate = undefined;
+    previewScope = undefined;
     if (expanded) { expanded = false; syncExpandBtn(); }
   }
 };
@@ -74,12 +77,16 @@ function setState(state: "loading" | "ok" | "problem", text: string) {
 }
 
 export function checkSiteDialog() {
-  if (dialog.open && invalidate && !invalidate()) {
-    stop();
-    stage.textContent = failure("offline");
-    setState("problem", failure("offline"));
-    retry.disabled = true;
-  }
+  if (!dialog.open || !invalidate) return;
+  const available = invalidate();
+  const changed = previewScope && previewScope !== probes;
+  if (available && !changed && !retry.disabled) return;
+  stop();
+  const reason = available ? t("preview_reconnect") : failure("offline");
+  stage.textContent = reason;
+  setState("problem", reason);
+  retry.disabled = !available;
+  previewScope = undefined;
 }
 
 type Target = { id: string; owner: string | null; ip: string; port: number };
@@ -103,6 +110,8 @@ export function showSiteDialog(
   dialog.focus();
   async function load() {
     stop();
+    previewScope = target.owner ? probes : undefined;
+    if (!valid()) { checkSiteDialog(); return; }
     const id = ++sequence;
     attempt = id;
     const current = () => dialog.open && attempt === id && valid();
@@ -164,7 +173,7 @@ export function showSiteDialog(
       setState("problem", t("unavailable"));
       report({ error });
     } finally {
-      retry.classList.remove("spinning");
+      if (!attempt || attempt === id) retry.classList.remove("spinning");
     }
   }
   retry.onclick = () => void load();

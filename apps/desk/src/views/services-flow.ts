@@ -16,8 +16,8 @@ function routingNotice(routing: boolean, hasRemote: boolean) {
   if (!mac) return [el("p", "routing-note", t("routing_unavailable"))];
   const notice = button("", () => openSettings("routing"), "routing-note is-action");
   notice.append(
-    el("span", "state-dot warn", t("routing_notice")),
-    el("span", "", t("routing_details"), icon("chevron")),
+    el("span", "state-dot", t("routing_notice")),
+    el("span", "", t("access_settings"), icon("chevron")),
   );
   return [notice];
 }

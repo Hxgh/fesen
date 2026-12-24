@@ -1,5 +1,5 @@
 import { i18n } from "../i18n";
-import type { Label, LocalForwardStatus, Offering, Probe, Status, UpdateState, ViewMode } from "./types";
+import type { Label, LocalForwardStatus, Offering, Status, UpdateState, ViewMode } from "./types";
 
 export const mac = /Macintosh/.test(navigator.userAgent);
 export const desktop = !/Android/i.test(navigator.userAgent);
@@ -38,7 +38,7 @@ export const state = {
   searchQuery: "",
 };
 
-export const probes = new Map<string, Probe>();
+export { probes } from "./probes";
 export const serviceKey = (service: Offering) => `${service.owner}:${service.id}`;
 
 export function persistViewMode(next: ViewMode) {

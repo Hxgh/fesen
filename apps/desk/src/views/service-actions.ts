@@ -23,6 +23,12 @@ export async function testConnection(service: Offering, ip: string, port: number
   render(true);
   try {
     const reply = await request({ op: "test_connection", id: service.id, ip, port }, false);
+    if (probes.get(key) !== current) return;
+    if (!reply.online || reply.network_generation !== state.status?.network_generation) {
+      probes.delete(key);
+      render(true);
+      return;
+    }
     const outcome = reply.probe;
     const httpStatus = outcome?.http_status ?? reply.http_status;
     current.result = kind === "http" && httpStatus === undefined
@@ -42,6 +48,7 @@ export async function testConnection(service: Offering, ip: string, port: number
 
 export function testHostServices(items: Offering[]) {
   if (state.busy || !state.status?.online) return;
+  const batch = probes;
   const tasks: { service: Offering; ip: string; port: number }[] = [];
   for (const service of items) {
     const ip = singleIp(service);
@@ -52,7 +59,7 @@ export function testHostServices(items: Offering[]) {
   const workers = Math.min(4, tasks.length);
   for (let i = 0; i < workers; i++) {
     void (async () => {
-      while (cursor < tasks.length) {
+      while (batch === probes && cursor < tasks.length) {
         const next = tasks[cursor++]!;
         await testConnection(next.service, next.ip, next.port);
       }
@@ -143,7 +150,7 @@ export function hostProbeBadge(items: Offering[], data: Status, routing: boolean
     badge.type = "button";
     badge.title = t("test_host");
     badge.setAttribute("aria-label", t("test_host"));
-    badge.disabled = !data.online || state.busy;
+    badge.disabled = !data.online;
     badge.addEventListener("click", () => testHostServices(items));
     return badge;
   }
@@ -173,7 +180,7 @@ export function hostProbeBadge(items: Offering[], data: Status, routing: boolean
       badge.title = `${t("test_host")} · ${firstErr ? `${firstErr} · ` : ""}${caption}`;
       badge.setAttribute("aria-label", `${t("test_host")}：${caption}`);
     }
-    badge.disabled = !data.online || state.busy;
+    badge.disabled = !data.online;
     badge.addEventListener("click", () => testHostServices(items));
     return badge;
   }
@@ -193,7 +200,7 @@ export function hostProbeBadge(items: Offering[], data: Status, routing: boolean
   if (pending) badge.setAttribute("data-pending", "true");
   badge.title = `${t("test_host")} · ${ratio}`;
   badge.setAttribute("aria-label", `${t("test_host")}：${ratio}`);
-  badge.disabled = pending || !data.online || state.busy;
+  badge.disabled = pending || !data.online;
   badge.addEventListener("click", () => testHostServices(items));
   return badge;
 }
@@ -236,6 +243,19 @@ export function chooseTarget(
   );
 }
 
+function performAction(
+  id: string,
+  owner: string | undefined,
+  ip: string,
+  port: number,
+  action: "copy" | "command" | "browser",
+) {
+  void invoke<string>("service_action", { id, owner: owner ?? null, ip, port, action })
+    .then((value) => { if (action !== "browser") notify(`${t("address_copied")} · ${value}`); })
+    .catch((error) => notify(failure(typeof error === "string" ? error
+      : action === "browser" ? "external_browser_failed" : "clipboard_failed"), true));
+}
+
 export function runServiceAction(
   service: Share,
   owner: string | undefined,
@@ -243,23 +263,15 @@ export function runServiceAction(
   label: string,
 ) {
   chooseTarget(service, label, (ip, port) => {
+    const run = () => performAction(service.id, owner, ip, port, kind);
     if (owner && state.status?.system_routing === false) {
       const fwd = forwardFor(service.id, ip, port, state.status);
-      if (!fwd) {
-        const offering = service as Offering;
-        const lbl = labelFor(service.id, state.status);
-        customize(offering, lbl, false, true, () => runServiceAction(service, owner, kind, label));
-        return;
-      }
-      if (!fwd.active) {
-        notify(t("local_port_conflict"), true);
+      if (!fwd?.active) {
+        customize(service as Offering, labelFor(service.id, state.status), false, true, { ip, port, onReady: run });
         return;
       }
     }
-    void invoke<string>("service_action", { id: service.id, owner: owner ?? null, ip, port, action: kind })
-      .then((value) => { if (kind !== "browser") notify(`${t("address_copied")} · ${value}`); })
-      .catch((error) => notify(failure(typeof error === "string" ? error
-        : kind === "browser" ? "external_browser_failed" : "clipboard_failed"), true));
+    run();
   }, owner ? probes.get(`${owner}:${service.id}`) : undefined, label);
 }
 
@@ -269,8 +281,8 @@ export function openWebPreview(service: Share, owner?: string) {
   showError();
   chooseTarget(service, title, (ip, port) => {
     const launchPreview = (fwd = owner ? forwardFor(service.id, ip, port, state.status) : undefined) => {
-      if (fwd && !fwd.active) {
-        notify(t("local_port_conflict"), true);
+      if (owner && fwd && !fwd.active) {
+        customize(service as Offering, labelFor(service.id, state.status), false, true, { ip, port, onReady: launchPreview });
         return;
       }
       const access = owner ? (fwd ? "127.0.0.1" : accessIpFor(service.id, ip, state.status)) : ip;
@@ -298,18 +310,21 @@ export function openWebPreview(service: Share, owner?: string) {
       showSiteDialog({ id: service.id, owner: owner ?? null, ip, port }, access, valid, (result) => {
         if (!owner) return;
         const key = `${owner}:${service.id}`;
-        const prev = probes.get(key)?.result;
+        const prior = probes.get(key);
+        const prev = prior?.ip === ip && prior.port === port && prior.access === access
+          && prior.localPort === fwd?.local_port ? prior.result : undefined;
         probes.set(key, {
           ip,
           port,
           access,
+          localPort: fwd?.local_port,
           kind: "http",
           result: result === "visible"
             ? { visible: true, rttMs: prev?.rttMs, httpStatus: prev?.httpStatus }
             : result,
         });
         render(true);
-      }, accessPort, () => runServiceAction(service, owner, "browser", t("open_browser")));
+      }, accessPort, () => performAction(service.id, owner, ip, port, "browser"));
     };
 
     const existing = owner ? forwardFor(service.id, ip, port, state.status) : undefined;
@@ -328,13 +343,15 @@ export function openWebPreview(service: Share, owner?: string) {
             local_port: suggested.suggested_port,
           }, false);
           render(true);
-          notify(`127.0.0.1:${suggested.suggested_port}`);
+          const forward = forwardFor(service.id, ip, port, state.status);
+          if (!forward?.active) throw "route_missing";
+          notify(`127.0.0.1:${forward.local_port}`);
           state.busy = false;
-          launchPreview(forwardFor(service.id, ip, port, state.status));
+          launchPreview(forward);
         } catch {
           state.busy = false;
           const lbl = labelFor(service.id, state.status);
-          customize(service as Offering, lbl, false, true, () => openWebPreview(service, owner));
+          customize(service as Offering, lbl, false, true, { ip, port, onReady: launchPreview });
         }
       })();
       return;
@@ -511,7 +528,7 @@ export function probeVisual(service: Offering, data: Status, routing: boolean) {
         : shown.visible ? t("page_visible")
         : shownHttp !== undefined ? `HTTP ${shownHttp}`
         : kind === "tcp" ? t("reachable") : kindBadgeText(kind);
-    note = el("p", shownErr || shownHttpBad ? "probe-note problem" : "probe-note", `${probe.access}:${probe.port} · ${outcome}`);
+    note = el("p", shownErr || shownHttpBad ? "probe-note problem" : "probe-note", `${probe.access}:${probe.localPort ?? probe.port} · ${outcome}`);
     note.setAttribute("role", "status");
   }
   return { ips, overlapped, fwds, singleFwd, badge, httpTag, note, pending, result };

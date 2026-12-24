@@ -12,11 +12,13 @@ import {
 } from "../../../../packages/ui/settings.js";
 import { act, edit, editor, render, request, scale, serverHost, settingsDialog, showDialog, syncBrand, theme } from "../app/runtime";
 import { RELEASES_PAGE_URL, openUpdateReleaseUrl } from "../app/updater";
-import { desktop, mac, state } from "../model/state";
-import { endpoint } from "../model/net";
+import { invalidateProbes } from "../model/probes";
+import { desktop, labelFor, mac, serviceKey, state } from "../model/state";
+import { endpoint, sortRemoteServices, sourceText } from "../model/net";
 import type { CloseBehavior, DeviceProfile, ExtensionStatus, Share } from "../model/types";
 import { button, el, field, notify, str, submit, tool } from "../ui/dom";
 import { currentWinSize, getCloseBehavior, getHeaderStyle, isWinSizeDefault, resetDesktopWindowSize, setHeaderStyle, syncCloseBehavior } from "../ui/window";
+import { customize } from "./access-dialog";
 import { refreshDiagI18n } from "./diag-dialog";
 import { refreshSiteDialogI18n } from "./site-dialog";
 import { buildSettingsUpdateControl } from "./update-dialog";
@@ -27,33 +29,51 @@ export function refreshSettingsIfOpen() {
   if (settingsDialog.open) redrawSettingsFooter?.();
 }
 
-type LanPermission = "unneeded" | "granted" | "prompt" | "prompt-with-rationale" | "denied";
+type LanPermission = "unneeded" | "granted" | "prompt" | "prompt-with-rationale" | "denied" | "unknown";
 let lanPermission: LanPermission | undefined;
 let checkingLan = false;
+let recheckLan = false;
 
 export async function checkLocalNetwork(request = false) {
-  if (desktop || checkingLan || lanPermission === "unneeded") return;
+  if (desktop || lanPermission === "unneeded") return;
+  if (checkingLan) {
+    // Returning from system settings can race with the permission callback.
+    if (!request) recheckLan = true;
+    return;
+  }
   checkingLan = true;
+  let next: LanPermission;
   try {
-    const next = await invoke<LanPermission>("local_network_permission", { request });
-    if (lanPermission === next) return;
+    next = await invoke<LanPermission>("local_network_permission", {
+      request: request && lanPermission !== "unknown",
+    });
+  } catch {
+    next = "unknown";
+    if (request) notify(t("lan_check_failed"), true);
+  } finally {
+    checkingLan = false;
+  }
+  if (lanPermission !== next) {
+    if (next !== "unneeded") invalidateProbes();
     lanPermission = next;
     refreshSettingsIfOpen();
     // A permission check must never rebuild a sign-in form in progress.
     if (state.status?.member) render(true);
     else syncLanNotice(document.querySelector(".signin"));
-  } catch (error) {
-    if (request) notify(failure(error), true);
-  } finally {
-    checkingLan = false;
+  }
+  if (recheckLan) {
+    recheckLan = false;
+    void checkLocalNetwork();
   }
 }
 
 function lanAction() {
+  if (lanPermission === "unknown") return t("routing_recheck");
   return t(lanPermission === "denied" ? "system_settings" : "lan_allow");
 }
 
 function lanReason() {
+  if (lanPermission === "unknown") return t("lan_check_failed");
   if (lanPermission === "prompt-with-rationale") return t("lan_limited");
   return t(lanPermission === "denied" ? "lan_settings" : "lan_reason");
 }
@@ -182,6 +202,54 @@ function openRuleBackupsDialog() {
   draw();
 }
 
+function remoteAccessItem() {
+  const data = state.status;
+  let hint = t("routing_forward_hint");
+  let control: HTMLElement;
+  if (!data?.member) {
+    const caption = !data ? t("open") : !data.server || state.joining ? t("join_group") : t("login");
+    control = button(caption, () => {
+      settingsDialog.close();
+      if (!state.status) void act({ op: "attach" });
+    });
+  } else if (!data.online) {
+    control = data.running ? el("span", "state-dot", t("connecting_now"))
+      : button(t("connect_now"), () => {
+        settingsDialog.close();
+        void act({ op: "start" });
+      });
+  } else if (!data.services.length) {
+    hint = t("routing_no_remote");
+    control = el("span", "state-dot", t("no_services"));
+  } else {
+    control = createSelectControl({
+      label: t("routing_choose_service"),
+      focusKey: "routing-service",
+      value: "",
+      options: [
+        ["", t("routing_choose_service")],
+        ...sortRemoteServices(data.services, data).map((service): [string, string] => {
+          const name = labelFor(service.id, data)?.remark || service.name;
+          const source = sourceText(service, data.member).text;
+          return [serviceKey(service), [source, name, endpoint(service.rules.ips, service.rules.ports)].filter(Boolean).join(" · ")];
+        }),
+      ],
+      onChange: (key) => {
+        if (!key) return;
+        const current = state.status;
+        const service = current?.services.find((s) => serviceKey(s) === key);
+        if (!current?.online || !service) {
+          refreshSettingsIfOpen();
+          return;
+        }
+        settingsDialog.close();
+        customize(service, labelFor(service.id, current), false, true);
+      },
+    });
+  }
+  return createSettingsItem({ title: t("routing_remote"), sub: el("span", "", hint), control });
+}
+
 export function openSettings(initialSection?: string) {
   closePopoverMenu();
   let currentBehavior = getCloseBehavior();
@@ -208,13 +276,13 @@ export function openSettings(initialSection?: string) {
   }
 
   function recheckOnReturn() {
-    if (closed || !settingsDialog.open) return;
+    if (closed || !settingsDialog.open || extStatus?.state === "unsigned") return;
     void checkRouting();
     scheduleChecks();
   }
 
   async function checkRouting(manual = false) {
-    if (closed || enabling || !settingsDialog.open) return;
+    if (closed || enabling || !settingsDialog.open || extStatus?.state === "unsigned") return;
     const gen = ++generation;
     if (manual) {
       checking = true;
@@ -269,6 +337,19 @@ export function openSettings(initialSection?: string) {
   function routingSection() {
     const ext = extStatus;
     const mode = ext?.state;
+    if (mode === "unsigned") {
+      return {
+        id: "routing", label: t("routing_title"), icon: "shield",
+        items: [
+          createSettingsItem({
+            title: t("routing_extension"),
+            sub: el("span", "", t("routing_note_unsigned")),
+            control: el("span", "state-dot", t("routing_unsigned")),
+          }),
+          remoteAccessItem(),
+        ],
+      };
+    }
     const action = button(t(checking ? "checking_updates" : "routing_recheck"),
       () => void checkRouting(true), "button ghost");
     action.dataset.settingFocus = "routing-recheck";
@@ -317,7 +398,7 @@ export function openSettings(initialSection?: string) {
       note.append(el("div", "", extError));
     }
     const routed = state.status ? state.status.system_routing !== false : mode === "active";
-    const local = state.status?.system_routing === false || mode === "unsigned";
+    const local = state.status?.system_routing === false;
     const access = routed ? t("routing_title") : local ? t("routing_forward")
       : mode === "ready" ? t("routing_ready") : !mode && !extError ? t("checking_updates") : t("routing_needs_setup");
     const accessTone = routed || mode === "ready" ? "good" : local ? "warn" : "";
@@ -408,7 +489,7 @@ export function openSettings(initialSection?: string) {
           control.dataset.settingFocus = "local-network";
           generalItems.push(createSettingsItem({
             title: t("lan_permission"),
-            sub: granted ? null : lanReason(),
+            sub: granted ? null : el("span", "", lanReason()),
             control,
           }));
         }
@@ -682,7 +763,7 @@ export function openSettings(initialSection?: string) {
       }
 
       const ver = state.appVersion ? `${t("brand")} v${state.appVersion}` : t("brand");
-      const upd = buildSettingsUpdateControl(redraw);
+      const upd = buildSettingsUpdateControl();
       const releaseBtn = button(t("about_open_github"), () => void openUpdateReleaseUrl(RELEASES_PAGE_URL), "button");
       releaseBtn.dataset.settingFocus = "open-github";
       list.push({
@@ -693,7 +774,8 @@ export function openSettings(initialSection?: string) {
           createSettingsItem({
             title: ver,
             titleAttrs: { "data-app-version": "1" },
-            sub: upd.sub || null,
+            sub: upd.badSub ? el("span", "", upd.sub) : upd.sub || null,
+            monoSub: state.update.status === "downloading" || state.update.status === "paused",
             subAttrs: { "data-update-status": "1" },
             badSub: upd.badSub,
             control: upd.control,
