@@ -20,6 +20,8 @@ use tokio::{
 };
 
 use install::platform_install;
+#[cfg(target_os = "macos")]
+pub(crate) use install::update_handoff;
 use resolve::{
     PlatformKind, build_http_client, current_platform, is_allowed_url, platform_signed,
     resolve_candidate, safe_release_page,

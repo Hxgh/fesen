@@ -1,5 +1,5 @@
 use fesen_core::{ipc, platform::macos::publisher_dir};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, oneshot};
@@ -181,9 +181,13 @@ fn notify_menu_status(reply: &Result<Value, String>) {
 }
 
 pub async fn request(value: Value, launch: bool) -> Result<Value, String> {
-    let start = launch || value["op"] == "attach";
-    let _lease = start.then(|| launch_lease(&REPLACED)).transpose()?;
+    let _lease = launch_lease(&REPLACED)?;
+    dispatch(value, launch).await
+}
+
+async fn dispatch(value: Value, launch: bool) -> Result<Value, String> {
     if !can_route() {
+        let start = launch || value["op"] == "attach";
         let res = publisher(&value, start).await;
         notify_menu_status(&res);
         return res;
@@ -215,13 +219,134 @@ pub fn is_signed() -> bool {
 
 pub struct UpdateLease {
     replaced: RwLockWriteGuard<'static, bool>,
-    _publisher_lock: Option<std::fs::File>,
+    publisher_lock: Option<std::fs::File>,
+    running: Option<bool>,
+}
+
+pub fn updating() -> bool {
+    // Only a swap in progress should block Quit. A failed rollback must
+    // still allow the stale GUI to exit without launching anything.
+    REPLACED.try_read().is_err()
+}
+
+pub async fn ensure_update_allowed() -> Result<(), String> {
+    if *REPLACED.read().await {
+        return Err("update_rollback_failed".into());
+    }
+    Ok(())
+}
+
+fn update_event(message: &str, failed: bool) {
+    if can_route() {
+        eprintln!("fesen update: {message}");
+    } else {
+        fesen_core::platform::macos::publisher_update_event(message, failed);
+    }
+}
+
+// A user's current choice overrides the cold-start preference in both
+// directions. A transient dial failure can still leave the retry loop running.
+async fn resume_update(
+    running: bool,
+    send: impl AsyncFn(Value, bool) -> Result<Value, String>,
+) -> Value {
+    let reply = send(
+        json!({"op": if running { "start" } else { "attach" }}),
+        running,
+    )
+    .await
+    .unwrap_or_else(|error| json!({"error": error}));
+    if running
+        && reply["error"] == "not_connected"
+        && let Ok(status) = send(json!({"op":"status","ui":false}), false).await
+        && status["data"]["running"] == true
+    {
+        return status;
+    }
+    reply
+}
+
+pub async fn accept_update(running: bool) -> Value {
+    let reply = resume_update(running, dispatch).await;
+    let resumed = reply["data"]["running"] == running;
+    update_event(
+        &format!("handoff running={running} resumed={resumed}"),
+        !resumed,
+    );
+    reply
 }
 
 impl UpdateLease {
+    pub fn running(&self) -> bool {
+        self.running == Some(true)
+    }
+
+    pub async fn failed(mut self, error: String) -> String {
+        if error == "update_rollback_failed" {
+            // A failed disk rollback leaves the rejected binary at the
+            // installed path. Never let a UI poll launch that binary again.
+            update_event("rollback failed; backup preserved", true);
+            self.finish();
+            return error;
+        }
+        // Allow the publisher to acquire its file lock, but keep the GUI
+        // write lease until recovery is complete (including poll re-attaches).
+        drop(self.publisher_lock.take());
+        let restored = match self.running {
+            Some(running) => resume_update(running, dispatch).await["data"]["running"] == running,
+            None => true,
+        };
+        update_event(
+            &format!(
+                "rollback error={error} running={} restored={restored}",
+                self.running()
+            ),
+            true,
+        );
+        if restored {
+            error
+        } else {
+            "update_restore_failed".into()
+        }
+    }
+
     pub fn finish(mut self) {
         *self.replaced = true;
         close_tray();
+    }
+
+    async fn pause(&mut self) -> Result<(), String> {
+        let failed = || "update_failed".to_owned();
+        if can_route() {
+            if self.running() {
+                let stopped = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    dispatch(json!({"op":"stop"}), false),
+                )
+                .await
+                .map_err(|_| failed())??;
+                if stopped["data"]["running"] != false {
+                    return Err(failed());
+                }
+            }
+        } else {
+            let dir = publisher_dir().map_err(|_| failed())?;
+            if self.running.is_some() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    ipc::request(&dir, &json!({"op": "quit"})),
+                )
+                .await;
+            }
+            // The quit reply precedes teardown. If status was unavailable,
+            // never terminate an unknown publisher; insist on the lock instead.
+            self.publisher_lock =
+                tokio::time::timeout(Duration::from_secs(4), lock_publisher(&dir))
+                    .await
+                    .map_err(|_| failed())?
+                    .map_err(|_| failed())?;
+        }
+        Ok(())
     }
 }
 
@@ -242,28 +367,23 @@ async fn lock_publisher(dir: &std::path::Path) -> std::io::Result<Option<std::fs
 }
 
 pub async fn prepare_update() -> Result<UpdateLease, String> {
+    let replaced = REPLACED.write().await;
+    if *replaced {
+        return Err("update_rollback_failed".into());
+    }
+    let status = tokio::time::timeout(
+        Duration::from_secs(2),
+        dispatch(json!({"op": "status", "ui": false}), false),
+    )
+    .await
+    .map_err(|_| "update_failed".to_owned())?;
     let mut lease = UpdateLease {
-        replaced: REPLACED.write().await,
-        _publisher_lock: None,
+        replaced,
+        publisher_lock: None,
+        running: status.ok().and_then(|s| s["data"]["running"].as_bool()),
     };
-    if can_route() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            request(serde_json::json!({"op": "stop"}), false),
-        )
-        .await;
-    } else if let Ok(dir) = publisher_dir() {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(800),
-            ipc::request(&dir, &serde_json::json!({"op": "quit"})),
-        )
-        .await;
-        // The quit reply precedes teardown. Exclude menu starts across the
-        // swap as well as GUI starts, or leave the original bundle intact.
-        lease._publisher_lock = tokio::time::timeout(Duration::from_secs(4), lock_publisher(&dir))
-            .await
-            .map_err(|_| "update_failed")?
-            .map_err(|_| "update_failed")?;
+    if let Err(error) = lease.pause().await {
+        return Err(lease.failed(error).await);
     }
     Ok(lease)
 }
@@ -365,6 +485,38 @@ pub fn menu_bar_setting(enabled: Option<bool>) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn update_restores_intent_without_starting_a_stopped_session_or_redialing() {
+        let stopped = resume_update(false, async |op, launch| {
+            assert_eq!(op["op"], "attach");
+            assert!(!launch);
+            Ok(json!({"data":{"running":false,"auto_connect":true}}))
+        })
+        .await;
+        assert_eq!(stopped["data"]["running"], false);
+        let calls = std::cell::Cell::new(0);
+        let retrying = resume_update(true, async |op, launch| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                assert_eq!(op["op"], "start");
+                assert!(launch);
+                return Err("not_connected".into());
+            }
+            assert_eq!(op["op"], "status");
+            assert!(!launch);
+            Ok(json!({"data":{"running":true,"online":false,"auto_connect":false}}))
+        })
+        .await;
+        assert_eq!(retrying["data"]["running"], true);
+        assert_eq!(calls.get(), 2);
+        let revoked = resume_update(true, async |op, _| {
+            assert_eq!(op["op"], "start");
+            Ok(json!({"error":"device_revoked"}))
+        })
+        .await;
+        assert_eq!(revoked["error"], "device_revoked");
+    }
 
     #[tokio::test]
     async fn update_drains_launches_and_only_rollback_reopens_them() {

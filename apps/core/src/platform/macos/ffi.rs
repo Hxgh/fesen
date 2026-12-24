@@ -22,6 +22,19 @@ pub fn publisher_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("home directory unavailable"))
 }
 
+// The updater spans two host processes and the publisher is stopped during
+// the swap. Use the existing bounded event log, without starting a core.
+pub fn publisher_update_event(message: &str, failed: bool) {
+    if let Ok(dir) = publisher_dir() {
+        let log = crate::local::Log::new(&dir);
+        if failed {
+            log.record("WARN", "update", message);
+        } else {
+            log.transition("update", message.to_owned());
+        }
+    }
+}
+
 struct Publisher {
     active: bool,
     running: Option<(tokio::runtime::Handle, Arc<Core>)>,

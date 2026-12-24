@@ -3,10 +3,18 @@ use tauri::AppHandle;
 
 #[cfg(target_os = "macos")]
 use super::updates_dir;
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::{
+    io::{self, Read, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    path::PathBuf,
+    time::Duration,
+};
 
 #[cfg(windows)]
 pub(super) async fn platform_install<R: tauri::Runtime>(
@@ -75,6 +83,7 @@ pub(super) async fn platform_install<R: tauri::Runtime>(
     app: &AppHandle<R>,
     package_path: &Path,
 ) -> Result<bool, String> {
+    crate::macos::ensure_update_allowed().await?;
     let exe = std::env::current_exe().map_err(|_| "update_failed".to_owned())?;
     let app_bundle = exe
         .ancestors()
@@ -109,26 +118,80 @@ pub(super) async fn platform_install<R: tauri::Runtime>(
         }
     };
 
-    let target = app_bundle.clone();
-    let swap_res = tokio::task::spawn_blocking(move || swap_macos_bundle(&stage, &target))
-        .await
-        .map_err(|_| "update_failed".to_owned())?;
-    swap_res?;
+    let running = lease.running();
+    let swap = tokio::task::spawn_blocking(move || {
+        swap_macos_bundle(&stage, &app_bundle, |bundle| {
+            launch_replacement(bundle, running)
+        })
+    })
+    .await
+    .unwrap_or_else(|_| Err("update_failed".to_owned()));
+    let ready = match swap {
+        Ok(ready) => ready,
+        Err(error) => return Err(lease.failed(error).await),
+    };
     lease.finish();
-
-    use std::os::unix::process::CommandExt;
-    let pid = std::process::id().to_string();
-    let _ = crate::macos::session_command(Path::new("/bin/sh"))
-        .process_group(0)
-        .args([
-            "-c",
-            "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 80 ]; do i=$((i+1)); sleep 0.05; done; sleep 0.1; exec /usr/bin/open -n \"$2\"",
-            "_",
-            &pid,
-            &bundle_str,
-        ])
-        .spawn();
+    tauri_plugin_single_instance::destroy(app);
+    drop(ready); // EOF lets the replacement claim the singleton and start its menu.
     Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+const HANDOFF: &str = "--update-handoff";
+
+// No paths, scripts, marker files or listening ports. Only the verified child
+// inherits this channel. Wait for dyld and the Rust entry point before commit.
+#[cfg(target_os = "macos")]
+fn launch_replacement(bundle: &Path, running: bool) -> io::Result<UnixStream> {
+    let (mut parent, child) = UnixStream::pair()?;
+    parent.set_read_timeout(Some(Duration::from_secs(8)))?;
+    let mut process = crate::macos::session_command(&bundle.join("Contents/MacOS/fesen"))
+        .process_group(0)
+        .arg(HANDOFF)
+        .stdin(OwnedFd::from(child))
+        .spawn()?;
+    if let Err(err) = confirm_launch(&mut parent, running) {
+        let _ = process.kill();
+        let _ = process.wait();
+        return Err(err);
+    }
+    Ok(parent)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn confirm_launch(channel: &mut UnixStream, running: bool) -> io::Result<()> {
+    let mut ready = [0; 5];
+    channel.read_exact(&mut ready)?;
+    if ready != *b"ready" {
+        return Err(io::Error::other("invalid update handoff"));
+    }
+    channel.write_all(&[u8::from(running)])
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn await_commit(mut channel: UnixStream) -> io::Result<bool> {
+    // Only the parent times out the launch. A child waiting on the inherited
+    // socket is released by EOF even if the parent dies during cleanup.
+    channel.peer_addr()?;
+    channel.write_all(b"ready")?;
+    let mut intent = [0];
+    channel.read_exact(&mut intent)?;
+    if intent[0] > 1 || channel.read(&mut [0])? != 0 {
+        return Err(io::Error::other("invalid update handoff"));
+    }
+    Ok(intent[0] == 1)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn update_handoff() -> io::Result<Option<bool>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_none_or(|arg| arg != HANDOFF) {
+        return Ok(None);
+    }
+    if args.next().is_some() {
+        return Err(io::Error::other("invalid update arguments"));
+    }
+    await_commit(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?)).map(Some)
 }
 
 #[cfg(target_os = "macos")]
@@ -267,15 +330,20 @@ fn verify_macos_app_bundle(app: &Path, expected_team: Option<&str>) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn swap_macos_bundle(stage_dir: &Path, target_app: &Path) -> Result<(), String> {
+pub(super) fn swap_macos_bundle<T>(
+    stage_dir: &Path,
+    target_app: &Path,
+    launch: impl FnOnce(&Path) -> io::Result<T>,
+) -> Result<T, String> {
     let _guard = TempDirGuard(stage_dir.to_path_buf());
     let new_app = stage_dir.join("extracted/Fesen.app");
     let parent = target_app
         .parent()
         .ok_or_else(|| "update_permission".to_owned())?;
     let pid = std::process::id();
-    let incoming = parent.join(format!(".Fesen.app.new.{pid}"));
     let backup = parent.join(format!(".Fesen.app.bak.{pid}"));
+    std::fs::create_dir(&backup).map_err(|_| "update_permission".to_owned())?;
+    let incoming = backup.join("Fesen.app");
 
     if std::fs::rename(&new_app, &incoming).is_err() {
         let ditto = std::process::Command::new("/usr/bin/ditto")
@@ -283,32 +351,49 @@ pub(super) fn swap_macos_bundle(stage_dir: &Path, target_app: &Path) -> Result<(
             .arg(&incoming)
             .status();
         if !ditto.is_ok_and(|s| s.success()) {
-            let _ = std::fs::remove_dir_all(&incoming);
+            let _ = std::fs::remove_dir_all(&backup);
             return Err("update_permission".to_owned());
         }
     }
 
-    if let Err(err) = std::fs::rename(target_app, &backup) {
-        let _ = std::fs::remove_dir_all(&incoming);
+    if let Err(err) = exchange_apps(target_app, &incoming) {
+        let _ = std::fs::remove_dir_all(&backup);
         return Err(if err.kind() == std::io::ErrorKind::PermissionDenied {
             "update_permission".to_owned()
         } else {
             "update_failed".to_owned()
         });
     }
-    if let Err(err) = std::fs::rename(&incoming, target_app) {
-        let rollback = std::fs::rename(&backup, target_app);
-        let _ = std::fs::remove_dir_all(&incoming);
-        if let Err(rb_err) = rollback {
-            eprintln!(
-                "fesen update swap failed ({err}); rollback failed ({rb_err}); backup preserved at {}",
-                backup.display()
-            );
-        }
-        return Err("update_failed".to_owned());
+    let result = launch(target_app);
+    if result.is_err()
+        && let Err(err) = exchange_apps(target_app, &incoming)
+    {
+        eprintln!(
+            "fesen update rollback failed ({err}); backup preserved at {}",
+            backup.display()
+        );
+        return Err("update_rollback_failed".to_owned());
     }
     let _ = std::fs::remove_dir_all(&backup);
-    Ok(())
+    result.map_err(|_| "update_failed".to_owned())
+}
+
+// Darwin exchanges both directory entries atomically. The installed path is
+// never absent, and a failed rollback cannot overwrite the known-good backup.
+#[cfg(target_os = "macos")]
+fn exchange_apps(installed: &Path, staged: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char};
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+    }
+    const RENAME_SWAP: u32 = 0x00000002;
+    let a = CString::new(installed.as_os_str().as_encoded_bytes())?;
+    let b = CString::new(staged.as_os_str().as_encoded_bytes())?;
+    if unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(target_os = "android")]

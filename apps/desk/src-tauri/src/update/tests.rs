@@ -389,12 +389,106 @@ fn macos_bundle_swap_and_rollback_preserve_target_atomically() {
     std::fs::create_dir_all(extracted_app.join("Contents/MacOS")).unwrap();
     std::fs::write(extracted_app.join("Contents/version.txt"), b"0.1.6").unwrap();
 
-    swap_macos_bundle(&stage, &target_app).unwrap();
+    let result = swap_macos_bundle(&stage, &target_app, |target| {
+        assert_eq!(
+            std::fs::read(target.join("Contents/version.txt"))?,
+            b"0.1.6"
+        );
+        Err::<(), _>(std::io::Error::other("replacement failed to launch"))
+    });
+    assert_eq!(result.unwrap_err(), "update_failed");
+    assert_eq!(
+        std::fs::read(target_app.join("Contents/version.txt")).unwrap(),
+        b"0.1.5"
+    );
+    assert!(!stage.exists());
+    assert_eq!(std::fs::read_dir(&apps).unwrap().count(), 1);
+
+    std::fs::create_dir_all(extracted_app.join("Contents/MacOS")).unwrap();
+    std::fs::write(extracted_app.join("Contents/version.txt"), b"0.1.6").unwrap();
+    swap_macos_bundle(&stage, &target_app, |_| Ok(())).unwrap();
     assert_eq!(
         std::fs::read(target_app.join("Contents/version.txt")).unwrap(),
         b"0.1.6"
     );
     assert!(!stage.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_failed_rollback_preserves_the_original_bundle() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("Fesen.app");
+    let stage = root.path().join("stage");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("original"), b"old").unwrap();
+    std::fs::create_dir_all(stage.join("extracted/Fesen.app")).unwrap();
+    let result = swap_macos_bundle(&stage, &target, |installed| {
+        std::fs::remove_dir(installed)?;
+        Err::<(), _>(std::io::Error::other("replacement disappeared"))
+    });
+    assert_eq!(result.unwrap_err(), "update_rollback_failed");
+    let backup = root.path().join(format!(
+        ".Fesen.app.bak.{}/Fesen.app/original",
+        std::process::id()
+    ));
+    assert_eq!(std::fs::read(backup).unwrap(), b"old");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_handoff_requires_a_ready_child_and_preserves_both_user_choices() {
+    use super::install::{await_commit, confirm_launch};
+    use std::os::unix::net::UnixStream;
+    for running in [true, false] {
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || await_commit(child));
+        confirm_launch(&mut parent, running).unwrap();
+        assert!(!worker.is_finished());
+        drop(parent);
+        assert_eq!(worker.join().unwrap().unwrap(), running);
+    }
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    drop(child);
+    assert!(confirm_launch(&mut parent, true).is_err());
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    parent.write_all(&[2]).unwrap();
+    assert!(await_commit(child).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_handoff_uses_only_the_inherited_socket() {
+    use super::install::{await_commit, confirm_launch};
+    use std::os::{
+        fd::{AsFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    };
+    // Re-enter this test binary only, never an installed app or the real menu.
+    const CHILD: &str = "FESEN_TEST_HANDOFF_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+        assert!(await_commit(UnixStream::from(fd)).unwrap());
+        return;
+    }
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+        .unwrap();
+    let mut process = crate::macos::session_command(&std::env::current_exe().unwrap())
+        .process_group(0)
+        .env(CHILD, "1")
+        .args([
+            "--exact",
+            "update::tests::macos_handoff_uses_only_the_inherited_socket",
+        ])
+        .stdin(OwnedFd::from(child))
+        .spawn()
+        .unwrap();
+    let ready = confirm_launch(&mut parent, true);
+    drop(parent);
+    assert!(process.wait().unwrap().success());
+    ready.unwrap();
 }
 
 #[tokio::test]

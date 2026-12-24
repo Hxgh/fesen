@@ -346,6 +346,10 @@ pub fn run() {
     if macos::native_publisher() {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let Ok(update_running) = update::update_handoff() else {
+        return;
+    };
     let app = tauri::Builder::default();
     #[cfg(any(windows, target_os = "macos"))]
     let app = app.plugin(tauri_plugin_single_instance::init(|app, _args, _| {
@@ -447,9 +451,20 @@ pub fn run() {
         open_release_url
     ]);
     let app = app.manage(Arc::new(update::ManagerState::new()));
+    // Install the receiver before Tauri creates the WebView. The update's
+    // actual running state wins over the user's cold-start preference.
+    #[cfg(target_os = "macos")]
+    let (handoff, pending) = update_running
+        .map(|running| {
+            let (attached, pending) = tokio::sync::oneshot::channel();
+            (Some((running, attached)), Some(pending))
+        })
+        .unwrap_or_default();
+    #[cfg(windows)]
+    let pending = None;
     #[cfg(any(windows, target_os = "macos"))]
-    let app = app.manage(AutostartAttach(std::sync::Mutex::new(None)));
-    let app = app.setup(|app| {
+    let app = app.manage(AutostartAttach(std::sync::Mutex::new(pending)));
+    let app = app.setup(move |app| {
         let cleanup_handle = app.handle().clone();
         tauri::async_runtime::spawn(async move {
             update::cleanup_stale_updates(cleanup_handle).await;
@@ -472,6 +487,11 @@ pub fn run() {
                     macos::tray();
                 } else {
                     macos::close_tray();
+                }
+                if let Some((running, attached)) = handoff {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = attached.send(macos::accept_update(running).await);
+                    });
                 }
             }
             let autostart_launch = std::env::args_os().any(|a| a == "--autostart");
@@ -634,6 +654,11 @@ pub fn run() {
                 }
             }
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                #[cfg(target_os = "macos")]
+                if macos::updating() {
+                    api.prevent_close();
+                    return;
+                }
                 if let Some(geometry) = window.try_state::<window::WindowGeometry>() {
                     geometry.save();
                 }
@@ -663,8 +688,18 @@ pub fn run() {
             _ => {}
         }
     });
-    app.run(tauri::generate_context!())
-        .expect("无法启动飞弦（Fesen）");
+    app.build(tauri::generate_context!())
+        .expect("无法启动飞弦（Fesen）")
+        .run(|_, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = _event
+                && macos::updating()
+            {
+                api.prevent_exit();
+            }
+        });
 }
 
 #[cfg(test)]
