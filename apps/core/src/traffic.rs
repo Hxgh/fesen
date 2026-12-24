@@ -126,6 +126,7 @@ pub struct TrafficTracker {
     enabled: AtomicBool,
     enabled_until_ms: AtomicU64,
     active_count: AtomicUsize,
+    established_count: AtomicUsize,
     total_tx: AtomicU64,
     total_rx: AtomicU64,
     control_tx: AtomicU64,
@@ -142,6 +143,7 @@ impl TrafficTracker {
             enabled: AtomicBool::new(false),
             enabled_until_ms: AtomicU64::new(0),
             active_count: AtomicUsize::new(0),
+            established_count: AtomicUsize::new(0),
             total_tx: AtomicU64::new(0),
             total_rx: AtomicU64::new(0),
             control_tx: AtomicU64::new(0),
@@ -168,6 +170,13 @@ impl TrafficTracker {
 
     pub fn active_count(&self) -> usize {
         self.active_count.load(Ordering::Acquire)
+    }
+
+    // Pending opens remain visible and cancellable, but are not evidence of
+    // a working path. Conversely, an idle established TCP stream is valuable
+    // even when no payload has arrived or traffic monitoring is disabled.
+    pub(crate) fn has_established(&self) -> bool {
+        self.established_count.load(Ordering::Acquire) != 0
     }
 
     #[inline]
@@ -242,6 +251,7 @@ impl TrafficTracker {
             tx,
             rx,
             reported: false,
+            established: false,
         }
     }
 
@@ -417,10 +427,15 @@ pub struct FlowGuard {
     tx: Arc<AtomicU64>,
     rx: Arc<AtomicU64>,
     reported: bool,
+    established: bool,
 }
 
 impl FlowGuard {
-    pub fn wrap<T: AsyncRead + AsyncWrite + Unpin>(&self, inner: T) -> TrafficStream<T> {
+    pub fn wrap<T: AsyncRead + AsyncWrite + Unpin>(&mut self, inner: T) -> TrafficStream<T> {
+        if !self.established {
+            self.tracker.established_count.fetch_add(1, Ordering::AcqRel);
+            self.established = true;
+        }
         TrafficStream {
             inner,
             tx: self.tx.clone(),
@@ -464,6 +479,14 @@ impl FlowGuard {
         self.reported = true;
         let removed = self.tracker.flows.lock().unwrap().remove(&self.id);
         let Some(entry) = removed else { return };
+        // with_peer already recorded the stage and retry summary. Keep full
+        // per-attempt accounting only in verbose mode for failed opens.
+        if !self.established
+            && matches!(entry.kind, FlowKind::OutboundTun | FlowKind::OutboundForward)
+            && !self.tracker.log.is_verbose()
+        {
+            return;
+        }
         let tx = entry.tx.load(Ordering::Relaxed);
         let rx = entry.rx.load(Ordering::Relaxed);
         let dur_ms = entry.started.elapsed().as_millis();
@@ -531,6 +554,9 @@ impl FlowGuard {
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
+        if self.established {
+            self.tracker.established_count.fetch_sub(1, Ordering::AcqRel);
+        }
         self.tracker.active_count.fetch_sub(1, Ordering::AcqRel);
         if !self.reported {
             self.finish_ok();
@@ -627,7 +653,7 @@ mod tests {
 
         // Connection opened BEFORE enabling traffic monitoring does not resolve metadata or count bytes while closed.
         let cancel = CancellationToken::new();
-        let guard = tracker.register(FlowSpec {
+        let mut guard = tracker.register(FlowSpec {
             kind: FlowKind::InboundLocal,
             service: "svc1".into(),
             peer_id: "Mac".into(),
@@ -638,9 +664,11 @@ mod tests {
         });
         assert_eq!(resolve_calls.load(Ordering::Relaxed), 0);
         assert_eq!(tracker.active_count(), 1);
+        assert!(!tracker.has_established());
 
         let (mut client, server) = tokio::io::duplex(2048);
         let mut stream = guard.wrap(server);
+        assert!(tracker.has_established());
         client.write_all(b"pre").await.unwrap();
         let mut pbuf = [0u8; 3];
         stream.read_exact(&mut pbuf).await.unwrap();
@@ -673,6 +701,7 @@ mod tests {
 
         drop(stream);
         drop(guard);
+        assert!(!tracker.has_established());
         assert_eq!(tracker.active_count(), 0);
         let entries = log.tail(10);
         assert_eq!(entries.len(), 1);

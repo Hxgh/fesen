@@ -73,6 +73,10 @@ impl Core {
         let log = Arc::new(Log::new(&dir));
         log.prune();
         let traffic = Arc::new(TrafficTracker::new(log.clone()));
+        // A GUI can outlive its core. Do not reuse either its conditional poll
+        // tag or its cached probe generation. Leave room for the two tag bits
+        // and subsequent increments inside JavaScript's exact integer range.
+        let generation = (rand::random::<u64>() >> 16) + 1;
         let core = Arc::new(Self {
             dir,
             device_info,
@@ -81,6 +85,7 @@ impl Core {
             state: Mutex::new(State {
                 local,
                 network,
+                network_generation: generation,
                 link: None,
                 view: vec![],
                 peer_names: HashMap::new(),
@@ -107,7 +112,7 @@ impl Core {
             reconnect: Notify::new(),
             routes: RwLock::new(Routes::default()),
             changes: watch::channel(0).0,
-            status_seq: AtomicU64::new(1),
+            status_seq: AtomicU64::new(generation),
             quit: CancellationToken::new(),
             applied_shutdown: CancellationToken::new(),
             forwards_shutdown: CancellationToken::new(),
@@ -269,6 +274,7 @@ impl Core {
         };
         Status {
             version,
+            network_generation: state.network_generation,
             server: state.local.server.clone(),
             member: state.local.session.as_ref().map(|s| s.member.clone()),
             device_id: state.link.as_ref().map(|l| l.id.clone()),
@@ -489,6 +495,7 @@ impl Core {
                 state.error = None;
             }
             state.link = Some(session.link.clone());
+            state.network_generation += 1;
             reconnecting
         };
         let event = if reconnecting { "reconnected" } else { "connected" };
@@ -527,6 +534,14 @@ impl Core {
 
     fn is_link(state: &State, link: &Arc<Link>) -> bool {
         state.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, link))
+    }
+
+    pub(crate) fn paths_changed(&self, link: &Arc<Link>) {
+        let mut state = self.state.lock().unwrap();
+        if Self::is_link(&state, link) {
+            state.network_generation += 1;
+            self.bump_status();
+        }
     }
 
     pub(super) fn peer_label(&self, peer_id: &str) -> String {
@@ -672,12 +687,14 @@ impl Core {
                     self.reconnect.notify_one();
                 }
                 state.network = network;
-                drop(state);
                 if topology_changed {
+                    state.network_generation += 1;
+                    drop(state);
                     self.changed();
                 }
                 return false;
             }
+            state.network_generation += 1;
             self.network_epoch.send_replace(());
             let previous = std::mem::replace(&mut state.network, network);
             let was_sharing = !state.sharing.is_empty();

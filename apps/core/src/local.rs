@@ -1,11 +1,12 @@
 use crate::{platform::{LanKey, Network}, routing::Label};
-use fesen_proto::{CERT_NAME, Code, LocalMapping, Publication};
+use fesen_proto::{CERT_NAME, Code, LocalMapping, Open, Publication};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{self, Write},
+    net::SocketAddrV4,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -467,6 +468,26 @@ pub struct Log {
     lock: Mutex<()>,
     verbose: AtomicBool,
     failure: Mutex<Option<ConnectFailure>>,
+    opens: Mutex<OpenHistory>,
+}
+
+#[derive(Debug, Default)]
+struct OpenHistory {
+    generation: u64,
+    opened: bool,
+    failures: VecDeque<OpenFailure>,
+}
+
+#[derive(Debug)]
+struct OpenFailure {
+    generation: u64,
+    direction: &'static str,
+    peer: String,
+    service: String,
+    target: SocketAddrV4,
+    failure: (&'static str, Code),
+    last_write: Instant,
+    suppressed: u32,
 }
 
 #[derive(Debug)]
@@ -518,6 +539,7 @@ impl Log {
             lock: Mutex::new(()),
             verbose: AtomicBool::new(false),
             failure: Mutex::new(None),
+            opens: Mutex::new(OpenHistory::default()),
         }
     }
 
@@ -533,6 +555,75 @@ impl Log {
         if self.is_verbose() {
             self.record("INFO", scope, &build());
         }
+    }
+
+    // Log the first successful TCP open on a path, not every HTTP request.
+    // A different service's success must not hide an outstanding failure.
+    pub(crate) fn open_result(
+        &self,
+        generation: u64,
+        direction: &'static str,
+        peer: &str,
+        request: &Open,
+        elapsed: Duration,
+        failure: Option<(&'static str, Code)>,
+    ) {
+        let mut history = self.opens.lock().unwrap();
+        if generation < history.generation {
+            return;
+        }
+        if generation != history.generation {
+            history.generation = generation;
+            history.opened = false;
+        }
+        let prior = history.failures.iter().position(|f| {
+            f.target == request.target && f.peer == peer && f.service == request.service
+        });
+        if let Some(prev) = prior.map(|i| &mut history.failures[i])
+            && let Some(reason) = failure
+            && prev.generation == generation
+            && prev.direction == direction
+            && prev.failure == reason
+            && prev.last_write.elapsed() < Duration::from_secs(60)
+            && !self.is_verbose()
+        {
+            prev.suppressed = prev.suppressed.saturating_add(1);
+            return;
+        }
+        let previous = prior.and_then(|i| history.failures.remove(i));
+        let (level, outcome) = if let Some((stage, error)) = failure {
+            if history.failures.len() >= 32 {
+                history.failures.pop_front();
+            }
+            history.failures.push_back(OpenFailure {
+                generation,
+                direction,
+                peer: peer.into(),
+                service: request.service.clone(),
+                target: request.target,
+                failure: (stage, error),
+                last_write: Instant::now(),
+                suppressed: 0,
+            });
+            ("WARN", format!("stage={stage} res={error:?}"))
+        } else {
+            if history.opened && previous.is_none() {
+                return;
+            }
+            history.opened = true;
+            let event = if previous.is_some() { "restored" } else { "opened" };
+            ("INFO", format!("stage=tcp res={event}"))
+        };
+        let mut message = format!(
+            "dir={direction} peer={peer:.8} target={} ms={} {outcome}",
+            request.target, elapsed.as_millis(),
+        );
+        if let Some(previous) = previous
+            && previous.suppressed > 0
+        {
+            message.push_str(&format!(" previous_retries={}", previous.suppressed));
+        }
+        self.write_record(level, "flow", &message);
     }
 
     // Coalesce only consecutive retries of the same control handshake stage.
@@ -723,6 +814,7 @@ impl Log {
 
     pub fn clear(&self) -> io::Result<()> {
         self.failure.lock().unwrap().take();
+        *self.opens.lock().unwrap() = OpenHistory::default();
         let _lock = self.lock.lock().unwrap();
         if self.path.exists() {
             save(&self.path, b"")?;
@@ -874,6 +966,43 @@ mod tests {
         log.clear().unwrap();
         log.set_verbose(false);
         log.connect_failed("tcp");
+        assert_eq!(log.tail(10).len(), 1);
+    }
+
+    #[test]
+    fn flow_milestones_only_coalesce_matching_failures_and_recover_the_right_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::new(dir.path());
+        let report = |generation, port, failure| {
+            let request = Open {
+                service: "svc".into(),
+                target: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 8), port),
+            };
+            log.open_result(generation, "out_tun", "reader", &request, Duration::from_millis(45), failure);
+        };
+        let failed = Some(("handshake", Code::DirectFailed));
+        for _ in 0..4 {
+            report(1, 80, failed);
+        }
+        report(1, 443, None);
+        report(1, 443, None);
+        report(1, 80, Some(("candidates", Code::DirectFailed)));
+        report(1, 80, failed);
+        log.opens.lock().unwrap().failures[0].last_write -= Duration::from_secs(60);
+        report(1, 80, failed);
+        report(1, 80, failed);
+        report(2, 80, None);
+        report(1, 80, failed); // A cancelled attempt from the old path.
+        report(2, 80, None);
+        let entries = log.tail(20);
+        assert_eq!(entries.len(), 6);
+        assert!(entries[0].message.contains("target=192.0.2.8:80 ms=45 stage=handshake res=DirectFailed"));
+        assert!(entries[1].message.contains("stage=tcp res=opened"));
+        assert!(entries[2].message.contains("stage=candidates res=DirectFailed previous_retries=3"));
+        assert!(entries[5].message.contains("res=restored previous_retries=1"));
+        report(3, 80, failed);
+        log.clear().unwrap();
+        report(3, 80, failed);
         assert_eq!(log.tail(10).len(), 1);
     }
 

@@ -278,7 +278,7 @@ impl Core {
                         flow.close_stopped(|id| core.peer_label(id));
                         Ok(())
                     }
-                    res = core.with_peer(&owner, Open { service, target }, async |tx, rx, _| {
+                    res = core.with_peer(FlowKind::OutboundForward.tag(), &owner, Open { service, target }, async |tx, rx, _| {
                         let mut remote = flow.wrap(tokio::io::join(rx, tx));
                         let _ = copy_bidirectional_with_sizes(&mut client, &mut remote, COPY_BUF, COPY_BUF).await;
                         Ok(())

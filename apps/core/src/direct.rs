@@ -276,8 +276,17 @@ impl Path {
         self.address.is_ipv4() == address.is_ipv4()
     }
 
-    async fn observe(&self, server: SocketAddrV4) -> Option<SocketAddrV4> {
-        self.stun.as_ref()?.observe(&self.raw, server).await
+    async fn observe(&self, servers: &[SocketAddrV4]) -> Option<SocketAddrV4> {
+        let socket = self.stun.as_ref()?;
+        for &server in servers {
+            if !self.alive.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(address) = socket.observe(&self.raw, server).await {
+                return self.alive.load(Ordering::Acquire).then_some(address);
+            }
+        }
+        None
     }
 }
 
@@ -509,6 +518,7 @@ impl Direct {
         &self,
         platform: &dyn Platform,
         endpoint: &str,
+        partial: impl FnOnce(StunObservation),
     ) -> StunObservation {
         let Some((host, port)) = stun_endpoint(endpoint) else {
             return StunObservation::empty("invalid_endpoint");
@@ -541,31 +551,45 @@ impl Direct {
         if servers.is_empty() {
             return StunObservation::empty("dns_empty");
         }
-        let count = servers.len();
+        self.discover_servers(&servers, partial).await
+    }
+
+    async fn discover_servers(
+        &self,
+        servers: &[SocketAddrV4],
+        partial: impl FnOnce(StunObservation),
+    ) -> StunObservation {
         let secondary = self.alternate.borrow().clone();
-        for server in servers {
-            let alternate = async {
-                let path = &secondary.as_ref()?.path;
-                if !path.alive.load(Ordering::Acquire) {
-                    return None;
+        // Publish a usable mapping without making it wait for a degraded
+        // sibling. Each socket independently stops at its first valid reply.
+        let primary = self.primary.observe(servers);
+        let alternate = async { secondary.as_ref()?.path.observe(servers).await };
+        tokio::pin!(primary, alternate);
+        let (primary, alternate) = tokio::select! {
+            first = &mut primary => {
+                if first.is_some() && secondary.is_some() {
+                    partial(StunObservation { primary: first, alternate: None, issue: None });
                 }
-                let mapped = path.observe(server).await?;
-                path.alive.load(Ordering::Acquire).then_some(mapped)
-            };
-            let (primary, alternate) = tokio::join!(self.primary.observe(server), alternate);
-            let issue = match (primary, alternate) {
-                (None, None) => continue,
-                (None, Some(_)) => Some("primary_no_reply".to_owned()),
-                (Some(_), None) if secondary.is_some() => Some("alternate_no_reply".to_owned()),
-                _ => None,
-            };
-            return StunObservation {
-                primary,
-                alternate,
-                issue,
-            };
+                (first, alternate.await)
+            }
+            first = &mut alternate => {
+                if first.is_some() {
+                    partial(StunObservation { primary: None, alternate: first, issue: None });
+                }
+                (primary.await, first)
+            }
+        };
+        let issue = match (primary, alternate) {
+            (None, None) => Some(format!("no_reply count={}", servers.len())),
+            (None, Some(_)) => Some("primary_no_reply".to_owned()),
+            (Some(_), None) if secondary.is_some() => Some("alternate_no_reply".to_owned()),
+            _ => None,
+        };
+        StunObservation {
+            primary,
+            alternate,
+            issue,
         }
-        StunObservation::empty(format!("no_reply count={count}"))
     }
 
     pub fn probe(&self, data: &[u8], to: SocketAddrV4) {
@@ -608,13 +632,13 @@ impl Direct {
         self.connections.lock().unwrap().clear();
     }
 
-    pub fn renew(&self, peers: Vec<Peer>) {
+    pub fn renew(&self, peers: Vec<Peer>) -> Vec<String> {
         // A device can keep its certificate while replacing its underlay socket.
         // Never carry a cached QUIC path across that control-session boundary.
         let changed = self.membership.renew(peers);
         let mut connections = self.connections.lock().unwrap();
-        for id in changed {
-            if let Some(slot) = connections.remove(&id)
+        for id in &changed {
+            if let Some(slot) = connections.remove(id)
                 && let Ok(mut guard) = slot.try_lock()
                 && let Some((conn, _)) = guard.take()
             {
@@ -632,6 +656,7 @@ impl Direct {
             }
             false
         });
+        changed
     }
 
     pub async fn accept(&self) -> Option<quinn::Incoming> {
@@ -704,7 +729,7 @@ impl Direct {
         self: &Arc<Self>,
         peer: &str,
         mut candidates: F,
-    ) -> Result<(Connection, Allowed), Code>
+    ) -> Result<(Connection, Allowed), (&'static str, Code)>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Vec<SocketAddr>, Code>>,
@@ -720,7 +745,7 @@ impl Direct {
             }
         };
         let mut slot = slot.lock().await;
-        let allowed = self.membership.peer(peer).ok_or(Code::Offline)?;
+        let allowed = self.membership.peer(peer).ok_or(("directory", Code::Offline))?;
         if let Some((existing, generation)) = slot.as_ref()
             && *generation == allowed.generation
             && existing.close_reason().is_none()
@@ -731,8 +756,8 @@ impl Direct {
         slot.take();
         let conn = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => return Err(Code::NotConnected),
-            _ = allowed.cancel.cancelled() => return Err(Code::Unauthorized),
+            _ = self.cancel.cancelled() => return Err(("control", Code::NotConnected)),
+            _ = allowed.cancel.cancelled() => return Err(("directory", Code::Unauthorized)),
             result = async {
                 // A fresh exchange also reopens NAT pinholes when the advertised
                 // addresses did not change. Keep retries inside this peer's slot.
@@ -741,7 +766,7 @@ impl Direct {
                         if let Some(log) = self.punches.log.get() {
                             log.record_info("direct", || format!("stage=candidates peer={peer:.8} attempt={attempt} err={err:?}"));
                         }
-                    })?;
+                    }).map_err(|error| ("candidates", error))?;
                     match self.connect_candidates(&allowed.certificate, &addresses).await {
                         Ok(conn) => return Ok(conn),
                         Err(Code::DirectFailed) => {
@@ -749,10 +774,10 @@ impl Direct {
                                 log.record_info("direct", || format!("stage=handshake peer={peer:.8} generation={} attempt={attempt} candidates={}", allowed.generation, addresses.len()));
                             }
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(("handshake", err)),
                     }
                 }
-                Err(Code::DirectFailed)
+                Err(("handshake", Code::DirectFailed))
             } => result?,
         };
         *slot = Some((conn.clone(), allowed.generation));

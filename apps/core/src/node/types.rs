@@ -188,6 +188,8 @@ fn default_device_os() -> DeviceOs {
 pub struct Status {
     #[serde(default)]
     pub version: u64,
+    #[serde(default)]
+    pub network_generation: u64,
     pub server: String,
     pub member: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,6 +273,7 @@ pub(super) struct State {
     pub(super) local: Local,
     pub(super) link: Option<Arc<Link>>,
     pub(super) network: Network,
+    pub(super) network_generation: u64,
     pub(super) view: Vec<Offering>,
     pub(super) peer_names: HashMap<String, String>,
     pub(super) latest: HashSet<String>,

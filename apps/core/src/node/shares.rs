@@ -623,7 +623,13 @@ impl Core {
                 return;
             }
             let first_view = !link.direct.membership.is_fresh();
-            link.direct.renew(view.peers);
+            let replaced = link.direct.renew(view.peers);
+            // A peer may replace its socket without ever leaving the service
+            // directory. Results from the old session no longer describe it.
+            if !replaced.is_empty() && state.view.iter().any(|s| replaced.contains(&s.owner)) {
+                state.network_generation += 1;
+                self.bump_status();
+            }
             let services = view
                 .services
                 .into_iter()

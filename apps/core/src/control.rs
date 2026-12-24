@@ -416,6 +416,7 @@ struct StunCache {
     primary: Option<StunMapping>,
     alternate: Option<StunMapping>,
     last_query: Option<Instant>,
+    wake_reset: Option<Instant>,
     alternate_reset: Option<Instant>,
 }
 
@@ -436,7 +437,11 @@ impl StunCache {
         wall: SystemTime,
         result: &direct::StunObservation,
     ) -> bool {
-        if self.last_query.is_some_and(|last| started <= last) {
+        // The first usable path and the completed lookup share a timestamp.
+        // A wake must still reject both halves, even on a coarse clock.
+        if self.last_query.is_some_and(|last| started < last)
+            || self.wake_reset.is_some_and(|reset| started <= reset)
+        {
             return false;
         }
         self.last_query = Some(started);
@@ -465,7 +470,7 @@ impl StunCache {
         if wake {
             // Invalidate outstanding requests even if neither path has replied yet.
             *self = Self {
-                last_query: Some(now),
+                wake_reset: Some(now),
                 ..Self::default()
             };
             return;
@@ -728,7 +733,9 @@ impl Worker {
                     earliest = started + Duration::from_secs(1);
                     let result = tokio::select! {
                         _ = direct.cancel.cancelled() => break,
-                        result = direct.discover(&*platform, &stun) => result,
+                        result = direct.discover(&*platform, &stun, |partial| {
+                            let _ = observed.try_send((started, wall, partial));
+                        }) => result,
                     };
                     next = started
                         + if result.issue.is_some() {
@@ -770,9 +777,9 @@ impl Worker {
                         return Err(Code::NotConnected);
                     }
                     probe = health.probe_timeout() => {
-                        // A flow may have started since the last tick. Preserve its
-                        // existing lease window unless this was a wake probe.
-                        if health.defer_idle_probe(core.traffic.active_count() > 0) {
+                        // An open may have completed since the last tick. Never
+                        // defer just because clients are still retrying.
+                        if health.defer_idle_probe(core.traffic.has_established()) {
                             continue;
                         }
                         core.log.record(
@@ -904,7 +911,7 @@ impl Worker {
                         }
                     }
                     _ = registered.tick() => {
-                        let (refresh_candidates, send_ping) = match health.on_tick(Instant::now(), SystemTime::now(), core.traffic.active_count() > 0) {
+                        let (refresh_candidates, send_ping) = match health.on_tick(Instant::now(), SystemTime::now(), core.traffic.has_established()) {
                             TickDecision::Reconnect => {
                                 core.log.record(
                                     "WARN",
@@ -960,6 +967,9 @@ impl Worker {
                             } else {
                                 Vec::new()
                             };
+                            if refresh_candidates || secondary_changed || next_host != host || next_v6 != local_ipv6 {
+                                core.paths_changed(&link);
+                            }
                             if changed || next_host != host || next_v6 != local_ipv6 {
                                 host = next_host;
                                 local_ipv6 = next_v6;
@@ -1002,7 +1012,8 @@ mod tests {
             issue: None,
         };
 
-        cache.observe(t, w, &reply(a, b));
+        assert!(cache.observe(t, w, &reply(a, None)));
+        assert!(cache.observe(t, w, &reply(a, b)));
         cache.observe(t + HEARTBEAT, w + HEARTBEAT, &reply(None, c));
         assert_eq!(cache.addresses(), [a, c]);
         cache.observe(t + HEARTBEAT * 2, w + HEARTBEAT * 2, &reply(a, None));
@@ -1039,6 +1050,7 @@ mod tests {
         cache.refresh(t + HEARTBEAT * 4, w, true, false);
         cache.refresh(t + HEARTBEAT * 6, w, true, false);
         assert!(!cache.observe(t + HEARTBEAT * 5, w, &reply(a, b)));
+        assert!(!cache.observe(t + HEARTBEAT * 6, w, &reply(a, b)));
         assert_eq!(cache.addresses(), [None, None]);
         cache.observe(t + HEARTBEAT * 7, w, &reply(None, b));
         assert_eq!(cache.addresses(), [b, None]);
@@ -1099,7 +1111,41 @@ mod tests {
     }
 
     #[test]
-    fn active_flows_suppress_idle_probe_before_and_during_the_deadline() {
+    fn pending_retries_do_not_suppress_idle_probe_but_an_idle_open_does() {
+        use crate::traffic::{FlowKind, FlowSpec, TrafficTracker};
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(TrafficTracker::new(Arc::new(Log::new(dir.path()))));
+        let register = || tracker.register(FlowSpec {
+            kind: FlowKind::OutboundForward,
+            service: "svc".into(),
+            peer_id: "peer".into(),
+            src_port: None,
+            target: "192.0.2.10:80".parse().unwrap(),
+            local_port: None,
+            cancel: CancellationToken::new(),
+        });
+        let mut opening = register();
+        let t = Instant::now();
+        let w = SystemTime::UNIX_EPOCH;
+        let mut health = ControlHealth::new(t, w);
+        for i in 1..=3 {
+            let _retry = register();
+            let elapsed = HEARTBEAT * i;
+            health.on_tick(t + elapsed, w + elapsed, tracker.has_established());
+        }
+        assert_eq!(health.probe, Some((t + HEARTBEAT * 3 + CONTROL_PROBE_TIMEOUT, Probe::Idle)));
+        assert!(!health.defer_idle_probe(tracker.has_established()));
+        let (_client, server) = tokio::io::duplex(64);
+        let _stream = opening.wrap(server);
+        assert!(health.defer_idle_probe(tracker.has_established()));
+        assert_eq!(
+            health.on_tick(t + LEASE, w + LEASE, tracker.has_established()),
+            TickDecision::Reconnect
+        );
+    }
+
+    #[test]
+    fn established_flows_suppress_idle_probe_before_and_during_the_deadline() {
         let t = Instant::now();
         let w = SystemTime::UNIX_EPOCH;
         let mut health = ControlHealth::new(t, w);

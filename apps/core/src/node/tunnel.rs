@@ -218,7 +218,7 @@ impl Core {
                         flow.close_stopped(|id| self.peer_label(id));
                         Ok(())
                     }
-                    res = self.with_peer(&owner, Open { service: service.clone(), target }, async |tx, rx, _| {
+                    res = self.with_peer(FlowKind::OutboundTun.tag(), &owner, Open { service, target }, async |tx, rx, _| {
                         let mut remote = flow.wrap(tokio::io::join(rx, tx));
                         let _ =
                             copy_bidirectional_with_sizes(&mut app, &mut remote, COPY_BUF, COPY_BUF)
@@ -346,7 +346,7 @@ impl Core {
         };
         timeout(
             Duration::from_secs(24),
-            self.with_peer(&owner, request, async |mut tx, mut rx, open_rtt_ms| {
+            self.with_peer("probe", &owner, request, async |mut tx, mut rx, open_rtt_ms| {
                 let outcome = match kind {
                     ServiceKind::Http => {
                         let code = probe::http(tokio::io::join(rx, tx), access).await?;
@@ -411,29 +411,38 @@ impl Core {
 
     pub(super) async fn with_peer<R>(
         &self,
+        direction: &'static str,
         owner: &str,
         request: Open,
         on_open: impl AsyncFnOnce(quinn::SendStream, quinn::RecvStream, u32) -> Result<R, Code>,
     ) -> Result<R, Code> {
-        let link = {
+        let begin = Instant::now();
+        let (generation, link) = {
             let state = self.state.lock().unwrap();
-            if !state.latest.contains(&request.service) {
-                return Err(Code::Offline);
-            }
-            state.link.clone().ok_or(Code::Offline)?
+            let link = state.link.as_ref().filter(|_| state.latest.contains(&request.service));
+            (state.network_generation, link.cloned())
         };
-        let _slot = link.direct.slots.try_acquire().map_err(|_| Code::Busy)?;
+        let result = |failure| {
+            self.log.open_result(generation, direction, owner, &request, begin.elapsed(), failure);
+        };
+        let failed = |failure: (&'static str, Code)| {
+            result(Some(failure));
+            failure.1
+        };
+        let link = link.ok_or_else(|| failed(("directory", Code::Offline)))?;
+        let _slot = link.direct.slots.try_acquire().map_err(|_| failed(("slot", Code::Busy)))?;
         let mut retried = false;
         let (peer, tx, rx, open_rtt_ms) = loop {
             let (conn, peer) = link
                 .direct
                 .connect(owner, || link.candidates(owner))
-                .await?;
+                .await
+                .map_err(failed)?;
             let started = Instant::now();
             let opened = tokio::select! {
                 biased;
-                _ = peer.cancel.cancelled() => return Err(Code::Offline),
-                _ = link.direct.cancel.cancelled() => return Err(Code::NotConnected),
+                _ = peer.cancel.cancelled() => return Err(failed(("directory", Code::Offline))),
+                _ = link.direct.cancel.cancelled() => return Err(failed(("control", Code::NotConnected))),
                 result = direct::open(&conn, &request) => result,
             };
             match opened {
@@ -450,17 +459,18 @@ impl Core {
                         format!("stage={stage} peer={owner:.8} generation={} retried={retried} err={error:?}", peer.generation)
                     });
                     if error != Code::DirectFailed {
-                        return Err(error);
+                        return Err(failed((stage, error)));
                     }
                     // Only evict the failed path. Do not interrupt other live streams.
                     link.direct.drop_connection(owner, &conn);
                     if retried {
-                        return Err(error);
+                        return Err(failed((stage, error)));
                     }
                     retried = true;
                 }
             }
         };
+        result(None);
         self.clear_flow_error();
         tokio::select! {
             biased;

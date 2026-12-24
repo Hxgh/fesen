@@ -60,13 +60,64 @@ async fn stun_reply_from_only_the_second_socket_is_not_assigned_to_the_primary()
         }
     };
     let (result, ()) = timeout(Duration::from_secs(5), async {
-        tokio::join!(direct.discover(&DualPath, &endpoint), answer)
+        tokio::join!(direct.discover(&DualPath, &endpoint, |_| {}), answer)
     })
     .await
     .unwrap();
     assert_eq!(result.primary, None);
     assert_eq!(result.alternate, Some("192.0.2.2:4096".parse().unwrap()));
     assert_eq!(result.issue.as_deref(), Some("primary_no_reply"));
+    direct.close();
+}
+
+#[tokio::test]
+async fn each_stun_path_retries_independently_and_publishes_the_first_success_early() {
+    let direct = Direct::new(
+        Identity::new().unwrap(),
+        &DualPath,
+        CancellationToken::new(),
+        true,
+    )
+    .unwrap();
+    let first = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let second = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let servers = [&first, &second].map(|s| {
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port())
+    });
+    let primary = Some("192.0.2.1:4096".parse().unwrap());
+    let alternate = Some("192.0.2.2:4096".parse().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let discovery = direct.discover_servers(&servers, |partial| {
+        assert!(tx.send(partial).is_ok());
+    });
+    let answer = async {
+        let mut packet = [0; 32];
+        loop {
+            let (_, peer) = first.recv_from(&mut packet).await.unwrap();
+            if peer.port() == direct.local_port() {
+                packet[0] = 1;
+                packet[3] = 12;
+                packet[20..].copy_from_slice(&[0, 1, 0, 8, 0, 1, 0x10, 0, 192, 0, 2, 1]);
+                first.send_to(&packet, peer).await.unwrap();
+                break;
+            }
+        }
+        let partial = rx.await.unwrap();
+        assert_eq!((partial.primary, partial.alternate), (primary, None));
+        let (_, peer) = second.recv_from(&mut packet).await.unwrap();
+        assert_ne!(peer.port(), direct.local_port());
+        packet[0] = 1;
+        packet[3] = 12;
+        packet[31] = 2;
+        second.send_to(&packet, peer).await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(discovery, answer)
+    })
+    .await
+    .unwrap();
+    assert_eq!((result.primary, result.alternate), (primary, alternate));
+    assert_eq!(result.issue, None);
     direct.close();
 }
 

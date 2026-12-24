@@ -137,6 +137,14 @@ async fn peer_leaving_the_directory_is_not_a_global_connection_failure() {
     };
     core.update_view(&link, view.clone());
     assert_eq!(core.status().services.len(), 1);
+    let before = core.status();
+    core.update_view(&link, view.clone());
+    assert_eq!(core.status().network_generation, before.network_generation);
+    let mut changed = view.clone();
+    changed.peers[0].generation += 1;
+    core.update_view(&link, changed);
+    let after = core.poll_status(true, before.version).unwrap().unwrap();
+    assert_ne!(after.network_generation, before.network_generation);
     core.update_view(&link, View::default());
     assert!(core.status().services.is_empty());
     assert_eq!(core.status().error, None);
@@ -767,6 +775,8 @@ async fn conditional_status_poll_skips_unchanged_and_tracks_mutations() {
     let initial: serde_json::Value = serde_json::from_slice(&initial_bytes).unwrap();
     let version = initial["data"]["version"].as_u64().unwrap();
     assert!(version > 0);
+    assert!(version < 1 << 53);
+    let generation = initial["data"]["network_generation"].as_u64().unwrap();
 
     // Matching version returns the static 18-byte unchanged sentinel.
     let poll_req = format!(r#"{{"op":"status","ui":true,"since":{version}}}"#);
@@ -780,6 +790,7 @@ async fn conditional_status_poll_skips_unchanged_and_tracks_mutations() {
     assert_eq!(updated["data"]["error"], "offline");
     let next_version = updated["data"]["version"].as_u64().unwrap();
     assert_ne!(next_version, version);
+    assert_eq!(updated["data"]["network_generation"], generation);
 
     // Polling with the new version returns unchanged again.
     let next_req = format!(r#"{{"op":"status","ui":true,"since":{next_version}}}"#);
@@ -790,6 +801,13 @@ async fn conditional_status_poll_skips_unchanged_and_tracks_mutations() {
 
     core.stop();
     core.wait_stopped().await;
+
+    // The attached UI must not get an unchanged sentinel from a new process.
+    let restarted = Core::new(dir.path().to_path_buf(), Arc::new(LocalPlatform), false).unwrap();
+    let status = restarted.poll_status(true, version).unwrap().unwrap();
+    assert_ne!(status.network_generation, generation);
+    restarted.stop();
+    restarted.wait_stopped().await;
 }
 
 #[tokio::test]
@@ -864,6 +882,7 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
     }
 
     // Dynamic metric change alone updates stored metrics without pausing shares or dropping the link.
+    let initial_generation = core.status().network_generation;
     {
         let mut net = platform.0.lock().unwrap();
         net.routes[0].metric = 45;
@@ -873,8 +892,15 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
     assert!(!core.refresh_network().await);
     assert_eq!(core.network().routes[0].metric, 45);
     assert_eq!(core.status().active, vec![share_id]);
+    assert_eq!(core.status().network_generation, initial_generation);
     assert_eq!(core.status().error, None);
     assert!(!link.direct.cancel.is_cancelled());
+
+    // A secondary path can be replaced without a visible offline interval.
+    let version = core.status().version;
+    core.paths_changed(&link);
+    let after = core.poll_status(true, version).unwrap().unwrap();
+    assert_ne!(after.network_generation, initial_generation);
 
     // A genuine gateway marker change still clears active shares and reports NetworkChanged.
     {
@@ -884,6 +910,10 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(core.refresh_network().await);
     assert!(core.status().active.is_empty());
+    let current_generation = core.status().network_generation;
+    assert_ne!(current_generation, after.network_generation);
+    core.paths_changed(&link);
+    assert_eq!(core.status().network_generation, current_generation);
     assert_eq!(core.status().error, Some(Code::NetworkChanged));
     assert!(link.direct.cancel.is_cancelled());
 
