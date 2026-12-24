@@ -23,6 +23,17 @@ fn main() {
         for input in [host, launch, preference, physical, header] {
             println!("cargo:rerun-if-changed={input}");
         }
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+        let min_macos = std::env::var("MACOSX_DEPLOYMENT_TARGET").ok();
+        let min_major = min_macos
+            .as_deref()
+            .and_then(|v| v.split('.').next())
+            .and_then(|v| v.parse::<u32>().ok());
+        assert!(
+            min_major.is_some_and(|major| major >= 15),
+            "macOS builds require MACOSX_DEPLOYMENT_TARGET >= 15.0 to match Swift arm64-apple-macos15.0 (got {:?})",
+            min_macos
+        );
         let out =
             std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("fesen-host.o");
         assert_eq!(

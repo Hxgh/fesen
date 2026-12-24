@@ -114,6 +114,22 @@ codesign --verify --deep --strict "$app"
 signature=$(codesign --display --verbose=2 "$app" 2>&1)
 [[ "$signature" == *$'\nIdentifier=io.fesen.client\n'* ]] || { echo "签名标识与应用标识不一致" >&2; exit 1; }
 
+for bin in \
+  "$app/Contents/MacOS/fesen" \
+  "$menu_bundle/Contents/MacOS/fesen-menu" \
+  "$extension/MacOS/FesenTunnel"; do
+  libs="$(otool -L "$bin")"
+  if grep -q '@rpath/libswift' <<< "$libs"; then
+    echo "存在未解析的 @rpath/libswift 依赖: $bin" >&2
+    exit 1
+  fi
+  minos="$(otool -l "$bin" | awk '$1 == "minos" { print $2; exit }')"
+  if [[ ! "$minos" =~ ^[0-9]+(\.[0-9]+)*$ ]] || [[ "${minos%%.*}" -lt 15 ]]; then
+    echo "macOS 最低系统版本不匹配 ($minos < 15.0): $bin" >&2
+    exit 1
+  fi
+done
+
 out_bundle="$root/target/$profile/bundle/macos"
 mkdir -p "$out_bundle"
 rm -rf "$out_bundle/Fesen.app"

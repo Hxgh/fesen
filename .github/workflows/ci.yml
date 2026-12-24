@@ -74,13 +74,24 @@ jobs:
       - name: Check menu and background process isolation
         working-directory: apps/desk/native/macos
         run: |
-          swiftc -swift-version 5 -typecheck AppLaunch.swift Accessory.swift MenuBarPreference.swift Menu.swift
-          swiftc -swift-version 5 AppLaunch.swift MenuBarPreference.swift tests/AppLaunchTests.swift -o "$RUNNER_TEMP/launch-tests"
+          swiftc -target arm64-apple-macos15.0 -swift-version 5 -typecheck AppLaunch.swift Accessory.swift MenuBarPreference.swift Menu.swift
+          swiftc -target arm64-apple-macos15.0 -swift-version 5 AppLaunch.swift MenuBarPreference.swift tests/AppLaunchTests.swift -o "$RUNNER_TEMP/launch-tests"
           T3CODE_THREAD_ID=test UNRELATED_TASK_ID=test PRIVATE_BUILD_TOKEN=test "$RUNNER_TEMP/launch-tests"
       - name: Clippy Tauri crate
         run: cargo clippy --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib -- -D warnings
       - name: Test Tauri crate
         run: cargo test --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib
+      - name: Check macOS debug binary linkage
+        run: |
+          cargo build --locked --manifest-path apps/desk/src-tauri/Cargo.toml --bin fesen
+          bin="apps/desk/src-tauri/target/debug/fesen"
+          libs="$(otool -L "$bin")"
+          if grep -q '@rpath/libswift' <<< "$libs"; then
+            echo "unexpected @rpath/libswift dependency in $bin" >&2
+            exit 1
+          fi
+          minos="$(otool -l "$bin" | awk '$1 == "minos" { print $2; exit }')"
+          [[ "${minos%%.*}" -ge 15 ]]
 
   desk-windows-check:
     name: Client Native Checks (Windows)
