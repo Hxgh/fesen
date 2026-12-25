@@ -21,23 +21,41 @@ pub fn install<E>(
 }
 
 pub fn parse_semver(raw: &str) -> Option<([u64; 3], bool)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    if trimmed.is_empty() {
-        return None;
+    fn identifiers(text: &str, prerelease: bool) -> bool {
+        text.split('.').all(|id| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !(prerelease
+                    && id.len() > 1
+                    && id.starts_with('0')
+                    && id.bytes().all(|b| b.is_ascii_digit()))
+        })
     }
-    let without_build = trimmed.split('+').next().unwrap_or("");
+    let trimmed = raw.trim();
+    let version = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    let without_build = match version.split_once('+') {
+        Some((v, build)) if identifiers(build, false) => v,
+        Some(_) => return None,
+        None => version,
+    };
     let (core, prerelease) = match without_build.split_once('-') {
-        Some((c, pre)) => (c, !pre.is_empty()),
+        Some((c, pre)) if identifiers(pre, true) => (c, true),
+        Some(_) => return None,
         None => (without_build, false),
     };
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let mut number = || {
+        let part = parts.next()?;
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    let version = [number()?, number()?, number()?];
     if parts.next().is_some() {
         return None;
     }
-    Some(([major, minor, patch], prerelease))
+    Some((version, prerelease))
 }
 
 pub fn parse_semver_triplet(raw: &str) -> Option<[u64; 3]> {
@@ -203,7 +221,10 @@ fn is_notes_heading(trimmed: &str) -> bool {
 fn boilerplate_heading_level(trimmed: &str) -> Option<usize> {
     if let Some((level, title)) = atx_heading(trimmed) {
         let bare = title.to_ascii_lowercase();
-        if matches!(bare.as_str(), "downloads" | "checksums" | "new contributors" | "new contributors:") {
+        if matches!(
+            bare.as_str(),
+            "downloads" | "checksums" | "new contributors" | "new contributors:"
+        ) {
             return Some(level);
         }
         return None;
@@ -267,10 +288,7 @@ pub fn clean_release_notes(raw: &str) -> String {
                 continue;
             }
         }
-        if let Some(level) = (!in_fence)
-            .then(|| boilerplate_heading_level(t))
-            .flatten()
-        {
+        if let Some(level) = (!in_fence).then(|| boilerplate_heading_level(t)).flatten() {
             skip_level = Some(level);
             continue;
         }
@@ -317,7 +335,11 @@ pub fn merge_release_notes(entries: &[(String, String)]) -> String {
         return String::new();
     }
     if cleaned.len() == 1 {
-        return cleaned.into_iter().next().map(|(_, b)| b).unwrap_or_default();
+        return cleaned
+            .into_iter()
+            .next()
+            .map(|(_, b)| b)
+            .unwrap_or_default();
     }
     let mut seen_bullets = std::collections::HashSet::<String>::new();
     let mut sections = Vec::new();
@@ -350,7 +372,11 @@ pub fn merge_release_notes(entries: &[(String, String)]) -> String {
         return String::new();
     }
     if sections.len() == 1 {
-        return sections.into_iter().next().map(|(_, b)| b).unwrap_or_default();
+        return sections
+            .into_iter()
+            .next()
+            .map(|(_, b)| b)
+            .unwrap_or_default();
     }
     let merged = sections
         .into_iter()
@@ -413,7 +439,10 @@ pub fn extract_notes_from_release_html(html: &str) -> String {
             }
             i += rel_end + 1;
         } else {
-            let next = body[i..].find('<').map(|rel| i + rel).unwrap_or(bytes.len());
+            let next = body[i..]
+                .find('<')
+                .map(|rel| i + rel)
+                .unwrap_or(bytes.len());
             md.push_str(&unescape_html_entities(&body[i..next]));
             i = next;
         }
