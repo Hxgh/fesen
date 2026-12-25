@@ -154,11 +154,9 @@ export function showError() {
   const reconnecting = state.status?.running
     && state.status.background
     && last === "not_connected";
-  const code = state.message === "extension_setup"
+  const code = reconnecting
     ? ""
-    : reconnecting
-      ? ""
-      : state.message || (state.status?.online && last && flowErrors.has(last) ? "" : last);
+    : state.message || (state.status?.online && last && flowErrors.has(last) ? "" : last);
   const inlineError = content.querySelector<HTMLParagraphElement>(".signin [role=alert]");
   if (inlineError) {
     inlineError.hidden = !code;

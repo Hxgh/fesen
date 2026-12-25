@@ -72,9 +72,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desk/src-tauri -> target
-      - name: Check menu and background process isolation
+      - name: Check macOS networking helper
+        run: |
+          cargo clippy --locked -p fesen-core --bin fesen-core -- -D warnings
+          cargo test --locked -p fesen-core --lib platform::macos
+      - name: Check menu and publisher process isolation
         working-directory: apps/desk/native/macos
         run: |
+          swiftc -target arm64-apple-macos15.0 -swift-version 5 -typecheck -import-objc-header ../../../core/native/macos/Core.h AppLaunch.swift MenuBarPreference.swift Host.swift ../../../core/native/macos/PhysicalNetwork.swift
           swiftc -target arm64-apple-macos15.0 -swift-version 5 -typecheck AppLaunch.swift Accessory.swift MenuBarPreference.swift Menu.swift
           swiftc -target arm64-apple-macos15.0 -swift-version 5 AppLaunch.swift MenuBarPreference.swift tests/AppLaunchTests.swift -o "$RUNNER_TEMP/launch-tests"
           T3CODE_THREAD_ID=test UNRELATED_TASK_ID=test PRIVATE_BUILD_TOKEN=test "$RUNNER_TEMP/launch-tests"

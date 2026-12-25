@@ -75,7 +75,7 @@ impl Adapter {
                         metric: 0,
                     })
                     .collect(),
-                dns: vec![],
+                ..Network::default()
             }),
             device: Some(DeviceInfo {
                 machine_id: hash_machine_id(os, machine_seed),

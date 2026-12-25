@@ -166,35 +166,26 @@ jobs:
           APPLE_SIGN_ID: ${{ secrets.APPLE_SIGN_ID }}
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-          APPLE_HOST_PROFILE_BASE64: ${{ secrets.APPLE_HOST_PROFILE_BASE64 }}
-          APPLE_TUNNEL_PROFILE_BASE64: ${{ secrets.APPLE_TUNNEL_PROFILE_BASE64 }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
           mkdir -p dist-release
           app_path="target/release/bundle/macos/Fesen.app"
-          if [[ -n "$APPLE_TEAM_ID" && -n "$APPLE_SIGN_ID" && -n "$APPLE_CERT_P12_BASE64" && -n "$APPLE_CERT_PASSWORD" && -n "$APPLE_HOST_PROFILE_BASE64" && -n "$APPLE_TUNNEL_PROFILE_BASE64" ]]; then
+          if [[ -n "$APPLE_SIGN_ID" && -n "$APPLE_CERT_P12_BASE64" && -n "$APPLE_CERT_PASSWORD" ]]; then
             keychain="$RUNNER_TEMP/signing.keychain-db"
             kc_pass="$(openssl rand -base64 24)"
             p12="$RUNNER_TEMP/cert.p12"
-            host_profile="$RUNNER_TEMP/host.provisionprofile"
-            tunnel_profile="$RUNNER_TEMP/tunnel.provisionprofile"
             printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$p12"
-            printf '%s' "$APPLE_HOST_PROFILE_BASE64" | base64 --decode > "$host_profile"
-            printf '%s' "$APPLE_TUNNEL_PROFILE_BASE64" | base64 --decode > "$tunnel_profile"
             security create-keychain -p "$kc_pass" "$keychain"
             security set-keychain-settings -lut 21600 "$keychain"
             security unlock-keychain -p "$kc_pass" "$keychain"
             security import "$p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
             security list-keychains -d user -s "$keychain" login.keychain-db
-            export FESEN_TEAM_ID="$APPLE_TEAM_ID"
             export FESEN_SIGN_ID="$APPLE_SIGN_ID"
-            export FESEN_HOST_PROFILE="$host_profile"
-            export FESEN_TUNNEL_PROFILE="$tunnel_profile"
             bash scripts/build-macos.sh
-            if [[ -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            if [[ -n "$APPLE_TEAM_ID" && -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
               notary_zip="$RUNNER_TEMP/fesen-notary.zip"
               ditto -c -k --sequesterRsrc --keepParent "$app_path" "$notary_zip"
               xcrun notarytool submit "$notary_zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
@@ -220,7 +211,7 @@ jobs:
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/host.provisionprofile" "$RUNNER_TEMP/tunnel.provisionprofile"
+          rm -f "$RUNNER_TEMP/cert.p12"
       - uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64

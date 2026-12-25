@@ -205,7 +205,7 @@ impl Drop for TempDirGuard {
 }
 
 #[cfg(target_os = "macos")]
-fn codesign_team_identifier(app: &Path) -> Option<String> {
+pub(crate) fn codesign_team_identifier(app: &Path) -> Option<String> {
     let out = std::process::Command::new("/usr/bin/codesign")
         .args(["-dv", "--verbose=4"])
         .arg(app)

@@ -5,16 +5,14 @@ export type ServiceKind = "tcp" | "http" | "https" | "ssh" | "rdp" | "smb";
 export type HostOs = "linux" | "windows";
 export type DeviceOs = "macos" | "windows" | "android" | "linux";
 
-export type ExtensionState = "active" | "ready" | "needs_setup" | "needs_approval" |
-  "profile_disabled" | "bad_location" | "needs_restart" | "unsigned" | "failed";
+export type RoutingState = "active" | "ready" | "not_installed" | "outdated" | "failed";
 
-export type ExtensionStatus = {
-  state: ExtensionState;
-  signed: boolean;
-  extension_installed: boolean;
-  can_open_settings: boolean;
-  can_enable: boolean;
-  settings_pane: "extensions" | "vpn" | null;
+export type RoutingStatus = {
+  state: RoutingState;
+  installed: boolean;
+  protocol_version: number | null;
+  expected_protocol_version: number;
+  dns_ready: boolean;
 };
 
 export type Share = {
@@ -156,6 +154,7 @@ export type Status = {
   running: boolean;
   background: boolean;
   system_routing?: boolean;
+  routes_ready?: boolean;
   is_admin?: boolean;
   admin_ready?: boolean;
   shares: Share[];

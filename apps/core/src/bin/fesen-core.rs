@@ -23,5 +23,10 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn main() -> std::io::Result<()> {
+    fesen_core::platform::macos::netd::main_entry()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {}

@@ -1,5 +1,8 @@
+mod dns;
 mod ffi;
+pub mod netd;
 mod signatures;
+pub mod utun;
 #[cfg(test)]
 mod tests;
 
@@ -19,10 +22,6 @@ use std::{
     sync::{Mutex, OnceLock, RwLock},
 };
 use tokio::sync::mpsc;
-
-type Callback = unsafe extern "C" fn(usize, *const u8, usize);
-type Apply = unsafe extern "C" fn(usize, *const u8, usize) -> i32;
-type Expired = unsafe extern "C" fn(usize);
 
 const NET_RT_DUMP2: libc::c_int = 7;
 const RTF_UP: libc::c_int = 0x1;
@@ -117,28 +116,19 @@ struct RtMsghdr2 {
     rtm_rmx: [u32; 14],
 }
 
-struct TunnelIo {
-    context: usize,
-    adjust: Apply,
-    output: Callback,
-    input: OnceLock<mpsc::Sender<Vec<u8>>>,
-}
-
 struct Apple {
-    tunnel: Option<TunnelIo>,
+    tunnel: Option<utun::Client>,
     state: RwLock<Network>,
     snapshot: Mutex<()>,
-    our_ip: Mutex<Option<Ipv4Addr>>,
     device: OnceLock<DeviceInfo>,
 }
 
 impl Apple {
-    fn new(tunnel: Option<TunnelIo>) -> Self {
+    fn new(tunnel: Option<utun::Client>) -> Self {
         Self {
             tunnel,
             state: RwLock::new(Network::default()),
             snapshot: Mutex::new(()),
-            our_ip: Mutex::new(None),
             device: OnceLock::new(),
         }
     }
@@ -194,7 +184,11 @@ fn is_virtual_tunnel(name: &str) -> bool {
         || name.starts_with("stf")
 }
 
+#[derive(Default)]
 struct SysctlRoutes {
+    protected: Vec<Cidr>,
+    own: std::collections::HashSet<Cidr>,
+    default_gateways: Vec<Ipv4Addr>,
     routes: Vec<Underlay>,
     identity: Vec<String>,
     gateways: Vec<(u32, String, Ipv4Addr)>,
@@ -223,7 +217,7 @@ fn sysctl_ipv4_routes(
     ];
     let mut len: usize = 0;
     let mut buf = Vec::new();
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let rc = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
@@ -238,12 +232,7 @@ fn sysctl_ipv4_routes(
             return Err(io::Error::last_os_error());
         }
         if len == 0 {
-            return Ok(SysctlRoutes {
-                routes: Vec::new(),
-                identity: Vec::new(),
-                gateways: Vec::new(),
-                arp_macs: HashMap::new(),
-            });
+            return Ok(SysctlRoutes::default());
         }
         // Pad slightly so concurrent route additions don't trigger ENOMEM.
         len = len.saturating_add(len / 8 + 4096);
@@ -263,11 +252,12 @@ fn sysctl_ipv4_routes(
             break;
         }
         let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ENOMEM) {
+        if attempt == 2 || err.raw_os_error() != Some(libc::ENOMEM) {
             return Err(err);
         }
     }
 
+    let mut snapshot = SysctlRoutes::default();
     let hdr_size = std::mem::size_of::<RtMsghdr2>();
     let mut routes = Vec::with_capacity(64);
     let mut identity = Vec::new();
@@ -278,13 +268,13 @@ fn sysctl_ipv4_routes(
         let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<RtMsghdr2>()) };
         let msglen = usize::from(hdr.rtm_msglen);
         if msglen < hdr_size || offset + msglen > buf.len() {
-            break;
+            return Err(io::Error::other("invalid route dump"));
         }
         let msg = &buf[offset..offset + msglen];
         offset += msglen;
 
         let index = u32::from(hdr.rtm_index);
-        if index == 0 || own_if == Some(index) || (hdr.rtm_flags & RTF_UP) == 0 {
+        if index == 0 || (own_if != Some(index) && (hdr.rtm_flags & RTF_UP) == 0) {
             continue;
         }
         let is_cloned = (hdr.rtm_flags & RTF_WASCLONED) != 0;
@@ -379,6 +369,16 @@ fn sysctl_ipv4_routes(
         if cidr.prefix > 0 && cidr.prefix < 8 {
             continue;
         }
+        if Some(index) == own_if {
+            if hdr.rtm_flags & (libc::RTF_STATIC | RTF_IFSCOPE) == libc::RTF_STATIC
+                && gateway == Some(format!("link#{index}")) {
+                snapshot.own.insert(cidr);
+            }
+            continue;
+        }
+        if prefix == 0 && let Some(ip) = gateway_ip {
+            snapshot.default_gateways.push(ip);
+        }
         let if_name = if_names.get(&index).cloned().unwrap_or_else(|| {
             let mut name_buf = [0 as c_char; libc::IFNAMSIZ];
             let ptr = unsafe { libc::if_indextoname(index, name_buf.as_mut_ptr()) };
@@ -391,6 +391,9 @@ fn sysctl_ipv4_routes(
             }
         });
         if is_virtual_tunnel(&if_name) {
+            if crate::routing::protects_route(cidr) {
+                snapshot.protected.push(cidr);
+            }
             continue;
         }
         if cidr.prefix == 0
@@ -417,6 +420,7 @@ fn sysctl_ipv4_routes(
         identity,
         gateways,
         arp_macs,
+        ..snapshot
     })
 }
 
@@ -556,12 +560,8 @@ impl Platform for Apple {
 
     fn network(&self) -> io::Result<Network> {
         let _lock = self.snapshot.lock().unwrap();
-        let own_ip = *self.our_ip.lock().unwrap();
+        let own_if = self.tunnel.as_ref().and_then(utun::Client::ifindex);
         let ifaces = interfaces()?;
-        let own_if = ifaces
-            .iter()
-            .find(|(_, ip, _)| Some(*ip) == own_ip.map(IpAddr::V4))
-            .map(|entry| entry.2);
         let mut if_names = HashMap::with_capacity(ifaces.len());
         for (name, _, idx) in &ifaces {
             if *idx != 0 {
@@ -573,6 +573,9 @@ impl Platform for Apple {
             mut identity,
             mut gateways,
             arp_macs,
+            protected: mut protected_routes,
+            default_gateways,
+            ..
         } = sysctl_ipv4_routes(own_if, &if_names)?;
         // Some user-space VPNs add scoped routes without marking them as cloned.
         routes.sort_unstable_by_key(|r| (r.cidr.ip, r.cidr.prefix, r.metric, r.index));
@@ -581,8 +584,17 @@ impl Platform for Apple {
         identity.dedup();
         let mut addresses = Vec::new();
         let mut per_interface = HashMap::<u32, Vec<Ipv4Addr>>::new();
+        for ip in default_gateways {
+            protected_routes.push(Cidr { ip, prefix: 32 });
+        }
         for (name, ip, index) in ifaces {
-            if let IpAddr::V4(ip) = ip && !is_virtual_tunnel(&name) && valid_target_ip(ip) {
+            if own_if == Some(index) {
+                continue;
+            }
+            let IpAddr::V4(ip) = ip else { continue };
+            if is_virtual_tunnel(&name) || fesen_acl::VIRTUAL.contains(ip) {
+                protected_routes.push(Cidr { ip, prefix: 32 });
+            } else if valid_target_ip(ip) {
                 addresses.push(ip);
                 per_interface.entry(index).or_default().push(ip);
             }
@@ -610,6 +622,8 @@ impl Platform for Apple {
         macs.sort_unstable();
         macs.dedup();
         let known = !identity.is_empty() && !addresses.is_empty();
+        protected_routes.sort_unstable_by_key(|r| (r.ip, r.prefix));
+        protected_routes.dedup();
         let net = Network {
             lans,
             marker: if known {
@@ -619,14 +633,15 @@ impl Platform for Apple {
             },
             addresses,
             routes,
-            dns: vec![],
+            protected_routes,
+            private_routes_only: self.system_routing(),
+            dns: dns::read(self.tunnel.as_ref().and_then(utun::Client::refresh_dns))?,
         };
         *self.state.write().unwrap() = net.clone();
         Ok(net)
     }
 
     fn protect(&self, socket: &Socket, target: Option<Ipv4Addr>) -> io::Result<()> {
-        // The publisher does not install routes of its own to protect against.
         if self.tunnel.is_none() {
             return Ok(());
         }
@@ -662,25 +677,26 @@ impl Platform for Apple {
             .as_ref()
             .ok_or_else(|| io::Error::other("no tunnel"))?;
         let _lock = self.snapshot.lock().unwrap();
-        let old = std::mem::replace(&mut *self.our_ip.lock().unwrap(), tun.address);
-        let data = serde_json::to_vec(tun).map_err(io::Error::other)?;
-        let result = unsafe { (tunnel.adjust)(tunnel.context, data.as_ptr(), data.len()) };
-        if result != 0 {
-            return Ok(());
-        }
-        *self.our_ip.lock().unwrap() = old;
-        Err(io::Error::other("Network Extension route update failed"))
+        tunnel.apply(tun)
+    }
+
+    fn access_ready(&self) -> bool {
+        self.tunnel.as_ref().is_none_or(utun::Client::access_ready)
+    }
+
+    fn alias_dns_ready(&self) -> bool {
+        self.tunnel.as_ref().is_some_and(utun::Client::dns_ready)
     }
 
     fn write_packet(&self, packet: &[u8]) {
         if let Some(tunnel) = &self.tunnel {
-            unsafe { (tunnel.output)(tunnel.context, packet.as_ptr(), packet.len()) }
+            tunnel.write_packet(packet);
         }
     }
 
     fn set_input(&self, input: mpsc::Sender<Vec<u8>>) {
         if let Some(tunnel) = &self.tunnel {
-            let _ = tunnel.input.set(input);
+            tunnel.set_input(input);
         }
     }
 }

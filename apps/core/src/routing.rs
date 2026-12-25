@@ -60,6 +60,19 @@ pub enum Destination {
     Reject,
 }
 
+pub(crate) fn protects_route(cidr: Cidr) -> bool {
+    cidr.prefix >= 8
+        && !(cidr.prefix < 15 && cidr.range().contains(VIRTUAL.start)
+            && cidr.range().contains(VIRTUAL.end))
+}
+
+const PRIVATE_ROUTES: [Cidr; 4] = [
+    Cidr { ip: Ipv4Addr::new(10, 0, 0, 0), prefix: 8 },
+    Cidr { ip: Ipv4Addr::new(100, 64, 0, 0), prefix: 10 },
+    Cidr { ip: Ipv4Addr::new(172, 16, 0, 0), prefix: 12 },
+    Cidr { ip: Ipv4Addr::new(192, 168, 0, 0), prefix: 16 },
+];
+
 impl Routes {
     pub(super) fn ready_for(&self, view: &[Offering]) -> bool {
         self.installed && self.directory == view
@@ -91,13 +104,10 @@ impl Routes {
             network
                 .routes
                 .iter()
-                .filter(|r| {
-                    r.cidr.prefix >= 8
-                        && !(r.cidr.prefix < 15
-                            && r.cidr.range().contains(VIRTUAL.start)
-                            && r.cidr.range().contains(VIRTUAL.end))
-                })
-                .map(|r| extract(r.cidr.range()))
+                .map(|r| r.cidr)
+                .chain(network.protected_routes.iter().copied())
+                .filter(|&cidr| protects_route(cidr))
+                .map(|cidr| extract(cidr.range()))
                 .chain(local_shares.iter().copied().map(extract))
                 .chain(
                     network
@@ -210,7 +220,11 @@ impl Routes {
                 .iter()
                 .flat_map(|s| s.service.rules.ips.iter().copied().map(extract)),
         );
-        let visible = difference(&targets, &protected);
+        let mut visible = difference(&targets, &protected);
+        if network.private_routes_only {
+            let allowed = PRIVATE_ROUTES.map(|cidr| extract(cidr.range()));
+            visible = difference(&visible, &difference(&visible, &allowed));
+        }
         let overlap = difference(&targets, &visible);
         let available = difference(&[extract(VIRTUAL)], &protected);
         // Do not repurpose virtual destinations as the TUN or resolver address.
@@ -705,6 +719,35 @@ mod tests {
     }
 
     #[test]
+    fn private_only_maps_public_targets_and_vpn_conflicts() {
+        let private = Ipv4Addr::new(10, 2, 3, 4);
+        let shared = Ipv4Addr::new(100, 64, 3, 4);
+        let public = Ipv4Addr::new(203, 0, 113, 4);
+        let network = Network {
+            private_routes_only: true,
+            protected_routes: vec![Cidr::new(private, 24).unwrap()],
+            ..Network::default()
+        };
+        let offer = Offering {
+            owner: "peer".into(), member: "member".into(), device: None, device_os: None,
+            service: Publication {
+                follow_local: false, id: "svc".into(), name: "web".into(),
+                rules: Rules::parse(&format!("{private},{shared},{public}"), "80").unwrap(),
+                http: false, kind: None, host_os: None,
+            }
+        };
+        let label = Label { binding: None, service: "svc".into(), remark: String::new(),
+            alias: Some("web.fesen".into()), ip: Some(public) };
+        let routes = Routes::build(&Routes::default(), &network, vec![offer], &[label], None, false, &[]).unwrap();
+        assert_eq!(routes.access_ip(shared), shared);
+        for ip in [private, public] {
+            assert!(VIRTUAL.contains(routes.access_ip(ip)));
+            assert!(!routes.tun.routes.iter().any(|r| r.range().contains(ip)));
+        }
+        assert_eq!(routes.aliases["web.fesen"], routes.access_ip(public));
+    }
+
+    #[test]
     fn split_default_supernets_do_not_exhaust_virtual_pool_or_conflict() {
         let mut network = Network::default();
         for cidr in [
@@ -756,22 +799,23 @@ mod tests {
                 host_os: None,
             },
         };
-        let routes = Routes::build(
-            &Routes::default(),
-            &network,
-            vec![peer_offer, overlap_offer],
-            &[],
-            None,
-            true,
-            &[],
-        )
-        .unwrap();
-        assert!(VIRTUAL.contains(routes.tun.address.unwrap()));
-        assert_eq!(
-            routes.access_ip("203.0.113.10".parse().unwrap()),
-            "203.0.113.10".parse::<Ipv4Addr>().unwrap()
-        );
-        let mapped = routes.access_ip("192.0.2.20".parse().unwrap());
-        assert!(VIRTUAL.contains(mapped));
+        for virtual_tunnel in [false, true] {
+            if virtual_tunnel {
+                network.protected_routes = network.routes.drain(..).map(|r| r.cidr).collect();
+            }
+            let routes = Routes::build(
+                &Routes::default(),
+                &network,
+                vec![peer_offer.clone(), overlap_offer.clone()],
+                &[],
+                None,
+                true,
+                &[],
+            ).unwrap();
+            assert!(VIRTUAL.contains(routes.tun.address.unwrap()));
+            let direct = Ipv4Addr::new(203, 0, 113, 10);
+            assert_eq!(routes.access_ip(direct), direct);
+            assert!(VIRTUAL.contains(routes.access_ip(Ipv4Addr::new(192, 0, 2, 20))));
+        }
     }
 }

@@ -2,7 +2,6 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
-import NetworkExtension
 
 @main private struct Tray {
     static func main() {
@@ -13,11 +12,11 @@ import NetworkExtension
         let bundle = menuApp
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard (NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"] as? String) == "io.fesen.client" else { return }
-        if args.count == 3, args[1] == "--spawn", ["--local", "--extension"].contains(args[2]) {
+        if args.count == 3, args[1] == "--spawn", args[2] == "--local" {
             AppLaunch.openMenu(menuApp, mode: args[2])
             return
         }
-        guard args.count == 2, ["--local", "--extension"].contains(args[1]) else { return }
+        guard args.count == 2, args[1] == "--local" else { return }
         let cache = MenuSession.lock.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         let fd = open(MenuSession.lock.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -37,7 +36,7 @@ import NetworkExtension
             MenuSession.record(fd, identity: identity)
         }
         MainActor.assumeIsolated {
-            Menu(bundle: bundle, usesExtension: args[1] == "--extension").run()
+            Menu(bundle: bundle).run()
         }
     }
 }
@@ -172,11 +171,9 @@ private let trigramPaths: [[UInt8]] = [
 ]
 
 @MainActor private final class Menu: Accessory, NSMenuDelegate {
-    private let usesExtension: Bool
     private let zh = Locale.preferredLanguages.first?.hasPrefix("zh") == true
     private var item: NSStatusItem?
     private var toggleItem: NSMenuItem?
-    private var tunnel: NETunnelProviderManager?
     private var markState: MarkState = .idle
     private var currentMask: UInt8 = 0b000
     private var prevMask: UInt8 = 0xff
@@ -186,11 +183,6 @@ private let trigramPaths: [[UInt8]] = [
     private var publisherProcess: Process?
     private var publisherRunning: Bool { publisherProcess?.isRunning == true }
     private var allowTerminate = false
-
-    init(bundle: URL, usesExtension: Bool) {
-        self.usesExtension = usesExtension
-        super.init(bundle: bundle)
-    }
 
     // Resolution-independent Bagua template (16x15pt; glyph 14x13pt = 3:2 bar:gap, equal 2pt gaps, 6+2+6 yin).
     // Whole integer point coordinates guarantee crisp edges and identical gaps on 1x, 2x and scaled displays.
@@ -275,84 +267,11 @@ private let trigramPaths: [[UInt8]] = [
         }
     }
 
-    private static func parseReply(_ reply: [String: Any]?) -> (state: MarkState, signedIn: Bool) {
-        guard let data = reply?["data"] as? [String: Any] else {
-            return (.idle, false)
-        }
-        let signedIn = data["member"] is String
-        if (data["online"] as? Bool) == true { return (.connected, signedIn) }
-        if (data["running"] as? Bool) == true { return (.connecting, signedIn) }
-        return (.idle, signedIn)
-    }
-
-    private final class OnceGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var done = false
-        func claim() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            if done { return false }
-            done = true
-            return true
-        }
-    }
-
-    private func sendExtensionMessage(_ session: NETunnelProviderSession, json: String, timeoutSeconds: TimeInterval = 3) async -> [String: Any]? {
-        await withCheckedContinuation { continuation in
-            let gate = OnceGate()
-            let finish: @Sendable ([String: Any]?) -> Void = { value in
-                guard gate.claim() else { return }
-                continuation.resume(returning: value)
-            }
-            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            timer.schedule(deadline: .now() + timeoutSeconds)
-            timer.setEventHandler {
-                timer.cancel()
-                finish(nil)
-            }
-            timer.resume()
-            do {
-                try session.sendProviderMessage(Data(json.utf8)) { reply in
-                    timer.cancel()
-                    let obj = reply.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                    finish(obj)
-                }
-            } catch {
-                timer.cancel()
-                finish(nil)
-            }
-        }
-    }
-
     private func syncStatus() {
-        if usesExtension {
-            let status = tunnel?.connection.status ?? .invalid
-            switch status {
-            case .connected:
-                guard let session = tunnel?.connection as? NETunnelProviderSession else {
-                    setMark(.idle)
-                    return
-                }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let reply = await self.sendExtensionMessage(session, json: "{\"op\":\"status\",\"ui\":false}")
-                    guard self.tunnel?.connection.status == .connected else {
-                        self.setMark(.idle)
-                        return
-                    }
-                    self.setMark(Self.parseReply(reply).state)
-                }
-            case .connecting, .reasserting:
-                setMark(.connecting)
-            default:
-                setMark(.idle)
-            }
-        } else {
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let state = LocalCoreIPC.queryState()
-                DispatchQueue.main.async {
-                    self?.setMark(state)
-                }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let state = LocalCoreIPC.queryState()
+            DispatchQueue.main.async {
+                self?.setMark(state)
             }
         }
     }
@@ -402,23 +321,17 @@ private let trigramPaths: [[UInt8]] = [
             name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemWillPowerOff),
             name: NSWorkspace.willPowerOffNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(vpnStatusChanged),
-            name: .NEVPNStatusDidChange, object: nil)
         let enabled = MenuBarPreference.local.refresh()
-        if usesExtension && !enabled { quitMenu(); return }
         if enabled { showStatusItem() }
-        if usesExtension { Task { await refreshTunnel() } }
-        else {
-            ensurePublisherRunning()
-            syncStatus()
-        }
+        ensurePublisherRunning()
+        syncStatus()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if let executable = Bundle.main.executableURL, MenuSession.owner(executable, pid: getpid()) == .replaced {
             return .terminateNow
         }
-        if allowTerminate || (!MenuBarPreference.local.refresh() && (usesExtension || !publisherRunning)) {
+        if allowTerminate || (!MenuBarPreference.local.refresh() && !publisherRunning) {
             return .terminateNow
         }
         return .terminateCancel
@@ -429,35 +342,19 @@ private let trigramPaths: [[UInt8]] = [
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if !usesExtension {
-            if publisherProcess?.isRunning == true {
-                _ = LocalCoreIPC.sendQuit()
-                publisherProcess?.terminate()
-                publisherProcess = nil
-            }
+        if publisherProcess?.isRunning == true {
+            _ = LocalCoreIPC.sendQuit()
+            publisherProcess?.terminate()
+            publisherProcess = nil
         }
     }
 
     // Zero steady-state polling: refreshes on OS notifications, menu open, and briefly while connecting.
     func menuNeedsUpdate(_ menu: NSMenu) {
-        if usesExtension && tunnel == nil { Task { await refreshTunnel() } }
-        syncStatus()
-    }
-
-    private func refreshTunnel() async {
-        tunnel = (try? await NETunnelProviderManager.loadAllFromPreferences())?.first {
-            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == "io.fesen.client.tunnel"
-        }
         syncStatus()
     }
 
     @objc private func workspaceChanged(_ notification: Notification) {
-        guard !usesExtension else { return }
-        syncStatus()
-    }
-
-    @objc private func vpnStatusChanged(_ notification: Notification) {
-        guard usesExtension else { return }
         syncStatus()
     }
 
@@ -471,7 +368,7 @@ private let trigramPaths: [[UInt8]] = [
 
     @discardableResult
     private func ensurePublisherRunning() -> Bool {
-        guard !usesExtension, !allowTerminate else { return false }
+        guard !allowTerminate else { return false }
         if publisherRunning { return true }
         let executable = bundle.appendingPathComponent("Contents/MacOS/fesen")
         let process = AppLaunch.helper(executable, arguments: ["--publisher"])
@@ -501,41 +398,6 @@ private let trigramPaths: [[UInt8]] = [
 
     private func connect() {
         setMark(.connecting)
-        if usesExtension {
-            Task { @MainActor in
-                if tunnel == nil { await refreshTunnel() }
-                guard let manager = tunnel, let session = manager.connection as? NETunnelProviderSession else {
-                    setMark(.idle)
-                    openApp()
-                    return
-                }
-                do {
-                    if [.invalid, .disconnected].contains(session.status) {
-                        try session.startVPNTunnel()
-                    }
-                    for _ in 0..<100 where [.connecting, .reasserting, .disconnecting, .disconnected].contains(session.status) {
-                        if session.status == .connected { break }
-                        try await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                    guard session.status == .connected else {
-                        setMark(.idle)
-                        openApp()
-                        return
-                    }
-                    let reply = await sendExtensionMessage(session, json: "{\"op\":\"start\"}", timeoutSeconds: 8)
-                    let parsed = Self.parseReply(reply)
-                    setMark(parsed.state)
-                    if !parsed.signedIn {
-                        openApp()
-                    }
-                } catch {
-                    tunnel = nil
-                    setMark(.idle)
-                    openApp()
-                }
-            }
-            return
-        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             if let result = LocalCoreIPC.sendStart() {
                 DispatchQueue.main.async {
@@ -581,17 +443,13 @@ private let trigramPaths: [[UInt8]] = [
     }
 
     private func disconnect() {
-        if usesExtension {
-            tunnel?.connection.stopVPNTunnel()
-        } else {
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let stopped = LocalCoreIPC.sendStop()
-                DispatchQueue.main.async {
-                    if !stopped {
-                        self?.publisherProcess?.terminate()
-                    }
-                    self?.setMark(.idle)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let stopped = LocalCoreIPC.sendStop()
+            DispatchQueue.main.async {
+                if !stopped {
+                    self?.publisherProcess?.terminate()
                 }
+                self?.setMark(.idle)
             }
         }
     }
@@ -601,11 +459,6 @@ private let trigramPaths: [[UInt8]] = [
         animTimer?.invalidate()
         animTimer = nil
         _ = instance(.regular)?.terminate()
-        if usesExtension {
-            tunnel?.connection.stopVPNTunnel()
-            NSApp.terminate(nil)
-            return
-        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             _ = LocalCoreIPC.sendQuit()
             DispatchQueue.main.async {
@@ -624,10 +477,6 @@ private let trigramPaths: [[UInt8]] = [
 
     @objc private func preferenceChanged(_ notification: Notification) {
         let enabled = MenuBarPreference.local.refresh()
-        if usesExtension {
-            if !enabled { quitMenu() }
-            return
-        }
         if enabled {
             showStatusItem()
             syncStatus()

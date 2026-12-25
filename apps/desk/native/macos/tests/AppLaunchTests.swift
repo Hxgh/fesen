@@ -4,9 +4,12 @@ import AppKit
     static func main() throws {
         let exe = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
         let app = exe.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let env = ProcessInfo.processInfo.environment
         let markers = ["T3CODE_THREAD_ID", "UNRELATED_TASK_ID", "PRIVATE_BUILD_TOKEN"]
         let mode = CommandLine.arguments.dropFirst().first
+        if mode == nil {
+            for key in markers { precondition(setenv(key, "test", 0) == 0) }
+        }
+        let env = ProcessInfo.processInfo.environment
         if mode != nil {
             guard markers.allSatisfy({ env[$0] == nil }),
                   env["HOME"] == FileManager.default.homeDirectoryForCurrentUser.path,

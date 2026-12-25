@@ -38,9 +38,17 @@ pub struct Network {
     pub marker: String,
     pub addresses: Vec<Ipv4Addr>,
     pub routes: Vec<Underlay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_routes: Vec<Cidr>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub private_routes_only: bool,
     pub dns: Vec<Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lans: Vec<Lan>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Network {
@@ -86,6 +94,7 @@ impl Network {
         if !self.same_gateways(other)
             || self.addresses != other.addresses
             || self.dns != other.dns
+            || self.protected_routes != other.protected_routes
         {
             return false;
         }
@@ -136,7 +145,7 @@ mod tests {
             addresses: vec![Ipv4Addr::new(192, 0, 2, 6)],
             routes: vec![],
             dns: vec![],
-            lans: vec![],
+            ..Network::default()
         };
         let arp_miss = Network {
             marker: "[\"en0:192.0.2.1\"]/[]".into(),

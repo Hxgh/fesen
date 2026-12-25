@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, oneshot};
 
-type Reply = unsafe extern "C" fn(usize, *const u8, usize);
+mod routing;
+pub use routing::{RoutingStatus, install_routing, routing_status, uninstall_routing};
 
 static COMPACT_HEADER: AtomicBool = AtomicBool::new(false);
 // Hold a read lease until a launch has finished, including the Swift callback.
@@ -22,11 +23,7 @@ fn launch_lease(state: &RwLock<bool>) -> Result<RwLockReadGuard<'_, bool>, Strin
 unsafe extern "C" {
     fn ph_site_viewport_top(view: *mut std::ffi::c_void) -> i32;
     fn ph_host_configure_window_mode(window: *mut std::ffi::c_void, compact: i32);
-    fn ph_host_call(bytes: *const u8, count: usize, mode: i32, context: usize, callback: Reply);
-    fn ph_host_extension_status(context: usize, callback: Reply);
-    fn ph_host_open_settings(pane: i32) -> i32;
     fn ph_host_menu_bar_setting(value: i32) -> i32;
-    fn ph_host_can_route() -> i32;
     fn ph_host_notify_status(state: i32);
     fn ph_host_tray();
     fn ph_host_close_tray();
@@ -143,17 +140,6 @@ pub fn site_viewport_top(main: &tauri::Webview) -> i32 {
     rx.recv_timeout(Duration::from_secs(1)).unwrap_or(0)
 }
 
-unsafe extern "C" fn done(context: usize, bytes: *const u8, len: usize) {
-    let reply = unsafe { Box::from_raw(context as *mut oneshot::Sender<Result<Value, String>>) };
-    let result = if bytes.is_null() || len > 2 * 1024 * 1024 {
-        Err("internal".into())
-    } else {
-        serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) })
-            .map_err(|_| "internal".into())
-    };
-    let _ = reply.send(result);
-}
-
 fn notify_menu_status(reply: &Result<Value, String>) {
     use std::sync::atomic::{AtomicI32, Ordering};
     static LAST: AtomicI32 = AtomicI32::new(-1);
@@ -186,35 +172,18 @@ pub async fn request(value: Value, launch: bool) -> Result<Value, String> {
 }
 
 async fn dispatch(value: Value, launch: bool) -> Result<Value, String> {
-    if !can_route() {
-        let start = launch || value["op"] == "attach";
-        let res = publisher(&value, start).await;
-        notify_menu_status(&res);
-        return res;
-    }
-    let (tx, rx) = oneshot::channel();
-    let mode = match (launch, value["op"] == "attach") {
-        (false, false) => 0,
-        (true, false) => 1,
-        (false, true) => 2,
-        (true, true) => 3,
-    };
-    let bytes = serde_json::to_vec(&value).map_err(|_| String::from("internal"))?;
-    let context = Box::into_raw(Box::new(tx)) as usize;
-    unsafe {
-        ph_host_call(bytes.as_ptr(), bytes.len(), mode, context, done);
-    }
-    let res = rx.await.map_err(|_| String::from("not_connected"))?;
+    let res = publisher(&value, launch || value["op"] == "attach").await;
     notify_menu_status(&res);
     res
 }
 
-fn can_route() -> bool {
-    unsafe { ph_host_can_route() != 0 }
-}
-
 pub fn is_signed() -> bool {
-    can_route()
+    std::env::current_exe().ok().is_some_and(|exe| {
+        exe.ancestors().nth(3)
+            .filter(|app| app.extension().is_some_and(|ext| ext == "app"))
+            .and_then(crate::update::codesign_team_identifier)
+            .is_some()
+    })
 }
 
 pub struct UpdateLease {
@@ -237,11 +206,7 @@ pub async fn ensure_update_allowed() -> Result<(), String> {
 }
 
 fn update_event(message: &str, failed: bool) {
-    if can_route() {
-        eprintln!("fesen update: {message}");
-    } else {
-        fesen_core::platform::macos::publisher_update_event(message, failed);
-    }
+    fesen_core::platform::macos::publisher_update_event(message, failed);
 }
 
 // A user's current choice overrides the cold-start preference in both
@@ -317,35 +282,21 @@ impl UpdateLease {
 
     async fn pause(&mut self) -> Result<(), String> {
         let failed = || "update_failed".to_owned();
-        if can_route() {
-            if self.running() {
-                let stopped = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    dispatch(json!({"op":"stop"}), false),
-                )
-                .await
-                .map_err(|_| failed())??;
-                if stopped["data"]["running"] != false {
-                    return Err(failed());
-                }
-            }
-        } else {
-            let dir = publisher_dir().map_err(|_| failed())?;
-            if self.running.is_some() {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    ipc::request(&dir, &json!({"op": "quit"})),
-                )
-                .await;
-            }
-            // The quit reply precedes teardown. If status was unavailable,
-            // never terminate an unknown publisher; insist on the lock instead.
-            self.publisher_lock =
-                tokio::time::timeout(Duration::from_secs(4), lock_publisher(&dir))
-                    .await
-                    .map_err(|_| failed())?
-                    .map_err(|_| failed())?;
+        let dir = publisher_dir().map_err(|_| failed())?;
+        if self.running.is_some() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                ipc::request(&dir, &json!({"op": "quit"})),
+            )
+            .await;
         }
+        // The quit reply precedes teardown. If status was unavailable,
+        // never terminate an unknown publisher; insist on the lock instead.
+        self.publisher_lock =
+            tokio::time::timeout(Duration::from_secs(4), lock_publisher(&dir))
+                .await
+                .map_err(|_| failed())?
+                .map_err(|_| failed())?;
         Ok(())
     }
 }
@@ -366,7 +317,7 @@ async fn lock_publisher(dir: &std::path::Path) -> std::io::Result<Option<std::fs
     }
 }
 
-pub async fn prepare_update() -> Result<UpdateLease, String> {
+async fn reserve_publisher() -> Result<UpdateLease, String> {
     let replaced = REPLACED.write().await;
     if *replaced {
         return Err("update_rollback_failed".into());
@@ -377,11 +328,15 @@ pub async fn prepare_update() -> Result<UpdateLease, String> {
     )
     .await
     .map_err(|_| "update_failed".to_owned())?;
-    let mut lease = UpdateLease {
+    Ok(UpdateLease {
         replaced,
         publisher_lock: None,
         running: status.ok().and_then(|s| s["data"]["running"].as_bool()),
-    };
+    })
+}
+
+pub async fn prepare_update() -> Result<UpdateLease, String> {
+    let mut lease = reserve_publisher().await?;
     if let Err(error) = lease.pause().await {
         return Err(lease.failed(error).await);
     }
@@ -402,65 +357,20 @@ async fn publisher(value: &Value, start: bool) -> Result<Value, String> {
     if let Ok(reply) = ipc::request(&dir, value).await {
         return Ok(reply);
     }
-    let (tx, rx) = oneshot::channel::<bool>();
-    unsafe { ph_host_launch_publisher(Box::into_raw(Box::new(tx)) as usize, launched) };
-    if !rx.await.unwrap_or(false) {
-        return Err(unavailable());
-    }
-    for _ in 0..25 {
+    for attempt in 0..25 {
+        if matches!(attempt, 0 | 6 | 14) {
+            let (tx, rx) = oneshot::channel::<bool>();
+            unsafe { ph_host_launch_publisher(Box::into_raw(Box::new(tx)) as usize, launched) };
+            if !rx.await.unwrap_or(false) && attempt == 0 {
+                return Err(unavailable());
+            }
+        }
         if let Ok(reply) = ipc::request(&dir, value).await {
             return Ok(reply);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err(unavailable())
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ExtensionStatus {
-    pub state: String,
-    pub signed: bool,
-    pub extension_installed: bool,
-    pub can_open_settings: bool,
-    pub can_enable: bool,
-    pub settings_pane: Option<String>,
-}
-
-fn fallback(signed: bool) -> ExtensionStatus {
-    ExtensionStatus {
-        state: if signed { "failed" } else { "unsigned" }.into(),
-        signed,
-        extension_installed: false,
-        can_open_settings: signed,
-        can_enable: signed,
-        settings_pane: signed.then(|| "extensions".into()),
-    }
-}
-
-pub async fn extension_status() -> ExtensionStatus {
-    let (tx, rx) = oneshot::channel::<Result<Value, String>>();
-    unsafe { ph_host_extension_status(Box::into_raw(Box::new(tx)) as usize, done) };
-    if let Ok(Ok(Ok(value))) = tokio::time::timeout(Duration::from_secs(5), rx).await
-        && let Ok(status) = serde_json::from_value(value)
-    {
-        return status;
-    }
-    fallback(can_route())
-}
-
-fn pane_id(pane: Option<&str>) -> i32 {
-    i32::from(pane == Some("vpn"))
-}
-
-pub fn open_settings(pane: Option<&str>) -> Result<(), String> {
-    if !can_route() {
-        return Err("extension_unsigned".into());
-    }
-    if unsafe { ph_host_open_settings(pane_id(pane)) } != 0 {
-        Ok(())
-    } else {
-        Err("extension_failed".into())
-    }
 }
 
 pub fn tray() {
@@ -549,29 +459,4 @@ mod tests {
         publisher.try_lock().unwrap();
     }
 
-    #[test]
-    fn parses_extension_status() {
-        let value = serde_json::json!({
-            "state": "profile_disabled", "signed": true, "extension_installed": true,
-            "can_open_settings": true, "can_enable": true, "settings_pane": "vpn"
-        });
-        let status: ExtensionStatus = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(status).unwrap(), value);
-    }
-
-    #[test]
-    fn unsigned_has_no_actions() {
-        let status = fallback(false);
-        assert_eq!(status.state, "unsigned");
-        assert!(!status.signed && !status.can_open_settings && !status.can_enable);
-        assert!(status.settings_pane.is_none());
-    }
-
-    #[test]
-    fn maps_settings_panes() {
-        assert_eq!(pane_id(Some("vpn")), 1);
-        for pane in [None, Some("extensions"), Some("other")] {
-            assert_eq!(pane_id(pane), 0);
-        }
-    }
 }

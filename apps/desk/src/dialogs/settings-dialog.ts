@@ -15,7 +15,7 @@ import { RELEASES_PAGE_URL, openUpdateReleaseUrl } from "../app/updater";
 import { invalidateProbes } from "../model/probes";
 import { desktop, labelFor, mac, serviceKey, state } from "../model/state";
 import { endpoint, sortRemoteServices, sourceText } from "../model/net";
-import type { CloseBehavior, DeviceProfile, ExtensionStatus, Share } from "../model/types";
+import type { CloseBehavior, DeviceProfile, RoutingStatus, Share } from "../model/types";
 import { button, el, field, notify, str, submit, tool } from "../ui/dom";
 import { currentWinSize, getCloseBehavior, getHeaderStyle, isWinSizeDefault, resetDesktopWindowSize, setHeaderStyle, syncCloseBehavior } from "../ui/window";
 import { customize } from "./access-dialog";
@@ -260,160 +260,91 @@ export function openSettings(initialSection?: string) {
   let pendingAutoConnect: boolean | null = null;
   let pendingAutoShare: boolean | null = null;
   let pendingCloudBackup: boolean | null = null;
-  let extStatus: ExtensionStatus | undefined;
-  let extError = "";
+  let routing: RoutingStatus | undefined;
+  let routingError = "";
   let checking = false;
-  let enabling = false;
+  let changing: "install" | "uninstall" | undefined;
   let closed = false;
-  let generation = 0;
-  const timers: number[] = [];
 
-  function scheduleChecks() {
-    timers.splice(0).forEach((timer) => window.clearTimeout(timer));
-    for (const delay of [250, 900, 1800]) {
-      timers.push(window.setTimeout(() => void checkRouting(), delay));
-    }
-  }
-
-  function recheckOnReturn() {
-    if (closed || !settingsDialog.open || extStatus?.state === "unsigned") return;
-    void checkRouting();
-    scheduleChecks();
-  }
-
-  async function checkRouting(manual = false) {
-    if (closed || enabling || !settingsDialog.open || extStatus?.state === "unsigned") return;
-    const gen = ++generation;
-    if (manual) {
-      checking = true;
-      refreshSettingsIfOpen();
-    }
-    try {
-      const ext = await invoke<ExtensionStatus>("extension_status");
-      if (gen !== generation) return;
-      extStatus = ext;
-      extError = "";
-      if (ext.state === "active" && !state.busy && (!state.status || state.status.system_routing === false)) {
-        try {
-          const next = await request(state.status ? { op: "status", ui: true } : { op: "attach" }, false);
-          if (gen !== generation || state.busy) return;
-          state.status = next;
-          state.message = "";
-          render(true);
-        } catch {
-          // Keep the verified extension status if the core IPC is still warming up.
-        }
-      }
-    } catch (error) {
-      if (gen === generation) extError = failure(error);
-    } finally {
-      if (gen === generation) {
-        checking = false;
-        refreshSettingsIfOpen();
-      }
-    }
-  }
-
-  async function enableRouting() {
-    if (enabling || state.busy) return;
-    ++generation;
-    enabling = true;
-    checking = false;
-    extError = "";
+  async function checkRouting() {
+    if (closed || changing || checking || !settingsDialog.open) return;
+    checking = true;
     refreshSettingsIfOpen();
-    // act owns the busy guard, launch=true, status/message and main view render.
-    await act({ op: "attach" });
-    enabling = false;
-    if (closed) return;
-    await checkRouting();
-    if (closed) return;
-    if (extStatus?.state === "needs_approval") scheduleChecks();
-    else if (state.message && (!extStatus || ["ready", "active", "needs_setup"].includes(extStatus.state))) {
-      extError = failure(state.message);
-      refreshSettingsIfOpen();
+    try {
+      routing = await invoke<RoutingStatus>("routing_status");
+    } catch (error) {
+      routing = undefined;
+      routingError = failure(error);
+    } finally {
+      checking = false;
+      if (!closed) refreshSettingsIfOpen();
+    }
+  }
+
+  async function changeRouting(action: "install" | "uninstall") {
+    if (changing || checking || state.busy) return;
+    changing = action;
+    state.busy = true;
+    routingError = "";
+    refreshSettingsIfOpen();
+    try {
+      await invoke(action === "install" ? "install_routing" : "uninstall_routing");
+    } catch (error) {
+      routingError = failure(error);
+      if (closed) notify(routingError, true);
+    } finally {
+      try {
+        state.status = await request({ op: "status", ui: true }, false);
+        state.message = "";
+      } catch (error) {
+        routingError ||= failure(error);
+      }
+      state.busy = false;
+      changing = undefined;
+      render(true);
+      await checkRouting();
     }
   }
 
   function routingSection() {
-    const ext = extStatus;
-    const mode = ext?.state;
-    if (mode === "unsigned") {
-      return {
-        id: "routing", label: t("routing_title"), icon: "shield",
-        items: [
-          createSettingsItem({
-            title: t("routing_extension"),
-            sub: el("span", "", t("routing_note_unsigned")),
-            control: el("span", "state-dot", t("routing_unsigned")),
-          }),
-          remoteAccessItem(),
-        ],
-      };
-    }
-    const action = button(t(checking ? "checking_updates" : "routing_recheck"),
-      () => void checkRouting(true), "button ghost");
+    const mode = routing?.state ?? (routingError ? "failed" : undefined);
+    const ready = mode === "ready" || mode === "active";
+    const disabled = !!changing || checking || state.busy;
+    const action = button(t(checking ? "checking_updates" : "routing_recheck"), () => {
+      routingError = "";
+      void checkRouting();
+    }, "button ghost");
     action.dataset.settingFocus = "routing-recheck";
-    action.disabled = checking || enabling;
-    const tone = mode === "active" || mode === "ready" ? "good"
-      : mode === "bad_location" || mode === "failed" ? "bad"
-      : mode && mode !== "needs_setup" ? "warn" : "";
-    const label = mode ? t(`routing_${mode}`) : extError || t("checking_updates");
-    const dot = el("span", `state-dot ${tone}`, label);
-    let control: HTMLElement = dot;
-    let note: HTMLElement | null = null;
-    const openPane = async () => {
-      try {
-        await invoke("open_extension_settings", { pane: ext?.settings_pane });
-        recheckOnReturn();
-      } catch (error) {
-        if (closed) return;
-        extError = failure(error);
-        refreshSettingsIfOpen();
-      }
-    };
-    if (ext?.signed && (ext.can_enable || (mode === "ready" && !state.status))) {
-      const enable = button(t(enabling ? "routing_enabling" : mode === "failed" ? "routing_retry" : "enable_extension"),
-        () => void enableRouting(), "button primary");
-      enable.dataset.settingFocus = "routing-enable";
-      enable.disabled = enabling || checking || state.busy;
-      control = enable;
+    action.disabled = disabled;
+    const tone = ready ? "good" : mode === "outdated" ? "warn" : mode === "failed" ? "bad" : "";
+    const dot = el("span", `state-dot ${tone}`, mode ? t(`routing_${mode}`) : t("checking_updates"));
+    const uninstall = button(t(changing === "uninstall" ? "routing_removing" : "routing_uninstall"), () => {
+      edit(t("routing_confirm"), submit(t("routing_uninstall"), "danger"), () => {
+        editor.close();
+        void changeRouting("uninstall");
+      }, el("p", "", t("routing_confirm_detail")));
+    }, "button ghost text-danger");
+    uninstall.disabled = disabled;
+    uninstall.dataset.settingFocus = "routing-uninstall";
+    const install = button(t(changing === "install" ? "routing_installing" : mode === "outdated"
+      ? "routing_update_helper" : mode === "failed" ? "routing_reinstall" : "routing_install"),
+      () => void changeRouting("install"), "button primary");
+    install.disabled = disabled;
+    install.dataset.settingFocus = "routing-install";
+    const items = [createSettingsItem({
+      title: t("routing_helper"),
+      sub: mode && !ready ? dot : null,
+      control: !mode || ready ? dot : install,
+    })];
+    if (ready) {
+      items.push(createSettingsItem({ title: t("routing_mode"), sub: t("routing_addresses"), monoSub: true, control: uninstall }));
+    } else if (mode === "not_installed") {
+      items.push(remoteAccessItem());
     }
-    if (mode && mode !== "active" && mode !== "ready") {
-      const cls = tone === "bad" ? "is-bad" : tone === "warn" ? "is-warn" : "";
-      note = el("div", `settings-note ${cls}`, el("span", "", t(`routing_note_${mode}`)));
-      if (ext?.signed && ext.can_open_settings && ext.settings_pane) {
-        const primary = mode === "needs_approval";
-        const open = button(t("system_settings"), () => void openPane(), primary ? "button primary" : "button");
-        open.dataset.settingFocus = "routing-settings";
-        open.disabled = enabling;
-        if (primary) control = open;
-        else {
-          note.classList.add("settings-note-row");
-          note.append(open);
-        }
-      }
-    }
-    if (extError && mode) {
-      note ??= el("div", "settings-note is-bad");
-      note.append(el("div", "", extError));
-    }
-    const routed = state.status ? state.status.system_routing !== false : mode === "active";
-    const local = state.status?.system_routing === false;
-    const access = routed ? t("routing_title") : local ? t("routing_forward")
-      : mode === "ready" ? t("routing_ready") : !mode && !extError ? t("checking_updates") : t("routing_needs_setup");
-    const accessTone = routed || mode === "ready" ? "good" : local ? "warn" : "";
-    return {
-      id: "routing", label: t("routing_title"), icon: "shield", action, note,
-      items: [
-        createSettingsItem({ title: t("routing_extension"), sub: control === dot ? null : dot, control }),
-        createSettingsItem({
-          title: t("routing_mode"),
-          sub: routed ? el("span", "", t("routing_addresses")) : local ? el("span", "", t("routing_forward_sub")) : null,
-          monoSub: routed,
-          control: el("span", `state-dot ${accessTone}`.trim(), access),
-        }),
-      ],
-    };
+    const note = routingError ? el("div", "settings-note is-bad", routingError)
+      : mode === "not_installed" ? el("div", "settings-note", t("routing_intro"))
+      : ready && !routing?.dns_ready ? el("div", "settings-note is-warn", t("routing_dns_busy")) : null;
+    return { id: "routing", label: t("routing_title"), icon: "shield", action: mode === "outdated" ? uninstall : action, note, items };
   }
 
   if (desktop) {
@@ -436,11 +367,8 @@ export function openSettings(initialSection?: string) {
     onSectionSelect: (id) => { if (mac && id === "routing") void checkRouting(); },
     onClose: () => {
       closed = true;
-      ++generation;
       ++autoStartGen;
       redrawSettingsFooter = null;
-      window.removeEventListener("focus", recheckOnReturn);
-      timers.forEach((timer) => window.clearTimeout(timer));
     },
     t: (k) => t(k as Parameters<typeof t>[0]),
     theme,
@@ -793,7 +721,6 @@ export function openSettings(initialSection?: string) {
     },
   });
   if (mac) {
-    window.addEventListener("focus", recheckOnReturn);
     void checkRouting();
   }
 }

@@ -151,20 +151,29 @@ async fn core_command(
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-async fn extension_status(window: tauri::Webview) -> Result<macos::ExtensionStatus, String> {
+async fn routing_status(window: tauri::Webview) -> Result<macos::RoutingStatus, String> {
     if window.label() != "main" {
         return Err("unauthorized".into());
     }
-    Ok(macos::extension_status().await)
+    Ok(macos::routing_status().await)
 }
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-async fn open_extension_settings(window: tauri::Webview, pane: Option<String>) -> Result<(), String> {
+async fn install_routing(window: tauri::Webview) -> Result<(), String> {
     if window.label() != "main" {
         return Err("unauthorized".into());
     }
-    macos::open_settings(pane.as_deref())
+    macos::install_routing().await
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn uninstall_routing(window: tauri::Webview) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    macos::uninstall_routing().await
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -393,8 +402,9 @@ pub fn run() {
         cancel_update_download,
         install_update,
         open_release_url,
-        extension_status,
-        open_extension_settings,
+        routing_status,
+        install_routing,
+        uninstall_routing,
         menu_bar_setting,
         auto_start_setting,
         reset_window_bounds,

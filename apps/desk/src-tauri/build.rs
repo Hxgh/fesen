@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=FESEN_NETD_SHA256");
     println!("cargo:rerun-if-changed=tauri.conf.json");
     if let Ok(raw) = std::fs::read_to_string("tauri.conf.json")
         && let Some(ver) = raw.lines().find_map(|line| {
@@ -64,7 +65,7 @@ fn main() {
             .expect("swiftc is required for macOS");
         assert!(
             status.success(),
-            "the Network Extension host did not compile"
+            "the macOS host did not compile"
         );
         let library = out.with_file_name("libfesen_host.a");
         assert!(

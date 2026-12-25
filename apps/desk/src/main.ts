@@ -32,7 +32,7 @@ import { startUpdater } from "./app/updater";
 import { accessIpFor, effectiveKind, toInt } from "./model/net";
 import { syncProbeScope } from "./model/probes";
 import { desktop, forwardFor, loadCollapsed, mac, probes, serviceKey, state } from "./model/state";
-import type { ExtensionStatus, IconName, Reply, Status } from "./model/types";
+import type { IconName, Reply, Status } from "./model/types";
 import { button, el, field, notify, str, submit } from "./ui/dom";
 import { hardenDesktop } from "./kit/panel";
 import { initDesktopWindowSize, initWindowsChrome } from "./ui/window";
@@ -307,26 +307,10 @@ function renderApp(force = false) {
 
   if (!data) {
     const attach = (caption: string) => button(caption, () => void act({ op: "attach" }), "button primary");
-    if (mac && state.message === "extension_permission") {
-      content.replaceChildren(el(
-        "div",
-        "inline-actions",
-        button(t("system_settings"), () => {
-          void invoke("open_extension_settings", { pane: "extensions" })
-            .catch(() => { state.message = "extension_failed"; showError(); });
-        }),
-        attach(t("continue")),
-      ));
-    } else if ((mac && ["extension_unsigned", "extension_restart", "extension_location"].includes(state.message))
-      || ["core_location", "core_missing"].includes(state.message)) {
+    if (["core_location", "core_missing"].includes(state.message)) {
       content.replaceChildren();
     } else {
-      const caption = state.message === "extension_setup"
-        ? t("enable_extension")
-        : state.message === "extension_failed"
-          ? t("retry")
-          : t("open");
-      content.replaceChildren(attach(caption));
+      content.replaceChildren(attach(t("open")));
     }
     return;
   }
@@ -586,25 +570,9 @@ async function boot() {
       schedulePoll();
     }
   };
-  let checkingApproval = false;
-  const awaitingApproval = () => mac && !state.status && !state.busy && state.message === "extension_permission";
-  window.addEventListener("focus", async () => {
+  window.addEventListener("focus", () => {
     void checkLocalNetwork();
     void pollOnce();
-    if (checkingApproval || !awaitingApproval()) return;
-    checkingApproval = true;
-    try {
-      const ext = await invoke<ExtensionStatus>("extension_status");
-      if (awaitingApproval() && (ext.state === "active" || ext.state === "ready" ||
-          (ext.state === "needs_setup" && ext.extension_installed))) {
-        await act({ op: "attach" });
-        refreshSettingsIfOpen();
-      }
-    } catch {
-      // Keep the manual Continue action available if the read-only check fails.
-    } finally {
-      checkingApproval = false;
-    }
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {

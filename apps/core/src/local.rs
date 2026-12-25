@@ -844,7 +844,7 @@ mod tests {
                 metric: 10,
             }],
             addresses,
-            dns: vec![],
+            ..Network::default()
         }
     }
 

@@ -311,7 +311,7 @@ async fn auto_restore_checks_each_target_route_and_gateway() {
                 .collect(),
             lans,
             routes,
-            dns: vec![],
+            ..Network::default()
         };
     };
     let verify = async |core: &Core, expected: &[&str], blocked: bool| {

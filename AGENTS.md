@@ -34,7 +34,7 @@
 | 目标 | 基线 | 本地构建命令 |
 | --- | --- | --- |
 | Windows | Windows 10/11 (x64, `x86-64-v2`) | `powershell -File scripts/build-windows.ps1`（需 MSVC / Windows SDK / WebView2，产 NSIS 安装包） |
-| macOS | macOS 15+ (Apple Silicon) | 正式签名：`bash scripts/build-macos.sh`（配 `FESEN_TEAM_ID/SIGN_ID/HOST_PROFILE/TUNNEL_PROFILE`，`--install` 装至 `/Applications`）；本地测试：`bash scripts/build-macos.sh --unsigned` |
+| macOS | macOS 15+ (Apple Silicon) | `bash scripts/build-macos.sh` 默认 ad-hoc，正式签名配 `FESEN_SIGN_ID`，`--unsigned` 强制 ad-hoc，`--install` 装至 `/Applications`；系统路由由用户在设置中单独授权安装 netd，核心仍以普通用户运行 |
 | Android | Android 13+ (`arm64-v8a`, `minSdk 33`) | 需 JDK 21、Android SDK 36/37 + Build Tools 36.1 + NDK 29；调试：`bash scripts/build-android.sh --debug`；签名配 `FESEN_ANDROID_KEYSTORE*` 跑 `bash scripts/build-android.sh` |
 | 服务端 | Linux Docker (`amd64` / `arm64`) | `docker compose -f deploy/compose.yaml build`（原生跨编译 + `distroless/cc-debian12`，UID `10001:10001`） |
 

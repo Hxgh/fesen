@@ -666,7 +666,7 @@ impl Platform for Windows {
                 marker,
                 lans: lans.into_values().collect(),
                 addresses: ips,
-                dns: vec![],
+                ..Network::default()
             };
             *self.network.write().unwrap() = info.clone();
             Ok(info)
