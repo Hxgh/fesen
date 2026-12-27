@@ -9,9 +9,28 @@ import type { HostOs, HostProbe, Request, ServiceKind, Share, ShareScope } from 
 import { button, dialogHeader, el, field, protocolSelect, str, submit } from "../ui/dom";
 
 function cloneScope(scope: ShareScope): ShareScope {
-  const norm = normalizeScope(scope) as ShareScope;
-  if (norm.mode === "members") return { mode: "members", members: [...norm.members] };
-  return norm.mode === "self" ? { mode: "self" } : { mode: "group" };
+  if (scope.mode === "self") return { mode: "self" };
+  if (scope.mode === "members") {
+    const members = Array.from(new Set(scope.members.map((m) => m.trim()).filter(Boolean))).sort();
+    return { mode: "members", members };
+  }
+  return { mode: "group" };
+}
+
+function draftScopeKey(scope: ShareScope): string {
+  const s = cloneScope(scope);
+  if (s.mode === "members") return `members:${s.members.join(",")}`;
+  return s.mode;
+}
+
+function commonDraftScope(list: { scope: ShareScope }[]): ShareScope | null {
+  if (!list.length) return null;
+  const first = cloneScope(list[0]!.scope);
+  const key = draftScopeKey(first);
+  for (let i = 1; i < list.length; i += 1) {
+    if (draftScopeKey(list[i]!.scope) !== key) return null;
+  }
+  return first;
 }
 
 function validScope(scope: ShareScope | null): scope is ShareScope {
@@ -549,8 +568,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     const chosen = items.filter((i) => i.checked);
     const pool = chosen.length ? chosen : items;
     if (!pool.length) return;
-    const shared = commonScope(pool) as ShareScope | null;
-    hostScope = shared ? cloneScope(shared) : null;
+    hostScope = commonDraftScope(pool);
   }
 
   function effectiveHostOs(): HostOs | null {
@@ -811,7 +829,15 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     }
 
     const renderPortScopeBadge = (item: DraftPort, slot: HTMLElement) => {
-      const badge = scopeBadge(item.scope, { zh: isZh(), showGroup: true, interactive: true }) as HTMLButtonElement | null;
+      let badge: HTMLButtonElement | null;
+      if (item.scope.mode === "members" && item.scope.members.length === 0) {
+        badge = el("button", "scope-tag is-members is-btn", icon("users"), el("span", "scope-tag-text", t("scope_members"))) as HTMLButtonElement;
+        badge.type = "button";
+        badge.title = t("scope_need_member");
+        badge.setAttribute("aria-label", t("scope_need_member"));
+      } else {
+        badge = scopeBadge(item.scope, { zh: isZh(), showGroup: true, interactive: true }) as HTMLButtonElement | null;
+      }
       if (!badge) {
         slot.replaceChildren();
         return;
