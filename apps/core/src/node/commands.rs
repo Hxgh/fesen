@@ -163,8 +163,14 @@ impl Core {
                 auto_connect,
                 auto_share,
                 cloud_backup,
+                default_scope,
             } => {
                 self.touch_ui();
+                if let Some(scope) = &default_scope
+                    && !matches!(scope, fesen_proto::ShareScope::Group | fesen_proto::ShareScope::SelfOnly)
+                {
+                    return Err(Code::Invalid);
+                }
                 self.edit(|local| {
                     if let Some(v) = auto_connect {
                         local.auto_connect = v;
@@ -174,6 +180,9 @@ impl Core {
                     }
                     if let Some(v) = cloud_backup {
                         local.set_cloud_backup(v)?;
+                    }
+                    if let Some(scope) = default_scope {
+                        local.set_default_scope(scope)?;
                     }
                     Ok(())
                 })?;
@@ -429,9 +438,19 @@ impl Core {
                 http,
                 kind,
                 host_os,
+                scope,
                 republish,
             } => {
                 let id = id.unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>()));
+                let member = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .local
+                    .active_member()
+                    .ok_or(Code::Unauthorized)?
+                    .to_owned();
+                let scope = scope.checked_for_owner(&member)?;
                 let effective_http = match kind {
                     Some(k) => k == ServiceKind::Http,
                     None => http,
@@ -444,6 +463,7 @@ impl Core {
                     http: effective_http,
                     kind,
                     host_os,
+                    scope,
                 }
                 .checked()?;
                 if follow_local && rule.single_ip() != self.network().unique_local_ipv4() {
@@ -452,19 +472,27 @@ impl Core {
                 if !matches!(rule.effective_kind(), ServiceKind::Ssh | ServiceKind::Rdp) {
                     rule.host_os = None;
                 }
-                let (was_sharing, unchanged) = {
+                let (was_sharing, unchanged, scope_only) = {
                     let state = self.state.lock().unwrap();
                     let sharing = state.sharing.contains_key(&id);
-                    let unchanged = state
-                        .local
-                        .shares()
-                        .iter()
-                        .find(|s| s.id == id)
-                        .is_some_and(|old| old == &rule);
-                    (sharing, unchanged)
+                    let old = state.local.shares().iter().find(|s| s.id == id);
+                    let unchanged = old.is_some_and(|old| old == &rule);
+                    let scope_only = old.is_some_and(|old| {
+                        old.scope != rule.scope
+                            && old.follow_local == rule.follow_local
+                            && old.name == rule.name
+                            && old.rules == rule.rules
+                            && old.http == rule.http
+                            && old.kind == rule.kind
+                            && old.host_os == rule.host_os
+                    });
+                    (sharing, unchanged, scope_only)
                 };
                 if unchanged {
                     return Ok(());
+                }
+                if was_sharing && republish && scope_only {
+                    return self.set_scope(vec![id], rule.scope).await;
                 }
                 if was_sharing {
                     self.share(id.clone(), false).await?;
@@ -530,6 +558,7 @@ impl Core {
             }
             Command::Share { id, enabled } => self.share(id, enabled).await,
             Command::ShareMany { ids, enabled } => self.share_many(ids, enabled).await,
+            Command::SetScope { ids, scope } => self.set_scope(ids, scope).await,
             Command::Remove { id } => self.remove_shares(vec![id]).await,
             Command::RemoveMany { ids } => self.remove_shares(ids).await,
             Command::Customize {

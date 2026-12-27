@@ -195,6 +195,18 @@ pub fn is_admin(db: &Connection, name: &str) -> bool {
         .is_ok()
 }
 
+pub fn enabled_members(db: &Connection) -> Vec<String> {
+    let Ok(mut stmt) =
+        db.prepare_cached("SELECT name FROM users WHERE disabled=0 ORDER BY name ASC")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
 pub fn authorize_device(
     db: &Connection,
     cert: &[u8],

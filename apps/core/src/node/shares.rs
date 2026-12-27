@@ -5,8 +5,8 @@ use super::{
 use crate::{control::Link, platform::Network, probe};
 use fesen_acl::Rules;
 use fesen_proto::{
-    Call, Code, DeviceProfile, HostOs, MemberPref, Publication, ServiceKind, View, valid_id,
-    valid_label,
+    Call, Code, DeviceProfile, HostOs, MemberPref, Publication, ServiceKind, ShareScope, View,
+    valid_id, valid_label,
 };
 use std::{collections::HashSet, net::Ipv4Addr, sync::Arc};
 
@@ -247,6 +247,111 @@ impl Core {
         Ok(())
     }
 
+    pub(super) async fn set_scope(
+        self: &Arc<Self>,
+        ids: Vec<String>,
+        scope: ShareScope,
+    ) -> Result<(), Code> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for id in ids {
+            if !valid_id(&id) {
+                return Err(Code::Invalid);
+            }
+            if seen.insert(id.clone()) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() || unique.len() > 32 {
+            return Err(Code::Invalid);
+        }
+        let (member, scope, link, active_to_drop, to_publish) = {
+            let mut state = self.state.lock().unwrap();
+            let member = state
+                .local
+                .active_member()
+                .ok_or(Code::Unauthorized)?
+                .to_owned();
+            let scope = scope.checked_for_owner(&member)?;
+            let mut next = state.local.clone();
+            let shares = next.shares_mut()?;
+            if unique.iter().any(|id| !shares.iter().any(|s| &s.id == id)) {
+                return Err(Code::Invalid);
+            }
+            for share in shares.iter_mut() {
+                if seen.contains(&share.id) {
+                    share.scope = scope.clone();
+                }
+            }
+            next.save(&self.dir)?;
+            state.local = next;
+
+            let mut active_to_drop = Vec::new();
+            let mut to_publish = Vec::new();
+            for id in &unique {
+                if let Some(sharing) = state.sharing.get_mut(id) {
+                    sharing.publication.scope = scope.clone();
+                    active_to_drop.push(id.clone());
+                    to_publish.push((id.clone(), sharing.publication.clone()));
+                }
+            }
+            (member, scope, state.link.clone(), active_to_drop, to_publish)
+        };
+        for id in &active_to_drop {
+            self.traffic.drop_unauthorized_flows(id, &member, &scope);
+        }
+        let mut first_error = None;
+        if let Some(link) = link
+            && !to_publish.is_empty()
+        {
+            let results = futures_util::future::join_all(to_publish.into_iter().map(
+                |(id, service)| {
+                    let link = link.clone();
+                    async move {
+                        let res = link.call(Call::Publish { service }).await;
+                        (id, res)
+                    }
+                },
+            ))
+            .await;
+            let mut failed_ids = Vec::new();
+            for (id, res) in results {
+                if let Err(err) = res {
+                    failed_ids.push(id);
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+            if !failed_ids.is_empty() {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    let mut next = state.local.clone();
+                    for id in &failed_ids {
+                        next.record_share_active(id, None);
+                        if Self::is_link(&state, &link)
+                            && let Some(share) = state.sharing.remove(id)
+                        {
+                            share.cancel.cancel();
+                        }
+                    }
+                    let _ = next.save(&self.dir);
+                    state.local = next;
+                    state.auto_share_blocked &=
+                        state.sharing.len() < state.local.active_share_count();
+                }
+                let _ = futures_util::future::join_all(failed_ids.into_iter().map(|id| {
+                    let link = link.clone();
+                    async move { link.call(Call::Unpublish { id }).await }
+                }))
+                .await;
+            }
+        }
+        self.push_profile_bg();
+        self.changed();
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub(super) async fn save_host(&self, update: HostUpdate) -> Result<(), Code> {
         let HostUpdate {
             ip,
@@ -254,7 +359,7 @@ impl Core {
             old_ip,
             name,
             host_os,
-            services,
+            mut services,
             publish,
             replace,
             old_host_name,
@@ -300,6 +405,10 @@ impl Core {
 
         let (remove_ids, stop_before_update_ids) = {
             let state = self.state.lock().unwrap();
+            let owner = state.local.active_member().ok_or(Code::Unauthorized)?;
+            for svc in &mut services {
+                svc.scope = std::mem::take(&mut svc.scope).checked_for_owner(owner)?;
+            }
             if migrating_ip
                 && state
                     .local
@@ -340,6 +449,7 @@ impl Core {
                             || next_name != &share.name
                             || share.effective_kind() != svc.kind
                             || share.host_os != next_os
+                            || share.scope != svc.scope
                         {
                             stop_ids.push(share.id.clone());
                         }
@@ -413,6 +523,7 @@ impl Core {
                         } else {
                             None
                         };
+                        share.scope = svc.scope.clone();
                         if stop_set.contains(share.id.as_str()) {
                             republish_ids.push(share.id.clone());
                         } else if publish {
@@ -433,6 +544,7 @@ impl Core {
                             } else {
                                 None
                             },
+                            scope: svc.scope.clone(),
                         }
                         .checked()?;
                         publish_ids.push(id);
@@ -649,9 +761,14 @@ impl Core {
                 }
             }
             state.latest = services.iter().map(|o| o.service.id.clone()).collect();
-            let changed = first_view || services != state.view;
-            if changed {
+            let members_changed = view.members != state.members;
+            let services_changed = services != state.view;
+            let changed = first_view || services_changed || members_changed;
+            if services_changed {
                 state.view = services;
+            }
+            if members_changed {
+                state.members = view.members;
             }
             changed
         };

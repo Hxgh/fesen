@@ -313,7 +313,7 @@
   flex: 1;
   overflow: hidden;
 }
-.flat-main > :is(.tag-ico, .target-os-pill) { align-self: center; }
+.flat-main > :is(.tag-ico, .target-os-pill, .local-tag, .scope-tag) { align-self: center; }
 .flat-addr {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;

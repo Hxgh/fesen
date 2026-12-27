@@ -1,14 +1,24 @@
-import { t } from "../i18n";
+import { isZh, t } from "../i18n";
 import { osBadge, targetOsPill } from "../../../../packages/ui/icons.js";
-import { meaningfulHostName, resolveHostOs, singleIp } from "../../../../packages/ui/host-card.js";
+import { commonScope, meaningfulHostName, resolveHostOs, scopeBadge, singleIp } from "../../../../packages/ui/host-card.js";
 import { openPopoverMenu } from "../../../../packages/ui/popover.js";
 import { act, toggleCollapsed } from "../app/runtime";
-import { confirmConnectAndShare, confirmRemoveHost, openAddShare, shareEditAction } from "../dialogs/share-dialog";
+import { confirmConnectAndShare, confirmRemoveHost, openAddShare, openScopeDialog, shareEditAction } from "../dialogs/share-dialog";
 import { effectiveKind, endpoint, kindBadgeText, ranges } from "../model/net";
 import { isActiveShare, isCollapsed } from "../model/state";
-import type { HostOs, Share, Status } from "../model/types";
+import type { HostOs, Share, ShareScope, Status } from "../model/types";
 import { collapseToggle, el, makeToggle, tool } from "../ui/dom";
 import { rowActions } from "./service-actions";
+
+function localScopeButton(scope: ShareScope | undefined, targets: Share[], titleDetail?: string): HTMLElement | null {
+  const badge = scopeBadge(scope, { zh: isZh(), showGroup: true, interactive: true }) as HTMLButtonElement | null;
+  if (!badge) return null;
+  badge.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openScopeDialog(targets, titleDetail);
+  });
+  return badge;
+}
 
 export type LocalEntry =
   | { grouped: true; ip: string; items: Share[] }
@@ -26,6 +36,11 @@ function buildLocalHostMore(ip: string, cleanName: string, items: Share[]) {
         label: t("manage_host"),
         onSelect: () => openAddShare({ ip, name: cleanName }),
       },
+      {
+        icon: "lock",
+        label: t("scope_change_action"),
+        onSelect: () => openScopeDialog(items, cleanName || ip),
+      },
       { sep: true },
       {
         icon: "close",
@@ -40,7 +55,14 @@ function buildLocalHostMore(ip: string, cleanName: string, items: Share[]) {
   return hostMore;
 }
 
-function buildLocalHostPorts(ip: string, items: Share[], data: Status, rawHostName: string, hostOs: HostOs | null) {
+function buildLocalHostPorts(
+  ip: string,
+  items: Share[],
+  data: Status,
+  rawHostName: string,
+  hostOs: HostOs | null,
+  showPerPortScope: boolean,
+) {
   return items.map((s) => {
     const kind = effectiveKind(s);
     const active = isActiveShare(s.id, data);
@@ -53,6 +75,7 @@ function buildLocalHostPorts(ip: string, items: Share[], data: Status, rawHostNa
     );
     const rawSub = s.name !== rawHostName ? meaningfulHostName(s.name, ip, hostOs) : "";
     const subName = rawSub.toUpperCase() === kindBadgeText(kind) ? "" : rawSub;
+    const scopeEl = showPerPortScope ? localScopeButton(s.scope, [s], s.name) : null;
     const row = el(
       "div",
       "port-row",
@@ -61,6 +84,7 @@ function buildLocalHostPorts(ip: string, items: Share[], data: Status, rawHostNa
         "port-main",
         el("span", "port-num", portText),
         el("span", "proto-tag", kindBadgeText(kind)),
+        ...(scopeEl ? [scopeEl] : []),
         ...(subName ? [el("span", "port-subname", subName)] : []),
       ),
       el("div", "port-actions", publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),
@@ -84,9 +108,11 @@ function mineSubSingleRow(s: Share, data: Status) {
   const os = resolveHostOs([s]) as HostOs | null;
   const subtitle = ip ? meaningfulHostName(s.name, ip, os) : s.name;
   const hostOsPill = targetOsPill(os);
+  const scopeEl = localScopeButton(s.scope, [s], s.name);
   const tags: HTMLElement[] = [];
   if (hostOsPill) tags.push(hostOsPill);
   if (kind !== "tcp") tags.push(el("span", "proto-tag", kindBadgeText(kind)));
+  if (scopeEl) tags.push(scopeEl);
   const row = el(
     "div",
     "device-sub-row",
@@ -110,6 +136,8 @@ function mineSubHostBlock(ip: string, items: Share[], data: Status, forceExpand 
   const activeCount = items.filter((s) => isActiveShare(s.id, data)).length;
   const allActive = activeCount === items.length;
   const partial = activeCount > 0 && activeCount < items.length;
+  const sharedScope = commonScope(items) as ShareScope | null;
+  const hostScopeBtn = sharedScope ? localScopeButton(sharedScope, items, cleanName || ip) : null;
 
   const hostMore = buildLocalHostMore(ip, cleanName, items);
   const master = makeToggle(
@@ -137,9 +165,9 @@ function mineSubHostBlock(ip: string, items: Share[], data: Status, forceExpand 
     "div",
     "host-sub-head",
     collapseToggle(key, expanded, "", toggleCollapsed, info),
-    el("div", "host-controls", master, hostMore),
+    el("div", "host-controls", ...(hostScopeBtn ? [hostScopeBtn] : []), master, hostMore),
   );
-  const portsWrap = el("div", "host-sub-ports", ...buildLocalHostPorts(ip, items, data, rawHostName, hostOs));
+  const portsWrap = el("div", "host-sub-ports", ...buildLocalHostPorts(ip, items, data, rawHostName, hostOs, !sharedScope));
   portsWrap.dataset.ports = String(items.length);
   if (items.length >= 9) portsWrap.dataset.many = "1";
   portsWrap.hidden = !expanded;
@@ -210,6 +238,7 @@ export function flatMineRow(s: Share, data: Status, localIpOs?: Map<string, Host
   const os = ((ip ? localIpOs?.get(ip) : null) ?? resolveHostOs([s])) as HostOs | null;
   const subtitle = ip ? meaningfulHostName(s.name, ip, os) : s.name;
   const hostOsPill = targetOsPill(os);
+  const scopeEl = localScopeButton(s.scope, [s], s.name);
   const devName = data.device_name?.trim() || "";
   const subParts: (HTMLElement | string)[] = [];
   if (subtitle) subParts.push(el("span", "flat-sub-name", subtitle));
@@ -227,6 +256,7 @@ export function flatMineRow(s: Share, data: Status, localIpOs?: Map<string, Host
       el("span", "local-tag", t("badge_local")),
       ...(hostOsPill ? [hostOsPill] : []),
       ...(kind !== "tcp" ? [el("span", "proto-tag", kindBadgeText(kind))] : []),
+      ...(scopeEl ? [scopeEl] : []),
       ...(subParts.length ? [el("span", "flat-sub", ...subParts)] : []),
     ),
     el("div", "service-actions", publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),

@@ -1,13 +1,17 @@
-import { t } from "../i18n";
+import { isZh, t } from "../i18n";
 import { icon, osBadge, targetOsPill } from "../../../../packages/ui/icons.js";
-import { groupByHost, meaningfulHostName, resolveHostOs, singleIp } from "../../../../packages/ui/host-card.js";
+import { commonScope, groupByHost, meaningfulHostName, resolveHostOs, scopeBadge, singleIp } from "../../../../packages/ui/host-card.js";
 import { toggleCollapsed } from "../app/runtime";
 import { customize } from "../dialogs/access-dialog";
 import { accessIpFor, effectiveKind, endpoint, kindBadgeText, ranges, sourceText, toInt } from "../model/net";
 import { isCollapsed, labelFor, probes, serviceKey, state } from "../model/state";
-import type { HostOs, Label, Offering, SourceInfo, Status } from "../model/types";
+import type { HostOs, Label, Offering, ShareScope, SourceInfo, Status } from "../model/types";
 import { collapseToggle, el } from "../ui/dom";
 import { hostProbeBadge, portConflictIcon, portConflictPill, probeVisual, rowActions } from "./service-actions";
+
+function remoteScopeBadge(scope: ShareScope | undefined, member: string, currentMember: string | null): HTMLElement | null {
+  return scopeBadge(scope, { zh: isZh(), redacted: member !== currentMember, showGroup: false });
+}
 
 export type HostEntry =
   | { grouped: true; ip: string; items: Offering[] }
@@ -37,6 +41,7 @@ function buildRemotePortRows(
   hostOs: HostOs | null,
   rawHostName: string,
   labels: (Label | undefined)[],
+  showPerPortScope: boolean,
 ) {
   return items.map((service, idx) => {
     const kind = effectiveKind(service);
@@ -47,6 +52,7 @@ function buildRemotePortRows(
     const rowRawName = label?.remark || service.name;
     const rawSub = rowRawName !== rawHostName ? meaningfulHostName(rowRawName, ip, hostOs) : "";
     const subName = rawSub.toUpperCase() === kindBadgeText(kind) ? "" : rawSub;
+    const scopeEl = showPerPortScope ? remoteScopeBadge(service.scope, service.member, data.member) : null;
     const fwdInline = singleFwd && singleFwd.error !== "conflict"
       ? el("span", "fwd-inline", icon("cornerRight"), `:${singleFwd.local_port}` === portText ? "127.0.0.1" : `127.0.0.1:${singleFwd.local_port}`)
       : null;
@@ -63,6 +69,7 @@ function buildRemotePortRows(
         "port-main",
         el("span", "port-num", portText),
         el("span", "inline-tags", el("span", "proto-tag", kindBadgeText(kind)), ...(httpTag ? [httpTag] : [])),
+        ...(scopeEl ? [scopeEl] : []),
         ...(singleFwd?.error === "conflict"
           ? [portConflictIcon(singleFwd)]
           : fwdInline
@@ -107,11 +114,13 @@ function groupSubSingleRow(service: Offering, data: Status, routing: boolean) {
   }
 
   const hostOsPill = targetOsPill(os);
+  const scopeEl = remoteScopeBadge(service.scope, service.member, data.member);
   const coreTags: HTMLElement[] = [];
   if (hostOsPill) coreTags.push(hostOsPill);
   if (kind !== "tcp") coreTags.push(el("span", "proto-tag", kindBadgeText(kind)));
   if (httpTag) coreTags.push(httpTag);
   const tags: HTMLElement[] = coreTags.length ? [el("span", "inline-tags", ...coreTags)] : [];
+  if (scopeEl) tags.push(scopeEl);
   if (singleFwd?.error === "conflict") {
     tags.push(portConflictIcon(singleFwd));
   } else if (!singleFwd && overlapped) {
@@ -155,6 +164,8 @@ function groupSubHostBlock(owner: string, ip: string, items: Offering[], data: S
   const probed = items.map((s) => probes.get(serviceKey(s)));
   const hostOs = resolveHostOs(items, probed.map((p) => p?.result?.hostOs)) as HostOs | null;
   const cleanName = meaningfulHostName(rawHostName, ip, hostOs);
+  const sharedScope = commonScope(items) as ShareScope | null;
+  const hostScopeEl = sharedScope ? remoteScopeBadge(sharedScope, items[0]!.member, data.member) : null;
 
   const probeAll = hostProbeBadge(items, data, routing);
 
@@ -163,6 +174,7 @@ function groupSubHostBlock(owner: string, ip: string, items: Offering[], data: S
   const titleParts: HTMLElement[] = [
     el("p", "endpoint", firstAccess),
     ...(hostOsPill ? [hostOsPill] : []),
+    ...(hostScopeEl ? [hostScopeEl] : []),
     ...(!hasHealth ? [el("span", "count", String(items.length))] : []),
   ];
   if (overlapped) {
@@ -194,7 +206,7 @@ function groupSubHostBlock(owner: string, ip: string, items: Offering[], data: S
     collapseToggle(key, expanded, "", toggleCollapsed, info),
     ...(probeAll ? [el("div", "host-controls", probeAll)] : []),
   );
-  const portsWrap = el("div", "host-sub-ports", ...buildRemotePortRows(ip, items, data, routing, firstAccess, hostOs, rawHostName, labels));
+  const portsWrap = el("div", "host-sub-ports", ...buildRemotePortRows(ip, items, data, routing, firstAccess, hostOs, rawHostName, labels, !sharedScope));
   portsWrap.dataset.ports = String(items.length);
   if (items.length >= 9) portsWrap.dataset.many = "1";
   portsWrap.hidden = !expanded;
@@ -313,6 +325,8 @@ export function flatRemoteRow(
   if (kind !== "tcp") protoTags.push(el("span", "proto-tag", kindBadgeText(kind)));
   if (httpTag) protoTags.push(httpTag);
   if (protoTags.length) tags.push(el("span", "inline-tags", ...protoTags));
+  const scopeEl = remoteScopeBadge(service.scope, service.member, data.member);
+  if (scopeEl) tags.push(scopeEl);
   if (singleFwd?.error === "conflict") {
     tags.push(portConflictIcon(singleFwd));
   } else if (!singleFwd && overlapped) {

@@ -1,12 +1,258 @@
-import { failure, t } from "../i18n";
-import { createIconButton, targetOsPill } from "../../../../packages/ui/icons.js";
-import { meaningfulHostName, singleIp, singlePort } from "../../../../packages/ui/host-card.js";
-import { closePopoverMenu } from "../../../../packages/ui/popover.js";
+import { failure, isZh, t } from "../i18n";
+import { createIconButton, icon, targetOsPill } from "../../../../packages/ui/icons.js";
+import { commonScope, meaningfulHostName, normalizeScope, scopeBadge, singleIp, singlePort } from "../../../../packages/ui/host-card.js";
+import { closePopoverMenu, openPopoverMenu } from "../../../../packages/ui/popover.js";
 import { act, applyJoinLink, edit, editor, render, request, showDialog, showError, syncBrand } from "../app/runtime";
 import { effectiveKind, endpoint, inferDefaultKind, inputRanges, isUsableHostIp, parsePortEntries, ranges } from "../model/net";
 import { isActiveShare, state } from "../model/state";
-import type { HostOs, HostProbe, Request, ServiceKind, Share } from "../model/types";
+import type { HostOs, HostProbe, Request, ServiceKind, Share, ShareScope } from "../model/types";
 import { button, dialogHeader, el, field, protocolSelect, str, submit } from "../ui/dom";
+
+function cloneScope(scope: ShareScope): ShareScope {
+  const norm = normalizeScope(scope) as ShareScope;
+  if (norm.mode === "members") return { mode: "members", members: [...norm.members] };
+  return norm.mode === "self" ? { mode: "self" } : { mode: "group" };
+}
+
+function validScope(scope: ShareScope | null): scope is ShareScope {
+  if (!scope) return false;
+  return scope.mode !== "members" || scope.members.length > 0;
+}
+
+type SelectableMember = { name: string; online: boolean; missing: boolean };
+
+function selectableMembers(selected: string[]): SelectableMember[] {
+  const selfName = state.status?.member ?? "";
+  const seen = new Set<string>();
+  const list: SelectableMember[] = [];
+  for (const m of state.status?.members ?? []) {
+    if (!m.name || m.name === selfName || seen.has(m.name)) continue;
+    seen.add(m.name);
+    list.push({ name: m.name, online: m.online === true, missing: false });
+  }
+  list.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  const extras: SelectableMember[] = [];
+  for (const name of selected) {
+    if (!name || name === selfName || seen.has(name)) continue;
+    seen.add(name);
+    extras.push({ name, online: false, missing: true });
+  }
+  extras.sort((a, b) => a.name.localeCompare(b.name));
+  return [...list, ...extras];
+}
+
+function createMemberTray(
+  selected: string[],
+  disabled: boolean,
+  onChange: (next: string[]) => void,
+  filterState?: { q: string },
+): HTMLElement {
+  const members = selectableMembers(selected);
+  const selectedSet = new Set(selected);
+  const tray = el("div", "scope-members");
+
+  if (!members.length) {
+    tray.append(el("p", "scope-empty", t("scope_no_members")));
+    return tray;
+  }
+
+  const chipsWrap = el("div", "scope-members-list");
+  const chips: { name: string; node: HTMLButtonElement }[] = [];
+
+  for (const m of members) {
+    const active = selectedSet.has(m.name);
+    const chip = el("button", `member-chip${m.missing ? " is-missing" : ""}`) as HTMLButtonElement;
+    chip.type = "button";
+    chip.disabled = disabled;
+    chip.setAttribute("aria-pressed", String(active));
+    if (m.missing) chip.title = t("scope_member_offline");
+    if (m.online) {
+      const dot = el("span", "member-dot good");
+      dot.setAttribute("aria-hidden", "true");
+      chip.append(dot);
+    }
+    chip.append(el("span", "member-chip-name", m.name));
+    chip.addEventListener("click", () => {
+      if (selectedSet.has(m.name)) selectedSet.delete(m.name);
+      else selectedSet.add(m.name);
+      chip.setAttribute("aria-pressed", String(selectedSet.has(m.name)));
+      const next = [...selectedSet].sort();
+      hintEl.hidden = next.length > 0;
+      onChange(next);
+    });
+    chips.push({ name: m.name, node: chip });
+    chipsWrap.append(chip);
+  }
+
+  const applyFilter = (q: string) => {
+    const norm = q.trim().toLowerCase();
+    for (const c of chips) c.node.hidden = !!norm && !c.name.toLowerCase().includes(norm);
+  };
+
+  if (members.length > 8) {
+    const filter = el("input", "scope-filter") as HTMLInputElement;
+    filter.type = "search";
+    filter.placeholder = t("scope_filter_members");
+    filter.setAttribute("aria-label", t("scope_filter_members"));
+    filter.spellcheck = false;
+    filter.disabled = disabled;
+    if (filterState?.q) filter.value = filterState.q;
+    filter.addEventListener("input", () => {
+      if (filterState) filterState.q = filter.value;
+      applyFilter(filter.value);
+    });
+    tray.append(filter);
+    applyFilter(filter.value);
+  }
+
+  tray.append(chipsWrap);
+  const hintEl = el("p", "scope-hint is-warn", t("scope_need_member"));
+  hintEl.hidden = selectedSet.size > 0;
+  tray.append(hintEl);
+  return tray;
+}
+
+function createScopePicker(opts: {
+  value: ShareScope | null;
+  allowMixed?: boolean;
+  disabled?: boolean;
+  onChange: (next: ShareScope) => void;
+}): HTMLElement {
+  let current: ShareScope | null = opts.value ? cloneScope(opts.value) : null;
+  let lastMembers: string[] = current?.mode === "members" ? [...current.members] : [];
+  const filterState = { q: "" };
+  const root = el("div", "field-group scope-picker");
+
+  function draw() {
+    const mixed = !!opts.allowMixed && current === null;
+    const head = el("div", "host-ip-head", el("span", "field-label", t("scope_label")));
+    if (mixed) head.append(el("span", "scope-hint", t("scope_keep_per_port")));
+
+    const seg = el("div", "segmented scope-seg");
+    seg.setAttribute("role", "radiogroup");
+    seg.setAttribute("aria-label", t("scope_label"));
+
+    const modes: Array<{ mode: ShareScope["mode"]; iconName: "lock" | "users" | "globe"; label: string }> = [
+      { mode: "self", iconName: "lock", label: t("scope_self") },
+      { mode: "members", iconName: "users", label: t("scope_members") },
+      { mode: "group", iconName: "globe", label: t("scope_group") },
+    ];
+
+    for (const item of modes) {
+      const active = current?.mode === item.mode;
+      const btn = el("button", active ? "active" : "") as HTMLButtonElement;
+      btn.type = "button";
+      btn.disabled = !!opts.disabled;
+      btn.dataset.scopeMode = item.mode;
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", String(active));
+      btn.append(icon(item.iconName), el("span", "", item.label));
+      btn.addEventListener("click", () => {
+        if (item.mode === "self") current = { mode: "self" };
+        else if (item.mode === "group") current = { mode: "group" };
+        else current = { mode: "members", members: [...lastMembers] };
+        opts.onChange(cloneScope(current));
+        draw();
+      });
+      seg.append(btn);
+    }
+
+    const parts: HTMLElement[] = [head, seg];
+    if (current?.mode === "members") {
+      parts.push(createMemberTray(current.members, !!opts.disabled, (next) => {
+        lastMembers = [...next];
+        current = { mode: "members", members: [...next] };
+        opts.onChange(cloneScope(current));
+      }, filterState));
+    }
+    root.replaceChildren(...parts);
+  }
+
+  draw();
+  return root;
+}
+
+export function openScopeDialog(shares: Share[], titleDetail?: string) {
+  if (!shares.length) return;
+  closePopoverMenu();
+  state.message = "";
+  const initial = commonScope(shares) as ShareScope | null;
+  let current: ShareScope | null = initial ? cloneScope(initial) : null;
+  const anyActive = shares.some((s) => isActiveShare(s.id, state.status));
+
+  const card = el("div", "confirm-card");
+  if (shares.length === 1) {
+    const share = shares[0]!;
+    const addr = endpoint(share.rules.ips, share.rules.ports);
+    const ip = singleIp(share);
+    const trimmedName = share.name.trim();
+    const cleanName = ip
+      ? meaningfulHostName(trimmedName, ip, share.host_os ?? null)
+      : (trimmedName !== addr ? trimmedName : "");
+    const headRight = el(
+      "span",
+      "inline-tags",
+      ...(anyActive ? [el("span", "state-dot good", t("published"))] : []),
+      el("span", "proto-tag", effectiveKind(share).toUpperCase()),
+    );
+    card.append(el("div", "confirm-head", el("span", "confirm-addr", addr), headRight));
+    if (cleanName) card.append(el("span", "confirm-name", cleanName));
+  } else {
+    const sorted = [...shares].sort((a, b) => (a.rules.ports[0]?.start ?? 0) - (b.rules.ports[0]?.start ?? 0));
+    const headLabel = titleDetail?.trim() || singleIp(shares[0]!) || "";
+    card.append(
+      el(
+        "div",
+        "confirm-head",
+        el("span", "confirm-addr", headLabel),
+        el("span", "count", t("ports_count").replace("{n}", String(shares.length))),
+      ),
+      el("div", "confirm-ports", ...sorted.map((s) => {
+        const active = isActiveShare(s.id, state.status);
+        return el("span", "confirm-port", ...(active ? [el("span", "confirm-port-dot")] : []), `:${ranges(s.rules.ports)}`);
+      })),
+    );
+  }
+
+  const saveBtn = button(t("save"), () => {
+    if (!validScope(current)) {
+      state.message = "";
+      return;
+    }
+    void act({
+      op: "set_scope",
+      ids: shares.map((s) => s.id),
+      scope: cloneScope(current),
+    }, () => editor.close());
+  }, "button primary");
+  const syncSave = () => {
+    saveBtn.disabled = state.busy || !validScope(current);
+  };
+
+  const picker = createScopePicker({
+    value: current,
+    allowMixed: initial === null && shares.length > 1,
+    onChange: (next) => {
+      current = next;
+      syncSave();
+    },
+  });
+  syncSave();
+
+  const nodes: HTMLElement[] = [card, picker];
+  if (anyActive) {
+    nodes.push(el("p", "scope-notice", t("scope_narrow_notice")));
+  }
+  showDialog(
+    t("scope_change_title"),
+    nodes,
+    [button(t("cancel"), () => { if (!state.busy) editor.close(); }, "button"), saveBtn],
+    true,
+  );
+}
 
 export function confirmRemoveShare(share: Share) {
   state.message = "";
@@ -70,8 +316,22 @@ export function confirmRemoveHost(ip: string, cleanName: string, items: Share[])
 export function editShare(share?: Share) {
   state.message = "";
   const currentKind = share ? effectiveKind(share) : "tcp";
+  let currentScope: ShareScope = cloneScope(
+    (share ? normalizeScope(share.scope) : normalizeScope(state.status?.default_scope)) as ShareScope,
+  );
   const wasActive = !!share && isActiveShare(share.id, state.status);
   let republishChecked = wasActive && !!state.status?.online;
+  const saveBtn = submit(t("save"));
+  const syncSave = () => {
+    saveBtn.disabled = state.busy || !validScope(currentScope);
+  };
+  const scopePicker = createScopePicker({
+    value: currentScope,
+    onChange: (next) => {
+      currentScope = next;
+      syncSave();
+    },
+  });
   const rows: HTMLElement[] = [
     field(t("service_name"), "name", share?.name ?? "", { required: true, maxLength: 64 }),
     field(t("ipv4"), "ips", share ? inputRanges(share.rules.ips) : "", {
@@ -85,6 +345,7 @@ export function editShare(share?: Share) {
       placeholder: "80, 8000-8008",
     }),
     el("label", "", t("protocol_type"), protocolSelect(currentKind)),
+    scopePicker,
   ];
   const follow = el("input");
   const localIp = state.status?.local_ipv4;
@@ -105,7 +366,9 @@ export function editShare(share?: Share) {
     repubCheck.addEventListener("change", () => { republishChecked = repubCheck.checked; });
     rows.push(el("label", "check-row", repubCheck, t("republish_on_save")));
   }
-  const controls = edit(t(share ? "edit_share" : "new_share"), submit(t("save")), (data) => {
+  syncSave();
+  const controls = edit(t(share ? "edit_share" : "new_share"), saveBtn, (data) => {
+    if (!validScope(currentScope)) return;
     const kind = str(data, "kind") as ServiceKind;
     void act({
       op: "save",
@@ -117,6 +380,7 @@ export function editShare(share?: Share) {
       http: kind === "http",
       kind,
       host_os: share?.host_os ?? null,
+      scope: cloneScope(currentScope),
       republish: wasActive ? republishChecked : false,
     }, () => editor.close());
   }, ...rows);
@@ -196,6 +460,7 @@ type DraftPort = {
   spec: string;
   port?: number;
   kind: ServiceKind;
+  scope: ShareScope;
   checked: boolean;
   saved: boolean;
   active?: boolean;
@@ -224,6 +489,9 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
   let publishNow = !!state.status?.online;
   let dialogOpen = true;
   let keepPortFocus = false;
+  let editingPortScopeSpec: string | null = null;
+  const defaultScope = normalizeScope(state.status?.default_scope) as ShareScope;
+  let hostScope: ShareScope | null = cloneScope(defaultScope);
 
   function cancelHostProbe(redraw = true) {
     probeSeq += 1;
@@ -261,9 +529,28 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
         const kind = effectiveKind(s);
         const active = isActiveShare(s.id, state.status);
         const osHint: HostOs | undefined = kind === "rdp" ? "windows" : (kind === "ssh" ? s.host_os : undefined);
-        return { spec: String(port), port, kind, checked: true, saved: true, active, osHint };
+        return {
+          spec: String(port),
+          port,
+          kind,
+          scope: cloneScope(normalizeScope(s.scope) as ShareScope),
+          checked: true,
+          saved: true,
+          active,
+          osHint,
+        };
       })
       .sort((a, b) => (a.port ?? 0) - (b.port ?? 0));
+    const shared = commonScope(initialExisting) as ShareScope | null;
+    hostScope = shared ? cloneScope(shared) : null;
+  }
+
+  function syncHostScopeFromItems() {
+    const chosen = items.filter((i) => i.checked);
+    const pool = chosen.length ? chosen : items;
+    if (!pool.length) return;
+    const shared = commonScope(pool) as ShareScope | null;
+    hostScope = shared ? cloneScope(shared) : null;
   }
 
   function effectiveHostOs(): HostOs | null {
@@ -313,6 +600,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
             spec,
             port: p.port,
             kind: p.kind,
+            scope: cloneScope(hostScope ?? defaultScope),
             checked: p.recommended && !existingSet.has(p.port),
             saved: existingSet.has(p.port),
             osHint: hint,
@@ -392,6 +680,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
           spec: token.spec,
           port: token.port,
           kind,
+          scope: cloneScope(hostScope ?? defaultScope),
           checked: true,
           saved: token.port !== undefined && existingSet.has(token.port),
           osHint: kind === "rdp" ? "windows" : undefined,
@@ -511,12 +800,69 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     }
 
     const portsBox = el("div", "ports-box");
+    const showPerPortScope = manageMode || items.length >= 2;
+    const badgeSlots = new Map<string, HTMLElement>();
+    let activeDrawer: HTMLElement | null = null;
     if (items.length >= 6) portsBox.dataset.multi = "1";
     if (emptyDetect && !items.length) {
       const inlineDeepBtn = button(t("deep_scan_short"), () => void detectCommonServices(true), "button sm");
       inlineDeepBtn.disabled = probingAll || state.busy || !isUsableHostIp(ipVal.trim());
       portsBox.append(el("div", "ports-empty-note", el("span", "", t("host_none_open")), inlineDeepBtn));
     }
+
+    const renderPortScopeBadge = (item: DraftPort, slot: HTMLElement) => {
+      const badge = scopeBadge(item.scope, { zh: isZh(), showGroup: true, interactive: true }) as HTMLButtonElement | null;
+      if (!badge) {
+        slot.replaceChildren();
+        return;
+      }
+      badge.disabled = probingAll || state.busy;
+      badge.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openPopoverMenu(badge, [
+          {
+            icon: "lock",
+            label: t("scope_self"),
+            active: item.scope.mode === "self",
+            onSelect: () => {
+              item.scope = { mode: "self" };
+              if (editingPortScopeSpec === item.spec) editingPortScopeSpec = null;
+              syncHostScopeFromItems();
+              draw();
+            },
+          },
+          {
+            icon: "globe",
+            label: t("scope_group"),
+            active: item.scope.mode === "group",
+            onSelect: () => {
+              item.scope = { mode: "group" };
+              if (editingPortScopeSpec === item.spec) editingPortScopeSpec = null;
+              syncHostScopeFromItems();
+              draw();
+            },
+          },
+          {
+            icon: "users",
+            label: t("scope_members_ellipsis"),
+            active: item.scope.mode === "members",
+            onSelect: () => {
+              if (item.scope.mode !== "members") {
+                item.scope = {
+                  mode: "members",
+                  members: hostScope?.mode === "members" ? [...hostScope.members] : [],
+                };
+              }
+              editingPortScopeSpec = item.spec;
+              syncHostScopeFromItems();
+              draw();
+            },
+          },
+        ]);
+      });
+      slot.replaceChildren(badge);
+    };
+
     for (const item of items) {
       const cb = el("input");
       Object.assign(cb, { type: "checkbox", checked: item.checked, disabled: probingAll || state.busy });
@@ -533,11 +879,13 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       cb.addEventListener("change", () => {
         item.checked = cb.checked;
         if (item.saved) {
+          syncHostScopeFromItems();
           draw();
           return;
         }
         row.classList.toggle("checked", cb.checked);
         detailEl.textContent = itemMetaText(item);
+        syncHostScopeFromItems();
         syncHeaderMeta();
         updateSubmit();
       });
@@ -551,6 +899,11 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
           syncHeaderMeta();
         },
       });
+      const scopeSlot = el("span", "port-scope-slot");
+      if (showPerPortScope && item.checked) {
+        renderPortScopeBadge(item, scopeSlot);
+        badgeSlots.set(item.spec, scopeSlot);
+      }
       const removeBtn = createIconButton({
         icon: item.saved && !item.checked ? "refresh" : "close",
         title: t(item.saved && !item.checked ? "save" : "remove"),
@@ -560,9 +913,13 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
         onClick: () => {
           if (item.saved) {
             item.checked = !item.checked;
+            if (!item.checked && editingPortScopeSpec === item.spec) editingPortScopeSpec = null;
+            syncHostScopeFromItems();
             draw();
           } else {
+            if (editingPortScopeSpec === item.spec) editingPortScopeSpec = null;
             items = items.filter((i) => i.spec !== item.spec);
+            syncHostScopeFromItems();
             draw();
           }
         },
@@ -585,10 +942,32 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
         ...(savedDot ? [savedDot] : []),
         ...(httpCode ? [httpCode] : []),
         detailEl,
+        ...(showPerPortScope && item.checked ? [scopeSlot] : []),
         ...(rttSlot ? [rttSlot] : []),
         removeBtn,
       );
       portsBox.append(row);
+
+      if (showPerPortScope && item.checked && editingPortScopeSpec === item.spec && item.scope.mode === "members") {
+        const drawerHead = el(
+          "div",
+          "port-scope-drawer-head",
+          el("span", "port-scope-drawer-title", `:${item.spec} · ${t("scope_select_members")}`),
+          button(t("close"), () => {
+            editingPortScopeSpec = null;
+            draw();
+          }, "button sm ghost"),
+        );
+        const tray = createMemberTray(item.scope.members, probingAll || state.busy, (next) => {
+          item.scope = { mode: "members", members: next };
+          renderPortScopeBadge(item, scopeSlot);
+          syncHostScopeFromItems();
+          updateSubmit();
+        });
+        const drawer = el("div", "port-scope-drawer", drawerHead, tray);
+        activeDrawer = drawer;
+        portsBox.append(drawer);
+      }
     }
 
     const portInput = el("input", "port-inline-input");
@@ -634,6 +1013,27 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     );
     body.append(el("div", "field-group", portsHead, portsBox));
 
+    const hostScopePicker = createScopePicker({
+      value: hostScope,
+      allowMixed: items.length >= 2,
+      disabled: probingAll || state.busy,
+      onChange: (next) => {
+        hostScope = cloneScope(next);
+        editingPortScopeSpec = null;
+        if (activeDrawer) {
+          activeDrawer.remove();
+          activeDrawer = null;
+        }
+        for (const it of items) {
+          it.scope = cloneScope(next);
+          const slot = badgeSlots.get(it.spec);
+          if (slot) renderPortScopeBadge(it, slot);
+        }
+        updateSubmit();
+      },
+    });
+    body.append(hostScopePicker);
+
     if (followLocal || (localIp && !items.some((item) => item.port === undefined))) {
       const follow = el("input");
       Object.assign(follow, { type: "checkbox", checked: followLocal, disabled: probingAll || state.busy });
@@ -677,6 +1077,11 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       if (followLocal && !allDiscrete) { localError = t("invalid_port_input"); draw(); return; }
       if (manageMode && !singleHost) { localError = t("invalid_host_ip"); draw(); return; }
       if (singleHost && allDiscrete) {
+        if (chosen.some((c) => !validScope(c.scope))) {
+          localError = t("scope_need_member");
+          draw();
+          return;
+        }
         const os = effectiveHostOs();
         void act({
           op: "save_host",
@@ -685,12 +1090,18 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
           old_ip: manageMode ? initialIp : null,
           name: nameVal.trim() || ipsText,
           host_os: os,
-          services: chosen.map((c) => ({ port: c.port!, kind: c.kind })),
+          services: chosen.map((c) => ({ port: c.port!, kind: c.kind, scope: cloneScope(c.scope) })),
           publish: !!state.status?.online && publishNow,
           replace: manageMode,
           old_host_name: manageMode ? oldHostName : null,
         }, () => editor.close());
       } else {
+        const rangeScope = hostScope ?? defaultScope;
+        if (!validScope(rangeScope)) {
+          localError = t("scope_need_member");
+          draw();
+          return;
+        }
         const kind = chosen.length === 1 ? chosen[0]!.kind : "tcp";
         void act({
           op: "save",
@@ -701,6 +1112,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
           http: kind === "http",
           kind,
           host_os: null,
+          scope: cloneScope(rangeScope),
         }, () => editor.close());
       }
     }, "button primary");
@@ -710,9 +1122,16 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       : null;
     if (removeHostBtn) removeHostBtn.disabled = probingAll || state.busy;
     function updateSubmit() {
-      const count = items.filter((c) => c.checked).length;
+      const chosen = items.filter((c) => c.checked);
+      const count = chosen.length;
       const removeCount = manageMode ? items.filter((c) => c.saved && !c.checked).length : 0;
       const willDeleteHost = manageMode && count === 0 && !portDraft.trim();
+      const allDiscrete = chosen.every((c) => c.port !== undefined);
+      const scopeInvalid = count > 0 && (
+        allDiscrete && isUsableHostIp(ipVal.trim())
+          ? chosen.some((c) => !validScope(c.scope))
+          : !validScope(hostScope ?? defaultScope)
+      );
       saveBtn.className = willDeleteHost ? "button danger" : "button primary";
       if (removeHostBtn) removeHostBtn.hidden = willDeleteHost;
       if (willDeleteHost) {
@@ -722,7 +1141,7 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
       } else {
         saveBtn.textContent = count > 1 ? `${t("save")} (${count})` : t("save");
       }
-      saveBtn.disabled = probingAll || state.busy || (!manageMode && count === 0 && !portDraft.trim());
+      saveBtn.disabled = probingAll || state.busy || scopeInvalid || (!manageMode && count === 0 && !portDraft.trim());
     }
     syncHeaderMeta();
     updateSubmit();

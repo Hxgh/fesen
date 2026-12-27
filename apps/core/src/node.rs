@@ -88,6 +88,7 @@ impl Core {
                 network_generation: generation,
                 link: None,
                 view: vec![],
+                members: vec![],
                 peer_names: HashMap::new(),
                 latest: HashSet::new(),
                 sharing: HashMap::new(),
@@ -290,6 +291,7 @@ impl Core {
             is_admin: state.is_admin,
             admin_ready: state.admin_token.is_some(),
             services: state.view.clone(),
+            members: state.members.clone(),
             shares: state.local.shares().to_vec(),
             active,
             active_flows: self.traffic.active_count(),
@@ -304,6 +306,7 @@ impl Core {
             auto_connect: state.local.auto_connect,
             auto_share: state.local.auto_share,
             cloud_backup: state.local.cloud_backup(),
+            default_scope: state.local.default_scope(),
             auto_share_blocked: state.auto_share_blocked,
             suggested_port: None,
             http_status: None,
@@ -513,6 +516,7 @@ impl Core {
             let mut state = self.state.lock().unwrap();
             state.wanted &= keep_wanted;
             state.view.clear();
+            state.members.clear();
             state.latest.clear();
             state.profile_synced = false;
             state.forward_states.clear();
@@ -607,6 +611,7 @@ impl Core {
         }
         state.link = None;
         state.view.clear();
+        state.members.clear();
         state.latest.clear();
         state.profile_synced = false;
         state.forward_states.clear();
@@ -703,6 +708,7 @@ impl Core {
                 s.cancel.cancel();
             }
             state.view.clear();
+            state.members.clear();
             state.latest.clear();
             state.profile_synced = false;
             state.admin_token = None;

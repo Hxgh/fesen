@@ -1,12 +1,14 @@
 import { createIconButton, osBadge, targetOsPill } from "./icons.js";
 import { closePopoverMenu, openPopoverMenu } from "./popover.js";
 import {
+  commonScope,
   effectiveKind,
   formatEndpoint,
   formatRanges,
   groupByHost,
   meaningfulHostName,
   resolveHostOs,
+  scopeBadge,
   singleIp,
 } from "./host-card.js";
 
@@ -326,6 +328,7 @@ export function createAdminWorkspace(opts) {
 
   function renderServices(services, ctx) {
     const wrap = el("div", "service-list");
+    const zh = isZh();
     const entries = groupByHost(services, (s) => `${s.owner || s.member}:${singleIp(s)}`);
     for (const entry of entries) {
       if (!entry.grouped || entry.items.length === 1) {
@@ -336,9 +339,11 @@ export function createAdminWorkspace(opts) {
         const clean = ip ? meaningfulHostName(s.name, ip, os) : s.name;
         const { parts } = buildServiceMeta(s, clean, ctx);
         const hostOsTag = targetOsPill(os);
-        const title = el("div", "host-title-line", el("p", "endpoint", formatEndpoint(s.rules, isZh())));
+        const title = el("div", "host-title-line", el("p", "endpoint", formatEndpoint(s.rules, zh)));
         if (hostOsTag) title.append(hostOsTag);
         if (kind !== "tcp") title.append(el("span", "proto-tag", kind.toUpperCase()));
+        const sBadge = scopeBadge(s.scope, { zh, showGroup: true });
+        if (sBadge) title.append(sBadge);
         const metaNodes = [];
         if (parts.length) {
           metaNodes.push(appendMetaWithSeps(el("div", "service-meta"), parts));
@@ -352,7 +357,15 @@ export function createAdminWorkspace(opts) {
       const clean = meaningfulHostName(first.name, entry.ip, os);
       const { parts } = buildServiceMeta(first, clean, ctx);
       const hostOsTag = targetOsPill(os);
-      const title = el("div", "host-title-line", el("p", "endpoint", entry.ip), ...(hostOsTag ? [hostOsTag] : []));
+      const sharedScope = commonScope(entry.items);
+      const sharedBadge = sharedScope ? scopeBadge(sharedScope, { zh, showGroup: true }) : null;
+      const title = el(
+        "div",
+        "host-title-line",
+        el("p", "endpoint", entry.ip),
+        ...(hostOsTag ? [hostOsTag] : []),
+        ...(sharedBadge ? [sharedBadge] : [])
+      );
       const subNodes = [];
       if (parts.length) {
         subNodes.push(appendMetaWithSeps(el("div", "service-meta"), parts));
@@ -364,9 +377,13 @@ export function createAdminWorkspace(opts) {
       const portsWrap = el("div", "host-ports", ...entry.items.map((s) => {
         const kind = effectiveKind(s);
         const pm = el("div", "port-main",
-          el("span", "port-num", `:${formatRanges(s.rules?.ports, isZh())}`),
+          el("span", "port-num", `:${formatRanges(s.rules?.ports, zh)}`),
           el("span", "proto-tag", kind.toUpperCase())
         );
+        if (!sharedScope) {
+          const portBadge = scopeBadge(s.scope, { zh, showGroup: true });
+          if (portBadge) pm.append(portBadge);
+        }
         const subName = s.name !== first.name ? meaningfulHostName(s.name, entry.ip, os) : "";
         if (subName) pm.append(el("span", "port-sub", subName));
         return el("div", "port-row-wrap", el("div", "port-row", pm));

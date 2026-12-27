@@ -66,7 +66,12 @@ impl Core {
         }
     }
 
-    fn grant(&self, link: &Arc<Link>, request: &Open) -> Result<CancellationToken, Code> {
+    pub(super) fn grant(
+        &self,
+        link: &Arc<Link>,
+        peer: &Allowed,
+        request: &Open,
+    ) -> Result<CancellationToken, Code> {
         let state = self.state.lock().unwrap();
         if !Self::is_link(&state, link)
             || !state.network.known()
@@ -78,6 +83,14 @@ impl Core {
             .sharing
             .get(&request.service)
             .ok_or(Code::Unauthorized)?;
+        let scope_ok = if share.publication.scope.is_group() {
+            true
+        } else {
+            !peer.member.is_empty() && share.publication.scope.allows(&link.member, &peer.member)
+        };
+        if !scope_ok {
+            return Err(Code::Unauthorized);
+        }
         if (share.publication.follow_local
             && state.network.unique_local_ipv4() != Some(*request.target.ip()))
             || !share
@@ -109,7 +122,7 @@ impl Core {
                 let request = timeout(Duration::from_secs(4), direct::frame_in::<Open>(&mut rx)).await.ok()?.ok()?;
                 // Validate local ownership against the current underlay, not a stale lease.
                 if self.refresh_network().await { return None; }
-                let share = match self.grant(link, &request) {
+                let share = match self.grant(link, peer, &request) {
                     Ok(v) => v,
                     Err(e) => {
                         self.log.record("WARN", "share", &format!("denied target={} err={e:?}", request.target));
@@ -133,11 +146,19 @@ impl Core {
                     },
                     service: request.service.clone(),
                     peer_id,
+                    peer_member: peer.member.clone(),
                     src_port: None,
                     target: request.target,
                     local_port: None,
                     cancel: flow_cancel.clone(),
                 });
+                // Re-check after registering so a concurrent SetScope either sees this flow
+                // in drop_unauthorized_flows() or rejects it here before dialing target.
+                if let Err(e) = self.grant(link, peer, &request) {
+                    self.log.record("WARN", "share", &format!("denied target={} err={e:?}", request.target));
+                    direct::frame_out(&mut tx, &Some(e)).await.ok()?;
+                    return Some(());
+                }
                 tokio::select! {
                     biased;
                     _ = flow_cancel.cancelled() => {
@@ -207,6 +228,7 @@ impl Core {
                     kind: FlowKind::OutboundTun,
                     service: service.clone(),
                     peer_id: owner.clone(),
+                    peer_member: String::new(),
                     src_port,
                     target,
                     local_port: None,

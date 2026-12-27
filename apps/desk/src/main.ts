@@ -559,6 +559,7 @@ async function boot() {
           active: [],
           active_flows: 0,
           services: [],
+          members: [],
           virtual_ips: [],
           aliases: {},
         };

@@ -267,6 +267,7 @@ impl Core {
                     kind: FlowKind::OutboundForward,
                     service: service.clone(),
                     peer_id: owner.clone(),
+                    peer_member: String::new(),
                     src_port: Some(src_port),
                     target,
                     local_port: Some(local_port),

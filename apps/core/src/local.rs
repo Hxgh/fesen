@@ -1,5 +1,5 @@
 use crate::{platform::{LanKey, Network}, routing::Label};
-use fesen_proto::{CERT_NAME, Code, LocalMapping, Open, Publication};
+use fesen_proto::{CERT_NAME, Code, LocalMapping, Open, Publication, ShareScope};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -90,6 +90,8 @@ pub struct AccountConfig {
     share_authorizations: BTreeMap<String, ShareAuthorization>,
     #[serde(default = "default_true")]
     pub cloud_backup: bool,
+    #[serde(default, skip_serializing_if = "ShareScope::is_group")]
+    pub default_scope: ShareScope,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirty_prefs: Vec<String>,
 }
@@ -102,6 +104,7 @@ impl Default for AccountConfig {
             forwards: Vec::new(),
             share_authorizations: BTreeMap::new(),
             cloud_backup: true,
+            default_scope: ShareScope::Group,
             dirty_prefs: Vec::new(),
         }
     }
@@ -356,6 +359,24 @@ impl Local {
             .ok_or(Code::Unauthorized)?
             .to_owned();
         self.accounts.entry(member).or_default().cloud_backup = enabled;
+        Ok(())
+    }
+
+    pub fn default_scope(&self) -> ShareScope {
+        self.active_member()
+            .and_then(|m| self.accounts.get(m))
+            .map_or(ShareScope::Group, |a| a.default_scope.clone())
+    }
+
+    pub fn set_default_scope(&mut self, scope: ShareScope) -> Result<(), Code> {
+        if !matches!(scope, ShareScope::Group | ShareScope::SelfOnly) {
+            return Err(Code::Invalid);
+        }
+        let member = self
+            .active_member()
+            .ok_or(Code::Unauthorized)?
+            .to_owned();
+        self.accounts.entry(member).or_default().default_scope = scope;
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { failure, i18n, t } from "../i18n";
 import { icon, osBadge } from "../../../../packages/ui/icons.js";
-import { groupByHost, singleIp } from "../../../../packages/ui/host-card.js";
+import { groupByHost, normalizeScope, singleIp } from "../../../../packages/ui/host-card.js";
 import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import {
   createGeneralSettingsItems,
@@ -260,6 +260,7 @@ export function openSettings(initialSection?: string) {
   let pendingAutoConnect: boolean | null = null;
   let pendingAutoShare: boolean | null = null;
   let pendingCloudBackup: boolean | null = null;
+  let pendingDefaultScope: "group" | "self" | null = null;
   let routing: RoutingStatus | undefined;
   let routingError = "";
   let checking = false;
@@ -386,6 +387,8 @@ export function openSettings(initialSection?: string) {
       const prefAutoConnect = pendingAutoConnect ?? state.status?.auto_connect ?? true;
       const prefAutoShare = pendingAutoShare ?? state.status?.auto_share ?? true;
       const prefCloudBackup = pendingCloudBackup ?? state.status?.cloud_backup ?? true;
+      const prefDefaultScope: "group" | "self" = pendingDefaultScope
+        ?? (normalizeScope(state.status?.default_scope).mode === "self" ? "self" : "group");
       type SectionEntry = {
         id: string;
         label: string;
@@ -590,6 +593,36 @@ export function openSettings(initialSection?: string) {
                   .then((reply) => { pendingAutoShare = null; state.status = reply; render(); if (settingsDialog.open) redraw(); })
                   .catch(() => {
                     pendingAutoShare = null;
+                    if (settingsDialog.open) redraw();
+                  });
+              },
+            }),
+          }),
+          createSettingsItem({
+            title: t("scope_default_label"),
+            sub: t("scope_default_hint"),
+            control: createSelectControl({
+              label: t("scope_default_label"),
+              value: prefDefaultScope,
+              focusKey: "default_scope",
+              options: [
+                ["group", t("scope_group")],
+                ["self", t("scope_self")],
+              ],
+              onChange: (next) => {
+                const mode: "group" | "self" = next === "self" ? "self" : "group";
+                if (pendingDefaultScope !== null || prefDefaultScope === mode) return;
+                pendingDefaultScope = mode;
+                redraw();
+                void request({ op: "set_preferences", default_scope: { mode } }, false)
+                  .then((reply) => {
+                    pendingDefaultScope = null;
+                    state.status = reply;
+                    render();
+                    if (settingsDialog.open) redraw();
+                  })
+                  .catch(() => {
+                    pendingDefaultScope = null;
                     if (settingsDialog.open) redraw();
                   });
               },

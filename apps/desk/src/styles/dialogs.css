@@ -24,7 +24,8 @@
     border-right: 0;
   }
   #editor.dialog-wide .ports-box[data-multi="1"] > .port-inline-input,
-  #editor.dialog-wide .ports-box[data-multi="1"] > .ports-empty-note {
+  #editor.dialog-wide .ports-box[data-multi="1"] > .ports-empty-note,
+  #editor.dialog-wide .ports-box[data-multi="1"] > .port-scope-drawer {
     grid-column: 1 / -1;
     border-top: 1px solid var(--line);
     margin-top: -1px;
@@ -177,6 +178,174 @@
   border-bottom: 1px solid var(--line);
   font-size: var(--fs-sm);
   color: var(--muted);
+}
+
+/* Share scope picker & member selection tray */
+.scope-seg {
+  width: 100%;
+  height: var(--ctl-input);
+}
+.scope-seg button {
+  gap: 6px;
+  height: calc(var(--ctl-input) - 6px);
+  padding: 0 8px;
+  font-size: var(--fs-sm);
+}
+.scope-seg button .icon {
+  width: var(--ico-sm);
+  height: var(--ico-sm);
+  flex: none;
+}
+.scope-seg button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ink) 40%, transparent);
+  outline-offset: -1px;
+}
+.scope-seg button[aria-checked="true"] {
+  background: var(--elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 580;
+}
+.scope-members {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--track);
+}
+.scope-filter {
+  width: 100%;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--fs-sm);
+}
+.scope-filter:focus-visible {
+  border-color: var(--ink);
+  outline: 2px solid color-mix(in srgb, var(--ink) 40%, transparent);
+  outline-offset: 0;
+}
+.scope-members-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 156px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--btn-md);
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 520;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.member-chip[aria-pressed="true"] {
+  border-color: var(--ink);
+  background: var(--action);
+  color: var(--on-action);
+  font-weight: 560;
+}
+.member-chip.is-missing {
+  border-style: dashed;
+  border-color: var(--line-strong);
+}
+.member-chip.is-missing[aria-pressed="true"] {
+  border-style: solid;
+  border-color: var(--ink);
+}
+@media (hover: hover) {
+  .member-chip:hover:not(:disabled):not([aria-pressed="true"]) {
+    border-color: var(--line-strong);
+    color: var(--ink);
+  }
+}
+.member-chip:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ink) 40%, transparent);
+  outline-offset: 1px;
+}
+.member-chip:disabled {
+  cursor: default;
+}
+.member-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+}
+.member-dot.good {
+  background: var(--good);
+}
+.member-chip[aria-pressed="true"] .member-dot.good {
+  background: var(--on-action);
+}
+.scope-hint,
+.scope-empty {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  line-height: 1.4;
+}
+.scope-hint.is-warn {
+  color: var(--warn);
+}
+.scope-notice {
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--warn) 22%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+.port-scope-slot {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.port-scope-drawer {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--subtle);
+}
+.port-scope-drawer .scope-members {
+  background: var(--surface);
+}
+.port-scope-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.port-scope-drawer-title {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-xs);
+  font-weight: 560;
+  color: var(--muted);
+}
+@media (prefers-reduced-motion: reduce) {
+  .scope-seg button,
+  .member-chip {
+    transition: none;
+  }
 }
 
 /* Compact web preview dialog: single 42px bar + 100% content area + expand toggle */

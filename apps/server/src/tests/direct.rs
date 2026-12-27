@@ -86,11 +86,12 @@ fn tcp_only_center_exchanges_bounded_ipv6_candidates() {
                     http: true,
                     kind: None,
                     host_os: None,
+                    scope: fesen_proto::ShareScope::Group,
                 },
             },
         )
         .unwrap();
-    assert!(group.view().services[0].service.http);
+    assert!(group.view_for("access", "member-a").1.services[0].service.http);
     let register = |ipv6| Call::Candidates {
         local: vec![],
         extra: vec![],
@@ -165,7 +166,7 @@ fn reconnecting_a_device_changes_its_peer_session_generation() {
             outgoing: first_out,
         })
         .unwrap();
-    let first = group.view().peers[0].generation;
+    let first = group.view_for("phone", "member").1.peers[0].generation;
 
     let (second_out, _) = mpsc::channel(1);
     group
@@ -179,7 +180,7 @@ fn reconnecting_a_device_changes_its_peer_session_generation() {
             outgoing: second_out,
         })
         .unwrap();
-    let second = group.view().peers[0].generation;
+    let second = group.view_for("phone", "member").1.peers[0].generation;
     assert_ne!(first, second);
 }
 
@@ -1232,6 +1233,7 @@ async fn lab_host_discovery_and_quic_tunnel() {
         .map(|p| HostServiceInput {
             port: p.port,
             kind: p.kind,
+            scope: fesen_proto::ShareScope::Group,
         })
         .collect();
     assert!(!chosen.is_empty());

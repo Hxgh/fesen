@@ -261,6 +261,7 @@ async fn preset(core: &Arc<Core>, name: &str, ip: Ipv4Addr, port: u16, http: boo
         http,
         kind: None,
         host_os: None,
+        scope: fesen_proto::ShareScope::Group,
         republish: false,
     })
     .await

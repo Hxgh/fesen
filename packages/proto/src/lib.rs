@@ -20,6 +20,7 @@ pub const MAX_PUBLICATIONS: usize = 256;
 pub const MAX_DEVICES: usize = 128;
 pub const MAX_CANDIDATES: usize = 8;
 pub const MAX_IPV6_CANDIDATES: usize = 4;
+pub const MAX_SCOPE_MEMBERS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +92,81 @@ pub enum DeviceOs {
     Linux,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ShareScope {
+    #[default]
+    Group,
+    #[serde(rename = "self")]
+    SelfOnly,
+    Members {
+        members: Vec<String>,
+    },
+}
+
+impl ShareScope {
+    pub fn is_group(&self) -> bool {
+        matches!(self, Self::Group)
+    }
+
+    pub fn is_self(&self) -> bool {
+        matches!(self, Self::SelfOnly)
+    }
+
+    pub fn checked(self) -> Result<Self, Code> {
+        match self {
+            Self::Group | Self::SelfOnly => Ok(self),
+            Self::Members { mut members } => {
+                if !members.iter().all(|m| valid_username(m)) {
+                    return Err(Code::Invalid);
+                }
+                members.sort_unstable();
+                members.dedup();
+                if members.is_empty() {
+                    return Err(Code::Invalid);
+                }
+                if members.len() > MAX_SCOPE_MEMBERS {
+                    return Err(Code::Limit);
+                }
+                Ok(Self::Members { members })
+            }
+        }
+    }
+
+    pub fn checked_for_owner(self, owner_member: &str) -> Result<Self, Code> {
+        match self {
+            Self::Group | Self::SelfOnly => Ok(self),
+            Self::Members { mut members } => {
+                members.retain(|m| m != owner_member);
+                Self::Members { members }.checked()
+            }
+        }
+    }
+
+    pub fn allows(&self, owner_member: &str, viewer_member: &str) -> bool {
+        match self {
+            Self::Group => true,
+            Self::SelfOnly => viewer_member == owner_member,
+            Self::Members { members } => {
+                viewer_member == owner_member || members.iter().any(|m| m == viewer_member)
+            }
+        }
+    }
+
+    pub fn redacted_for(&self, owner_member: &str, viewer_member: &str) -> Self {
+        if viewer_member == owner_member {
+            return self.clone();
+        }
+        match self {
+            Self::Group => Self::Group,
+            Self::SelfOnly => Self::SelfOnly,
+            Self::Members { .. } => Self::Members {
+                members: vec![viewer_member.to_owned()],
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publication {
     pub id: String,
@@ -104,6 +180,8 @@ pub struct Publication {
     pub kind: Option<ServiceKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_os: Option<HostOs>,
+    #[serde(default, skip_serializing_if = "ShareScope::is_group")]
+    pub scope: ShareScope,
 }
 
 impl Publication {
@@ -135,6 +213,7 @@ impl Publication {
             return Err(Code::Invalid);
         }
         self.rules = self.rules.checked().map_err(|_| Code::Invalid)?;
+        self.scope = self.scope.checked()?;
         if self.follow_local && self.single_target().is_none() {
             return Err(Code::Invalid);
         }
@@ -271,12 +350,23 @@ pub struct Peer {
     /// Changes whenever the peer creates a new control session.
     #[serde(default)]
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub member: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct View {
     pub peers: Vec<Peer>,
     pub services: Vec<Offering>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<MemberSummary>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -522,12 +612,14 @@ mod tests {
             http: true,
             kind: Some(ServiceKind::Ssh),
             host_os: Some(HostOs::Windows),
+            scope: ShareScope::Group,
         }
         .checked()
         .unwrap();
         assert!(!single.http);
         assert_eq!(single.effective_kind(), ServiceKind::Ssh);
         assert_eq!(single.host_os, Some(HostOs::Windows));
+        assert_eq!(single.scope, ShareScope::Group);
         let mut offering = Offering {
             owner: "publisher".into(),
             member: "alice".into(),
@@ -555,11 +647,13 @@ mod tests {
             http: false,
             kind: Some(ServiceKind::Http),
             host_os: None,
+            scope: ShareScope::SelfOnly,
         }
         .checked()
         .unwrap();
         assert!(http_kind.http);
         assert_eq!(http_kind.effective_kind(), ServiceKind::Http);
+        assert_eq!(http_kind.scope, ShareScope::SelfOnly);
 
         let range = Publication {
             follow_local: false,
@@ -569,10 +663,132 @@ mod tests {
             http: true,
             kind: None,
             host_os: Some(HostOs::Linux),
+            scope: ShareScope::Members {
+                members: vec!["bob".into(), "alice".into(), "bob".into()],
+            },
         }
         .checked()
         .unwrap();
         assert_eq!(range.host_os, None);
         assert_eq!(range.effective_kind(), ServiceKind::Http);
+        assert_eq!(
+            range.scope,
+            ShareScope::Members {
+                members: vec!["alice".into(), "bob".into()],
+            }
+        );
+
+        let invalid_scope = Publication {
+            follow_local: false,
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "bad-scope".into(),
+            rules: Rules::parse("198.51.100.35", "80").unwrap(),
+            http: false,
+            kind: None,
+            host_os: None,
+            scope: ShareScope::Members { members: vec![] },
+        };
+        assert_eq!(invalid_scope.checked(), Err(Code::Invalid));
+    }
+
+    #[test]
+    fn share_scope_validation_allows_and_redaction() {
+        assert!(ShareScope::Group.is_group());
+        assert!(!ShareScope::Group.is_self());
+        assert!(ShareScope::SelfOnly.is_self());
+        assert!(!ShareScope::SelfOnly.is_group());
+        assert_eq!(ShareScope::default(), ShareScope::Group);
+
+        assert_eq!(ShareScope::Group.checked(), Ok(ShareScope::Group));
+        assert_eq!(ShareScope::SelfOnly.checked(), Ok(ShareScope::SelfOnly));
+        assert_eq!(
+            ShareScope::Group.checked_for_owner("alice"),
+            Ok(ShareScope::Group)
+        );
+        assert_eq!(
+            ShareScope::SelfOnly.checked_for_owner("alice"),
+            Ok(ShareScope::SelfOnly)
+        );
+
+        assert_eq!(
+            ShareScope::Members {
+                members: vec!["carol".into(), "bob".into(), "carol".into()],
+            }
+            .checked(),
+            Ok(ShareScope::Members {
+                members: vec!["bob".into(), "carol".into()],
+            })
+        );
+        assert_eq!(
+            ShareScope::Members { members: vec![] }.checked(),
+            Err(Code::Invalid)
+        );
+        assert_eq!(
+            ShareScope::Members {
+                members: vec!["bad user".into()],
+            }
+            .checked(),
+            Err(Code::Invalid)
+        );
+        let at_limit: Vec<String> = (0..MAX_SCOPE_MEMBERS).map(|i| format!("u{i}")).collect();
+        let mut with_dup = at_limit.clone();
+        with_dup.push("u0".into());
+        assert!(matches!(
+            ShareScope::Members { members: with_dup }.checked(),
+            Ok(ShareScope::Members { members }) if members.len() == MAX_SCOPE_MEMBERS
+        ));
+        let mut over_limit = at_limit;
+        over_limit.push("overflow".into());
+        assert_eq!(
+            ShareScope::Members {
+                members: over_limit,
+            }
+            .checked(),
+            Err(Code::Limit)
+        );
+
+        assert_eq!(
+            ShareScope::Members {
+                members: vec!["alice".into()],
+            }
+            .checked_for_owner("alice"),
+            Err(Code::Invalid)
+        );
+        assert_eq!(
+            ShareScope::Members {
+                members: vec!["carol".into(), "alice".into(), "bob".into()],
+            }
+            .checked_for_owner("alice"),
+            Ok(ShareScope::Members {
+                members: vec!["bob".into(), "carol".into()],
+            })
+        );
+
+        assert!(ShareScope::Group.allows("alice", "bob"));
+        assert!(ShareScope::SelfOnly.allows("alice", "alice"));
+        assert!(!ShareScope::SelfOnly.allows("alice", "bob"));
+
+        let shared = ShareScope::Members {
+            members: vec!["bob".into(), "carol".into()],
+        };
+        assert!(shared.allows("alice", "alice"));
+        assert!(shared.allows("alice", "bob"));
+        assert!(!shared.allows("alice", "dave"));
+
+        assert_eq!(
+            ShareScope::Group.redacted_for("alice", "bob"),
+            ShareScope::Group
+        );
+        assert_eq!(
+            ShareScope::SelfOnly.redacted_for("alice", "bob"),
+            ShareScope::SelfOnly
+        );
+        assert_eq!(shared.redacted_for("alice", "alice"), shared);
+        assert_eq!(
+            shared.redacted_for("alice", "bob"),
+            ShareScope::Members {
+                members: vec!["bob".into()],
+            }
+        );
     }
 }

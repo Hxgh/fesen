@@ -9,7 +9,9 @@ use crate::{
     platform::{Network, Platform, Tun},
 };
 use fesen_acl::Rules;
-use fesen_proto::{Code, HostOs, Offering, Open, Peer, Publication, ServiceKind, View};
+use fesen_proto::{
+    Code, HostOs, MemberSummary, Offering, Open, Peer, Publication, ServiceKind, ShareScope, View,
+};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
@@ -118,6 +120,7 @@ async fn peer_leaving_the_directory_is_not_a_global_connection_failure() {
             id: "peer".into(),
             certificate: Identity::new().unwrap().cert,
             generation: 0,
+        member: String::new(),
         }],
         services: vec![Offering {
             owner: "peer".into(),
@@ -132,8 +135,10 @@ async fn peer_leaving_the_directory_is_not_a_global_connection_failure() {
                 kind: None,
                 host_os: None,
                 rules: Rules::parse("198.51.100.2", "80").unwrap(),
+                scope: ShareScope::Group,
             },
         }],
+        members: vec![],
     };
     core.update_view(&link, view.clone());
     assert_eq!(core.status().services.len(), 1);
@@ -179,12 +184,14 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
         id: "reader".into(),
         certificate: member.cert,
         generation: 0,
+        member: String::new(),
     }]);
     for node in [&verified, &rogue] {
         node.renew(vec![Peer {
             id: link.id.clone(),
             certificate: owner.cert.clone(),
             generation: 0,
+        member: String::new(),
         }]);
     }
     let service = Publication {
@@ -195,6 +202,7 @@ async fn publisher_rechecks_each_open_on_the_same_authenticated_connection() {
         http: false,
         kind: None,
         host_os: None,
+        scope: ShareScope::Group,
     };
     {
         let mut state = core.state.lock().unwrap();
@@ -374,6 +382,7 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
             services: vec![HostServiceInput {
                 port: 22,
                 kind: ServiceKind::Ssh,
+                scope: ShareScope::Group,
             }],
             publish: false,
             replace: false,
@@ -394,10 +403,12 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
                 HostServiceInput {
                     port: 22,
                     kind: ServiceKind::Ssh,
+                scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 22,
                     kind: ServiceKind::Tcp,
+                    scope: ShareScope::Group,
                 },
             ],
             publish: false,
@@ -419,6 +430,7 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
             http: true,
             kind: None,
             host_os: None,
+            scope: ShareScope::Group,
             republish: false,
         })
         .await
@@ -437,14 +449,17 @@ async fn save_host_merges_ports_propagates_os_and_enforces_boundaries() {
                 HostServiceInput {
                     port: 22,
                     kind: ServiceKind::Ssh,
+                scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 3389,
                     kind: ServiceKind::Rdp,
+                    scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 80,
                     kind: ServiceKind::Http,
+                    scope: ShareScope::Group,
                 },
             ],
             publish: false,
@@ -628,14 +643,17 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
                 HostServiceInput {
                     port: 22,
                     kind: ServiceKind::Ssh,
+                scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 80,
                     kind: ServiceKind::Tcp,
+                    scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 8080,
                     kind: ServiceKind::Http,
+                    scope: ShareScope::Group,
                 },
             ],
             publish: false,
@@ -664,6 +682,7 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
             http: true,
             kind: Some(ServiceKind::Http),
             host_os: Some(HostOs::Linux),
+            scope: ShareScope::Group,
             republish: false,
         })
         .await
@@ -686,14 +705,17 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
                 HostServiceInput {
                     port: 80,
                     kind: ServiceKind::Http,
+                    scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 8080,
                     kind: ServiceKind::Https,
+                    scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 443,
                     kind: ServiceKind::Https,
+                    scope: ShareScope::Group,
                 },
             ],
             publish: false,
@@ -731,14 +753,17 @@ async fn host_replace_edit_and_remove_many_manage_full_lifecycle() {
                 HostServiceInput {
                     port: 80,
                     kind: ServiceKind::Http,
+                    scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 8080,
                     kind: ServiceKind::Https,
+                    scope: ShareScope::Group,
                 },
                 HostServiceInput {
                     port: 443,
                     kind: ServiceKind::Https,
+                    scope: ShareScope::Group,
                 },
             ],
             publish: false,
@@ -868,6 +893,7 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
         http: false,
         kind: Some(ServiceKind::Ssh),
         host_os: Some(HostOs::Windows),
+        scope: ShareScope::Group,
     };
     {
         let mut state = core.state.lock().unwrap();
@@ -983,8 +1009,10 @@ async fn route_worker_retries_transient_apply_failures_and_clears_conflict() {
                 kind: Some(ServiceKind::Http),
                 host_os: None,
                 rules: Rules::parse("198.51.100.20", "80").unwrap(),
+                scope: ShareScope::Group,
             },
         }],
+        members: vec![],
     };
     core.update_view(&link, view);
     // Repeated change notifications with the same failing TUN config must not bypass backoff.
@@ -1157,8 +1185,10 @@ async fn route_worker_holds_tun_briefly_during_reconnect_and_tears_down_on_stop_
                 kind: Some(ServiceKind::Http),
                 host_os: None,
                 rules: Rules::parse("198.51.100.30", "80").unwrap(),
+                scope: ShareScope::Group,
             },
         }],
+        members: vec![],
     };
     core.update_view(&link, view.clone());
     async fn wait_until(cond: impl Fn() -> bool) {
@@ -1248,4 +1278,373 @@ async fn route_worker_holds_tun_briefly_during_reconnect_and_tears_down_on_stop_
 
     core.stop();
     core.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn grant_enforces_share_scope_and_fails_closed_for_empty_peer_member() {
+    use crate::direct::Allowed;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(LocalPlatform);
+    let core = Core::new(dir.path().to_path_buf(), platform.clone(), false).unwrap();
+    let owner = Identity::new().unwrap();
+    let server =
+        direct::Direct::new(owner, &*platform, core.quit.child_token(), false).unwrap();
+    server.renew(vec![]);
+    let mut link_val = Link::isolated(server.clone());
+    Arc::get_mut(&mut link_val).unwrap().member = "alice".into();
+    let link = link_val;
+
+    let svc_id = "0123456789abcdef0123456789abcdef".to_owned();
+    let request = Open {
+        service: svc_id.clone(),
+        target: "198.51.100.10:80".parse().unwrap(),
+    };
+    let set_scope = |scope: ShareScope| {
+        let mut state = core.state.lock().unwrap();
+        state.link = Some(link.clone());
+        state.sharing.insert(
+            svc_id.clone(),
+            Sharing {
+                publication: Publication {
+                    follow_local: false,
+                    id: svc_id.clone(),
+                    name: "Site".into(),
+                    rules: Rules::parse("198.51.100.10", "80").unwrap(),
+                    http: true,
+                    kind: Some(ServiceKind::Http),
+                    host_os: None,
+                    scope,
+                },
+                cancel: server.cancel.child_token(),
+            },
+        );
+    };
+    let peer = |member: &str| Allowed {
+        certificate: Arc::from([1]),
+        cancel: CancellationToken::new(),
+        generation: 1,
+        member: member.into(),
+    };
+
+    // Group allows everyone including legacy peer without member.
+    set_scope(ShareScope::Group);
+    assert!(core.grant(&link, &peer("alice"), &request).is_ok());
+    assert!(core.grant(&link, &peer("bob"), &request).is_ok());
+    assert!(core.grant(&link, &peer(""), &request).is_ok());
+
+    // SelfOnly allows owner only, denies others and empty peer.member.
+    set_scope(ShareScope::SelfOnly);
+    assert!(core.grant(&link, &peer("alice"), &request).is_ok());
+    assert_eq!(
+        core.grant(&link, &peer("bob"), &request).err(),
+        Some(Code::Unauthorized)
+    );
+    assert_eq!(
+        core.grant(&link, &peer(""), &request).err(),
+        Some(Code::Unauthorized)
+    );
+
+    // Members allows owner and listed members only, denies others and empty peer.member.
+    set_scope(ShareScope::Members {
+        members: vec!["bob".into()],
+    });
+    assert!(core.grant(&link, &peer("alice"), &request).is_ok());
+    assert!(core.grant(&link, &peer("bob"), &request).is_ok());
+    assert_eq!(
+        core.grant(&link, &peer("carol"), &request).err(),
+        Some(Code::Unauthorized)
+    );
+    assert_eq!(
+        core.grant(&link, &peer(""), &request).err(),
+        Some(Code::Unauthorized)
+    );
+
+    core.stop();
+    core.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn preferences_save_set_scope_and_view_members_behave_consistently() {
+    use crate::traffic::{FlowKind, FlowSpec};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(LocalPlatform);
+    let core = Core::new(dir.path().to_path_buf(), platform.clone(), false).unwrap();
+    core.state.lock().unwrap().local.session = Some(Login {
+        member: "alice".into(),
+        token: "t".repeat(64),
+    });
+
+    // Default preference is Group; SelfOnly persists; Members is rejected.
+    assert_eq!(core.status().default_scope, ShareScope::Group);
+    assert_eq!(
+        core.execute(Command::SetPreferences {
+            auto_connect: None,
+            auto_share: None,
+            cloud_backup: None,
+            default_scope: Some(ShareScope::Members {
+                members: vec!["bob".into()],
+            }),
+        })
+        .await
+        .err(),
+        Some(Code::Invalid)
+    );
+    let st = core
+        .execute(Command::SetPreferences {
+            auto_connect: None,
+            auto_share: None,
+            cloud_backup: None,
+            default_scope: Some(ShareScope::SelfOnly),
+        })
+        .await
+        .unwrap();
+    assert_eq!(st.default_scope, ShareScope::SelfOnly);
+    assert_eq!(Local::load(dir.path()).unwrap().default_scope(), ShareScope::SelfOnly);
+
+    // Save rejects owner-only Members scope and normalizes owner out of Members.
+    assert_eq!(
+        core.execute(Command::Save {
+            id: None,
+            follow_local: false,
+            name: "Invalid".into(),
+            ips: "198.51.100.10".into(),
+            ports: "80".into(),
+            http: true,
+            kind: None,
+            host_os: None,
+            scope: ShareScope::Members {
+                members: vec!["alice".into()],
+            },
+            republish: false,
+        })
+        .await
+        .err(),
+        Some(Code::Invalid)
+    );
+    let saved = core
+        .execute(Command::Save {
+            id: None,
+            follow_local: false,
+            name: "Scoped".into(),
+            ips: "198.51.100.10".into(),
+            ports: "80".into(),
+            http: true,
+            kind: None,
+            host_os: None,
+            scope: ShareScope::Members {
+                members: vec!["carol".into(), "alice".into(), "bob".into(), "bob".into()],
+            },
+            republish: false,
+        })
+        .await
+        .unwrap();
+    let share_id = saved.shares[0].id.clone();
+    assert_eq!(
+        saved.shares[0].scope,
+        ShareScope::Members {
+            members: vec!["bob".into(), "carol".into()],
+        }
+    );
+
+    // SetScope rejects empty ids, unknown id, and invalid scope.
+    assert_eq!(
+        core.execute(Command::SetScope {
+            ids: vec![],
+            scope: ShareScope::SelfOnly,
+        })
+        .await
+        .err(),
+        Some(Code::Invalid)
+    );
+    assert_eq!(
+        core.execute(Command::SetScope {
+            ids: vec!["0123456789abcdef0123456789abcdef".into()],
+            scope: ShareScope::SelfOnly,
+        })
+        .await
+        .err(),
+        Some(Code::Invalid)
+    );
+    assert_eq!(
+        core.execute(Command::SetScope {
+            ids: vec![share_id.clone()],
+            scope: ShareScope::Members {
+                members: vec!["alice".into()],
+            },
+        })
+        .await
+        .err(),
+        Some(Code::Invalid)
+    );
+
+    // Active share SetScope narrows in-memory scope and drops unauthorized flows immediately,
+    // and unpublishes locally when Call::Publish fails (no active control worker on isolated link).
+    let alice_cancel = CancellationToken::new();
+    let bob_cancel = CancellationToken::new();
+    let _g_alice = core.traffic.register(FlowSpec {
+        kind: FlowKind::InboundLocal,
+        service: share_id.clone(),
+        peer_id: "p-alice".into(),
+        peer_member: "alice".into(),
+        src_port: None,
+        target: "198.51.100.10:80".parse().unwrap(),
+        local_port: None,
+        cancel: alice_cancel.clone(),
+    });
+    let _g_bob = core.traffic.register(FlowSpec {
+        kind: FlowKind::InboundLan,
+        service: share_id.clone(),
+        peer_id: "p-bob".into(),
+        peer_member: "bob".into(),
+        src_port: None,
+        target: "198.51.100.10:80".parse().unwrap(),
+        local_port: None,
+        cancel: bob_cancel.clone(),
+    });
+    let direct = direct::Direct::new(
+        Identity::new().unwrap(),
+        &*platform,
+        core.quit.child_token(),
+        false,
+    )
+    .unwrap();
+    let link = Link::isolated(direct);
+    {
+        let mut state = core.state.lock().unwrap();
+        state.link = Some(link.clone());
+        state.sharing.insert(
+            share_id.clone(),
+            Sharing {
+                publication: saved.shares[0].clone(),
+                cancel: link.direct.cancel.child_token(),
+            },
+        );
+    }
+    let err = core
+        .execute(Command::SetScope {
+            ids: vec![share_id.clone()],
+            scope: ShareScope::SelfOnly,
+        })
+        .await
+        .err();
+    assert_eq!(err, Some(Code::NotConnected));
+    assert!(!alice_cancel.is_cancelled());
+    assert!(bob_cancel.is_cancelled());
+    let reloaded = Local::load(dir.path()).unwrap();
+    assert_eq!(reloaded.shares()[0].scope, ShareScope::SelfOnly);
+    assert!(core.status().active.is_empty());
+
+    // View.members propagates to Status.members and clears on link_ended.
+    core.update_view(
+        &link,
+        View {
+            peers: vec![],
+            services: vec![],
+            members: vec![MemberSummary {
+                name: "bob".into(),
+                online: true,
+            }],
+        },
+    );
+    assert_eq!(
+        core.status().members,
+        vec![MemberSummary {
+            name: "bob".into(),
+            online: true,
+        }]
+    );
+    core.link_ended(&link, Some(Code::NotConnected));
+    assert!(core.status().members.is_empty());
+
+    core.stop();
+    core.wait_stopped().await;
+}
+
+#[test]
+fn scope_peer_and_view_serde_wire_format_and_defaults() {
+    assert_eq!(
+        serde_json::to_string(&ShareScope::Group).unwrap(),
+        r#"{"mode":"group"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&ShareScope::SelfOnly).unwrap(),
+        r#"{"mode":"self"}"#
+    );
+    let members_scope = ShareScope::Members {
+        members: vec!["alice".into(), "bob".into()],
+    };
+    let members_json = serde_json::to_string(&members_scope).unwrap();
+    assert_eq!(
+        members_json,
+        r#"{"mode":"members","members":["alice","bob"]}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ShareScope>(r#"{"mode":"group"}"#).unwrap(),
+        ShareScope::Group
+    );
+    assert_eq!(
+        serde_json::from_str::<ShareScope>(r#"{"mode":"self"}"#).unwrap(),
+        ShareScope::SelfOnly
+    );
+    assert_eq!(
+        serde_json::from_str::<ShareScope>(&members_json).unwrap(),
+        members_scope
+    );
+
+    let legacy_pub: Publication = serde_json::from_str(
+        r#"{"id":"0123456789abcdef0123456789abcdef","name":"svc","rules":{"ips":[{"start":"198.51.100.10","end":"198.51.100.10"}],"ports":[{"start":80,"end":80}]},"http":false}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_pub.scope, ShareScope::Group);
+    assert!(!serde_json::to_string(&legacy_pub).unwrap().contains("\"scope\""));
+
+    let mut scoped_pub = legacy_pub;
+    scoped_pub.scope = ShareScope::SelfOnly;
+    let scoped_json = serde_json::to_string(&scoped_pub).unwrap();
+    assert!(scoped_json.contains(r#""scope":{"mode":"self"}"#));
+    assert_eq!(
+        serde_json::from_str::<Publication>(&scoped_json).unwrap(),
+        scoped_pub
+    );
+
+    let legacy_peer: Peer = serde_json::from_str(r#"{"id":"p1","certificate":[1,2,3]}"#).unwrap();
+    assert_eq!(legacy_peer.member, "");
+    assert!(!serde_json::to_string(&legacy_peer).unwrap().contains("\"member\""));
+    let peer_with_member = Peer {
+        id: "p2".into(),
+        certificate: vec![4],
+        generation: 2,
+        member: "alice".into(),
+    };
+    let peer_json = serde_json::to_string(&peer_with_member).unwrap();
+    assert!(peer_json.contains(r#""member":"alice""#));
+    assert_eq!(serde_json::from_str::<Peer>(&peer_json).unwrap(), peer_with_member);
+
+    let legacy_view: View = serde_json::from_str(r#"{"peers":[],"services":[]}"#).unwrap();
+    assert!(legacy_view.members.is_empty());
+    assert!(!serde_json::to_string(&legacy_view).unwrap().contains("\"members\""));
+
+    let offline = MemberSummary {
+        name: "bob".into(),
+        online: false,
+    };
+    assert_eq!(serde_json::to_string(&offline).unwrap(), r#"{"name":"bob"}"#);
+    let view = View {
+        peers: vec![peer_with_member],
+        services: vec![],
+        members: vec![
+            MemberSummary {
+                name: "alice".into(),
+                online: true,
+            },
+            offline,
+        ],
+    };
+    let view_json = serde_json::to_string(&view).unwrap();
+    assert!(view_json.contains(r#""members":[{"name":"alice","online":true},{"name":"bob"}]"#));
+    assert_eq!(serde_json::from_str::<View>(&view_json).unwrap(), view);
 }

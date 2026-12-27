@@ -4,11 +4,13 @@ import {
   effectiveKind as rawEffectiveKind,
   formatEndpoint,
   formatRanges,
+  normalizeScope,
   osLabel,
   resolveHostOs,
+  scopeLabel,
 } from "../../../../packages/ui/host-card.js";
 import { EMPTY_FORWARDS, forwardsOfService, indexOf, serviceKey } from "./state";
-import type { Mapping, Offering, ServiceKind, Share, SourceInfo, Span, Status } from "./types";
+import type { Mapping, Offering, ServiceKind, Share, ShareScope, SourceInfo, Span, Status } from "./types";
 
 export const effectiveKind = (s: Share): ServiceKind => rawEffectiveKind(s) as ServiceKind;
 export const kindBadgeText = (kind: ServiceKind) => kind.toUpperCase();
@@ -104,6 +106,18 @@ export function matchesTokens(haystack: string, tokens: string[]): boolean {
   return tokens.every((tok) => haystack.includes(tok));
 }
 
+function scopeSearchText(scope: Share["scope"], redacted = false): string {
+  const norm = normalizeScope(scope) as ShareScope;
+  const label = scopeLabel(norm, { zh: isZh(), redacted }).text;
+  if (norm.mode === "members") {
+    return redacted
+      ? `${label} members 定向 direct`
+      : `${label} members 指定成员 ${norm.members.join(" ")}`;
+  }
+  if (norm.mode === "self") return `${label} self 仅自己`;
+  return `${label} group 全组`;
+}
+
 export function remoteSearchHaystack(s: Offering, data: Status): string {
   const idx = indexOf(data);
   const key = serviceKey(s);
@@ -117,16 +131,18 @@ export function remoteSearchHaystack(s: Offering, data: Status): string {
   const endpointOrig = endpoint(s.rules.ips, s.rules.ports);
   const endpointAccess = endpoint([...ips.original, ...ips.virtual], s.rules.ports);
   const fwds = idx.forwards.get(s.id) ?? EMPTY_FORWARDS;
+  const selfMember = s.member === data.member;
   const text = [
     s.name,
     label?.remark ?? "",
     label?.alias ?? "",
     s.member,
-    s.member === data.member ? `${t("source_self")} 本账号 my account` : "",
+    selfMember ? `${t("source_self")} 本账号 my account` : "",
     s.device ?? "",
     devOs,
     osLabel(os),
     kind,
+    scopeSearchText(s.scope, !selfMember),
     endpointOrig,
     endpointAccess,
     inputRanges(s.rules.ips),
@@ -150,6 +166,7 @@ export function localSearchHaystack(s: Share, data: Status): string {
     `${t("badge_local")} ${t("source_self")} 本机 本账号 local my account`,
     osLabel(os),
     kind,
+    scopeSearchText(s.scope, false),
     endpoint(s.rules.ips, s.rules.ports),
     inputRanges(s.rules.ips),
     inputRanges(s.rules.ports),

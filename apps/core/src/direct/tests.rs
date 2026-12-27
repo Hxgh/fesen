@@ -131,11 +131,13 @@ async fn alternate_candidates_advertise_and_accept_on_their_own_socket() {
         id: "sender".into(),
         certificate: origin.cert,
         generation: 0,
+        member: String::new(),
     }]);
     sender.renew(vec![Peer {
         id: "receiver".into(),
         certificate: target.cert,
         generation: 0,
+        member: String::new(),
     }]);
     let candidates = receiver.candidates(vec![Ipv4Addr::new(198, 51, 100, 1)]);
     assert_eq!(candidates.len(), 2);
@@ -171,11 +173,13 @@ async fn failed_handshake_retries_once_with_fresh_candidates_without_stun() {
         id: "phone".into(),
         certificate: a.cert,
         generation: 1,
+        member: String::new(),
     }]);
     sender.renew(vec![Peer {
         id: "mac".into(),
         certificate: b.cert,
         generation: 1,
+        member: String::new(),
     }]);
     let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, receiver.local_port()));
     let mut attempts = 0;
@@ -220,11 +224,13 @@ async fn ipv6_transport_authenticates_and_carries_an_ipv4_target() {
         id: "publisher".into(),
         certificate: publisher.cert,
         generation: 0,
+        member: String::new(),
     }]);
     receiver.renew(vec![Peer {
         id: "caller".into(),
         certificate: caller.cert,
         generation: 0,
+        member: String::new(),
     }]);
     let advertised = receiver.candidates6();
     assert_eq!(advertised.len(), 1);
@@ -274,6 +280,7 @@ fn expired_roster_cannot_authorize_new_traffic() {
         id: "member".into(),
         certificate: cert.clone(),
         generation: 0,
+        member: String::new(),
     }]);
     let allowed = membership.certificate(&cert).unwrap();
     membership.expire_now();
@@ -292,18 +299,31 @@ fn peer_session_generation_invalidates_the_previous_membership() {
             id: "member".into(),
             certificate: cert.clone(),
             generation: 1,
+        member: String::new(),
         }])
         .is_empty());
     let previous = membership.peer("member").unwrap();
 
     let changed = membership.renew(vec![Peer {
         id: "member".into(),
-        certificate: cert,
+        certificate: cert.clone(),
         generation: 2,
+        member: String::new(),
     }]);
     assert_eq!(changed, vec!["member"]);
     assert!(previous.cancel.is_cancelled());
-    assert_eq!(membership.peer("member").unwrap().generation, 2);
+    let gen2 = membership.peer("member").unwrap();
+    assert_eq!(gen2.generation, 2);
+
+    let member_changed = membership.renew(vec![Peer {
+        id: "member".into(),
+        certificate: cert,
+        generation: 2,
+        member: "bob".into(),
+    }]);
+    assert_eq!(member_changed, vec!["member"]);
+    assert!(gen2.cancel.is_cancelled());
+    assert_eq!(membership.peer("member").unwrap().member, "bob");
 }
 
 #[tokio::test]
@@ -319,6 +339,7 @@ async fn quic_bulk_stream_throughput_and_o1_membership_lookup() {
         id: "sender".into(),
         certificate: sender_id.cert.clone(),
         generation: 0,
+        member: String::new(),
     });
     for i in 1..128u16 {
         let mut fake = vec![0u8; 128];
@@ -327,6 +348,7 @@ async fn quic_bulk_stream_throughput_and_o1_membership_lookup() {
             id: format!("peer-{i}"),
             certificate: fake,
             generation: 0,
+        member: String::new(),
         });
     }
     receiver.renew(peers);
@@ -334,6 +356,7 @@ async fn quic_bulk_stream_throughput_and_o1_membership_lookup() {
         id: "receiver".into(),
         certificate: receiver_id.cert,
         generation: 0,
+        member: String::new(),
     }]);
     assert!(receiver.membership.certificate(&sender_id.cert).is_some());
 
@@ -430,11 +453,13 @@ async fn auxiliary_path_close_and_drop_connection_keep_primary_alive() {
         id: "sender".into(),
         certificate: origin.cert,
         generation: 0,
+        member: String::new(),
     }]);
     sender.renew(vec![Peer {
         id: "receiver".into(),
         certificate: target.cert,
         generation: 0,
+        member: String::new(),
     }]);
 
     let updated = receiver.refresh_ipv6(vec!["2001:db8::42".parse().unwrap()]);

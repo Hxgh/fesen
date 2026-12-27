@@ -5,7 +5,7 @@ import { meaningfulHostName, singleIp, singlePort, singleSpan } from "../../../.
 import { openPopoverMenu } from "../../../../packages/ui/popover.js";
 import { edit, editor, render, request, showError, switchForwardPort } from "../app/runtime";
 import { customize } from "../dialogs/access-dialog";
-import { confirmRemoveShare, openAddShare } from "../dialogs/share-dialog";
+import { confirmRemoveShare, openAddShare, openScopeDialog } from "../dialogs/share-dialog";
 import { showSiteDialog } from "../dialogs/site-dialog";
 import { accessIpFor, addresses, effectiveKind, kindBadgeText, mapsForService, toInt, toIp } from "../model/net";
 import { forwardFor, forwardsOfService, labelFor, probes, serviceKey, state } from "../model/state";
@@ -420,6 +420,11 @@ export function rowActions(
       },
     ];
     if (!owner) {
+      secondary.push({
+        icon: "lock",
+        label: t("scope_change_action"),
+        onSelect: () => openScopeDialog([service], name),
+      });
       const hostIp = singleIp(service);
       if (hostIp) {
         secondary.push({

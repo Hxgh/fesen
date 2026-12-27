@@ -514,6 +514,7 @@ mod tests {
                 http: false,
                 kind: None,
                 host_os: None,
+                scope: fesen_proto::ShareScope::Group,
             },
         };
         let mut network = Network {
@@ -610,6 +611,7 @@ mod tests {
                 http: false,
                 kind: None,
                 host_os: None,
+                scope: fesen_proto::ShareScope::Group,
             },
         };
         let network = Network::default();
@@ -702,6 +704,7 @@ mod tests {
                 http: false,
                 kind: None,
                 host_os: None,
+                scope: fesen_proto::ShareScope::Group,
             },
         };
         let network = Network::default();
@@ -733,7 +736,7 @@ mod tests {
             service: Publication {
                 follow_local: false, id: "svc".into(), name: "web".into(),
                 rules: Rules::parse(&format!("{private},{shared},{public}"), "80").unwrap(),
-                http: false, kind: None, host_os: None,
+                http: false, kind: None, host_os: None, scope: fesen_proto::ShareScope::Group,
             }
         };
         let label = Label { binding: None, service: "svc".into(), remark: String::new(),
@@ -782,6 +785,7 @@ mod tests {
                 http: false,
                 kind: None,
                 host_os: None,
+                scope: fesen_proto::ShareScope::Group,
             },
         };
         let overlap_offer = Offering {
@@ -797,6 +801,7 @@ mod tests {
                 http: false,
                 kind: None,
                 host_os: None,
+                scope: fesen_proto::ShareScope::Group,
             },
         };
         for virtual_tunnel in [false, true] {

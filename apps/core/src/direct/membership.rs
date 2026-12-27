@@ -25,6 +25,7 @@ pub struct Allowed {
     pub certificate: Arc<[u8]>,
     pub cancel: CancellationToken,
     pub generation: u64,
+    pub member: String,
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +52,7 @@ impl Membership {
                 Some(v)
                     if v.certificate.as_ref() == p.certificate.as_slice()
                         && v.generation == p.generation
+                        && v.member == p.member
                         && !v.cancel.is_cancelled() =>
                 {
                     v
@@ -62,12 +64,14 @@ impl Membership {
                         certificate: Arc::from(p.certificate),
                         cancel: CancellationToken::new(),
                         generation: p.generation,
+                        member: p.member,
                     }
                 }
                 None => Allowed {
                     certificate: Arc::from(p.certificate),
                     cancel: CancellationToken::new(),
                     generation: p.generation,
+                    member: p.member,
                 },
             };
             lease.by_cert.insert(valid.certificate.clone(), p.id.clone());

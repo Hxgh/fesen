@@ -70,6 +70,7 @@ async fn same_account_supports_multiple_concurrent_devices() {
             http: true,
             kind: Some(fesen_proto::ServiceKind::Http),
             host_os: None,
+            scope: fesen_proto::ShareScope::Group,
             republish: false,
         })
         .await
@@ -145,6 +146,7 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
             http: true,
             kind: Some(fesen_proto::ServiceKind::Http),
             host_os: None,
+            scope: fesen_proto::ShareScope::Group,
             republish: false,
         })
         .await
@@ -160,6 +162,7 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
             http: false,
             kind: Some(fesen_proto::ServiceKind::Ssh),
             host_os: None,
+            scope: fesen_proto::ShareScope::Group,
             republish: false,
         })
         .await
@@ -239,6 +242,7 @@ async fn startup_preferences_auto_restore_only_on_same_network() {
             auto_connect: Some(false),
             auto_share: Some(false),
             cloud_backup: None,
+            default_scope: None,
         })
         .await
         .unwrap();
@@ -432,7 +436,8 @@ async fn dhcp_rebinds_only_explicit_local_targets_and_their_access_settings() {
     }
     let save = |follow_local, port: u16| Command::Save {
         id: None, follow_local, name: old.to_string(), ips: old.to_string(),
-        ports: port.to_string(), http: false, kind: None, host_os: None, republish: false,
+        ports: port.to_string(), http: false, kind: None, host_os: None,
+        scope: fesen_proto::ShareScope::Group, republish: false,
     };
     let service = publisher.execute(save(true, 8080)).await.unwrap().shares[0].id.clone();
     let fixed = publisher.execute(save(false, 8081)).await.unwrap().shares[1].id.clone();
@@ -863,6 +868,7 @@ async fn device_identity_os_reinstall_restore_and_cloud_sync() {
             http: true,
             kind: Some(fesen_proto::ServiceKind::Http),
             host_os: None,
+            scope: fesen_proto::ShareScope::Group,
             republish: false,
         })
         .await
@@ -931,6 +937,7 @@ async fn device_identity_os_reinstall_restore_and_cloud_sync() {
             http: false,
             kind: Some(fesen_proto::ServiceKind::Ssh),
             host_os: Some(fesen_proto::HostOs::Linux),
+            scope: fesen_proto::ShareScope::Group,
             republish: false,
         })
         .await
@@ -1014,6 +1021,171 @@ async fn device_identity_os_reinstall_restore_and_cloud_sync() {
     assert!(restored.forwards.iter().any(|f| f.service == phone_share && f.local_port == fwd_port));
 
     for core in [reinstalled, phone] {
+        core.stop();
+        core.wait_stopped().await;
+    }
+    web.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_scope_isolates_devices_and_updates_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store::db(&dir.path().join("db")).unwrap();
+    let hash = store::password_hash(PASSWORD).unwrap();
+    store::create(&db, "alice", &hash, true).unwrap();
+    store::create(&db, "bob", &hash, false).unwrap();
+    store::create(&db, "carol", &hash, false).unwrap();
+
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = http.local_addr().unwrap();
+    let base = origin(&format!("http://{server}")).unwrap();
+    let app = App::new(db, base.clone(), 0, None).unwrap();
+    let web = tokio::spawn(axum::serve(http, router(app)).into_future());
+
+    let alice_mac = Core::new(
+        dir.path().join("alice_mac"),
+        Adapter::new("lan-a1", Ipv4Addr::new(192, 0, 2, 10), None),
+        false,
+    )
+    .unwrap();
+    let alice_phone = Core::new(
+        dir.path().join("alice_phone"),
+        Adapter::new("lan-a2", Ipv4Addr::new(192, 0, 2, 11), None),
+        false,
+    )
+    .unwrap();
+    let bob_pc = Core::new(
+        dir.path().join("bob_pc"),
+        Adapter::new("lan-b1", Ipv4Addr::new(192, 0, 2, 12), None),
+        false,
+    )
+    .unwrap();
+
+    for (core, user, label) in [
+        (&alice_mac, "alice", "AliceMac"),
+        (&alice_phone, "alice", "AlicePhone"),
+        (&bob_pc, "bob", "BobPC"),
+    ] {
+        core.execute(Command::Join {
+            address: base.to_string(),
+        })
+        .await
+        .unwrap();
+        core.execute(Command::Login {
+            username: user.into(),
+            password: PASSWORD.into(),
+            label: label.into(),
+        })
+        .await
+        .unwrap();
+        eventually(|| core.status().online).await;
+    }
+
+    // Group member directory is pushed to all connected clients with live online flags.
+    eventually(|| {
+        alice_mac.status().members
+            == vec![
+                fesen_proto::MemberSummary {
+                    name: "alice".into(),
+                    online: true,
+                },
+                fesen_proto::MemberSummary {
+                    name: "bob".into(),
+                    online: true,
+                },
+                fesen_proto::MemberSummary {
+                    name: "carol".into(),
+                    online: false,
+                },
+            ]
+    })
+    .await;
+
+    // Publish a SelfOnly service from AliceMac: AlicePhone sees it, BobPC does not.
+    let saved = alice_mac
+        .execute(Command::Save {
+            follow_local: false,
+            id: None,
+            name: "PrivateAdmin".into(),
+            ips: "192.0.2.50".into(),
+            ports: "8080".into(),
+            http: true,
+            kind: Some(fesen_proto::ServiceKind::Http),
+            host_os: None,
+            scope: fesen_proto::ShareScope::SelfOnly,
+            republish: false,
+        })
+        .await
+        .unwrap();
+    let share_id = saved.shares[0].id.clone();
+    alice_mac
+        .execute(Command::Share {
+            id: share_id.clone(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    eventually(|| {
+        alice_phone
+            .status()
+            .services
+            .iter()
+            .any(|o| o.service.id == share_id && o.service.scope == fesen_proto::ShareScope::SelfOnly)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(bob_pc.status().services.is_empty());
+
+    // Live-widen to Members([bob, carol]): BobPC sees it redacted to [bob]; AlicePhone sees both.
+    alice_mac
+        .execute(Command::SetScope {
+            ids: vec![share_id.clone()],
+            scope: fesen_proto::ShareScope::Members {
+                members: vec!["bob".into(), "carol".into()],
+            },
+        })
+        .await
+        .unwrap();
+    eventually(|| {
+        bob_pc.status().services.iter().any(|o| {
+            o.service.id == share_id
+                && o.service.scope
+                    == fesen_proto::ShareScope::Members {
+                        members: vec!["bob".into()],
+                    }
+        })
+    })
+    .await;
+    eventually(|| {
+        alice_phone.status().services.iter().any(|o| {
+            o.service.id == share_id
+                && o.service.scope
+                    == fesen_proto::ShareScope::Members {
+                        members: vec!["bob".into(), "carol".into()],
+                    }
+        })
+    })
+    .await;
+
+    // Live-narrow back to SelfOnly: BobPC loses visibility immediately while AlicePhone keeps it.
+    alice_mac
+        .execute(Command::SetScope {
+            ids: vec![share_id.clone()],
+            scope: fesen_proto::ShareScope::SelfOnly,
+        })
+        .await
+        .unwrap();
+    eventually(|| bob_pc.status().services.is_empty()).await;
+    eventually(|| {
+        alice_phone
+            .status()
+            .services
+            .iter()
+            .any(|o| o.service.id == share_id && o.service.scope == fesen_proto::ShareScope::SelfOnly)
+    })
+    .await;
+
+    for core in [alice_mac, alice_phone, bob_pc] {
         core.stop();
         core.wait_stopped().await;
     }

@@ -317,7 +317,7 @@ async fn action(
             let g = app.inner.lock().unwrap();
             gate(&g, &headers)?;
             store::create(&g.db, &username, &hash, false)?;
-            false
+            true
         }
         Action::Reset { username, password } => {
             gate(&app.inner.lock().unwrap(), &headers)?;
@@ -334,10 +334,8 @@ async fn action(
             store::change_user(&mut g.db, &username, None, Some(!enabled))?;
             if !enabled {
                 g.remove_member(&username);
-                true
-            } else {
-                false
             }
+            true
         }
         Action::ChangePassword { current, password } => {
             let actor = gate(&app.inner.lock().unwrap(), &headers)?;

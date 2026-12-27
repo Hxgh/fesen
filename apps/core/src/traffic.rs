@@ -92,6 +92,7 @@ pub struct FlowSpec {
     pub kind: FlowKind,
     pub service: String,
     pub peer_id: String,
+    pub peer_member: String,
     pub src_port: Option<u16>,
     pub target: SocketAddrV4,
     pub local_port: Option<u16>,
@@ -103,6 +104,7 @@ struct ActiveFlow {
     kind: FlowKind,
     service: String,
     peer_id: String,
+    peer_member: String,
     src_port: Option<u16>,
     target: SocketAddrV4,
     local_port: Option<u16>,
@@ -235,6 +237,7 @@ impl TrafficTracker {
             kind: spec.kind,
             service: spec.service,
             peer_id: spec.peer_id,
+            peer_member: spec.peer_member,
             src_port: spec.src_port,
             target: spec.target,
             local_port: spec.local_port,
@@ -263,6 +266,29 @@ impl TrafficTracker {
         } else {
             false
         }
+    }
+
+    pub fn drop_unauthorized_flows(
+        &self,
+        service: &str,
+        owner_member: &str,
+        scope: &fesen_proto::ShareScope,
+    ) -> usize {
+        if scope.is_group() {
+            return 0;
+        }
+        let flows = self.flows.lock().unwrap();
+        let mut count = 0;
+        for flow in flows.values() {
+            if matches!(flow.kind, FlowKind::InboundLocal | FlowKind::InboundLan)
+                && flow.service == service
+                && (flow.peer_member.is_empty() || !scope.allows(owner_member, &flow.peer_member))
+            {
+                flow.cancel.cancel();
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn snapshot(
@@ -657,6 +683,7 @@ mod tests {
             kind: FlowKind::InboundLocal,
             service: "svc1".into(),
             peer_id: "Mac".into(),
+            peer_member: "alice".into(),
             src_port: Some(50123),
             target: "192.0.2.10:22".parse().unwrap(),
             local_port: None,
@@ -713,5 +740,68 @@ mod tests {
         assert!(!off.enabled);
         assert!(off.history.is_empty());
         assert_eq!(off.total_tx_bytes, 0);
+    }
+
+    #[test]
+    fn drop_unauthorized_flows_only_cancels_disallowed_inbound_flows_for_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(TrafficTracker::new(Arc::new(Log::new(dir.path()))));
+        let register = |kind, service: &str, peer_member: &str| {
+            let cancel = CancellationToken::new();
+            let guard = tracker.register(FlowSpec {
+                kind,
+                service: service.into(),
+                peer_id: "peer".into(),
+                peer_member: peer_member.into(),
+                src_port: None,
+                target: "192.0.2.10:80".parse().unwrap(),
+                local_port: None,
+                cancel: cancel.clone(),
+            });
+            (guard, cancel)
+        };
+
+        let (_g_alice, c_alice) = register(FlowKind::InboundLocal, "svc1", "alice");
+        let (_g_bob, c_bob) = register(FlowKind::InboundLan, "svc1", "bob");
+        let (_g_carol, c_carol) = register(FlowKind::InboundLocal, "svc1", "carol");
+        let (_g_empty, c_empty) = register(FlowKind::InboundLocal, "svc1", "");
+        let (_g_other_svc, c_other_svc) = register(FlowKind::InboundLocal, "svc2", "bob");
+        let (_g_out_tun, c_out_tun) = register(FlowKind::OutboundTun, "svc1", "bob");
+        let (_g_out_fwd, c_out_fwd) = register(FlowKind::OutboundForward, "svc1", "");
+
+        assert_eq!(
+            tracker.drop_unauthorized_flows("svc1", "alice", &fesen_proto::ShareScope::Group),
+            0
+        );
+        assert!(
+            ![&c_alice, &c_bob, &c_carol, &c_empty, &c_other_svc, &c_out_tun, &c_out_fwd]
+                .into_iter()
+                .any(CancellationToken::is_cancelled)
+        );
+
+        let members_scope = fesen_proto::ShareScope::Members {
+            members: vec!["bob".into()],
+        };
+        assert_eq!(
+            tracker.drop_unauthorized_flows("svc1", "alice", &members_scope),
+            2
+        );
+        assert!(!c_alice.is_cancelled());
+        assert!(!c_bob.is_cancelled());
+        assert!(c_carol.is_cancelled());
+        assert!(c_empty.is_cancelled());
+        assert!(!c_other_svc.is_cancelled());
+        assert!(!c_out_tun.is_cancelled());
+        assert!(!c_out_fwd.is_cancelled());
+
+        assert_eq!(
+            tracker.drop_unauthorized_flows("svc1", "alice", &fesen_proto::ShareScope::SelfOnly),
+            3
+        );
+        assert!(!c_alice.is_cancelled());
+        assert!(c_bob.is_cancelled());
+        assert!(!c_other_svc.is_cancelled());
+        assert!(!c_out_tun.is_cancelled());
+        assert!(!c_out_fwd.is_cancelled());
     }
 }

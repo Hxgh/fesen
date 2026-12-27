@@ -119,6 +119,25 @@ async fn send(socket: &mut WebSocket, event: Event) -> Result<(), ()> {
     send_raw(socket, text.into()).await
 }
 
+fn view_frame_for(
+    app: &App,
+    viewer_id: &str,
+    viewer_member: &str,
+    latest_rev: u64,
+    cached: &mut Option<(u64, Utf8Bytes)>,
+) -> Option<Utf8Bytes> {
+    if let Some((rev, frame)) = cached
+        && *rev == latest_rev
+    {
+        return Some(frame.clone());
+    }
+    let (rev, view) = app.inner.lock().unwrap().view_for(viewer_id, viewer_member);
+    let json = serde_json::to_string(&Event::View { view }).ok()?;
+    let frame = Utf8Bytes::from(json);
+    *cached = Some((rev, frame.clone()));
+    Some(frame)
+}
+
 async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
     let Ok(Some(Ok(Message::Text(data)))) = timeout(HEARTBEAT, socket.recv()).await else {
         return;
@@ -126,7 +145,7 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
     let Ok(hello) = serde_json::from_str::<Hello>(&data) else {
         return;
     };
-    let mut changed = app.view_frame.subscribe();
+    let mut changed = app.subscribe_views();
     let (tx, mut rx) = mpsc::channel(24);
     let cert = &hello.certificate;
     let authorized = async {
@@ -213,7 +232,7 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
             &mut socket,
             Event::Welcome {
                 device: id.clone(),
-                member,
+                member: member.clone(),
                 token,
                 probe: session.probe.clone(),
                 udp_port: app.udp_port,
@@ -224,6 +243,7 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
         )
         .await?;
         send(&mut socket, Event::Sync { prefs, profiles }).await?;
+        let mut cached_view: Option<(u64, Utf8Bytes)> = None;
         let mut tick = interval(HEARTBEAT);
         let mut last = Instant::now();
         let mut allowance = 128u16;
@@ -251,12 +271,16 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
                 _ = tick.tick() => {
                     if last.elapsed() >= PRESENCE_TIMEOUT { break; }
                     allowance = 128;
-                    let frame = changed.borrow_and_update().1.clone();
-                    send_raw(&mut socket, frame).await?;
+                    let rev = *changed.borrow_and_update();
+                    if let Some(frame) = view_frame_for(&app, &id, &member, rev, &mut cached_view) {
+                        send_raw(&mut socket, frame).await?;
+                    }
                 }
                 Ok(()) = changed.changed() => {
-                    let frame = changed.borrow_and_update().1.clone();
-                    send_raw(&mut socket, frame).await?;
+                    let rev = *changed.borrow_and_update();
+                    if let Some(frame) = view_frame_for(&app, &id, &member, rev, &mut cached_view) {
+                        send_raw(&mut socket, frame).await?;
+                    }
                 }
                 Some(frame) = rx.recv() => send_raw(&mut socket, frame).await?,
                 data = socket.recv() => {

@@ -6,11 +6,11 @@ use axum::{
 use fesen_acl::{MAX_ADDRESSES, count, union};
 use fesen_proto::{
     Call, Code, DeviceOs, Event, MAX_CANDIDATES, MAX_DEVICES, MAX_IPV6_CANDIDATES,
-    MAX_PUBLICATIONS, Offering, Peer, Publication, View, candidate, candidate6,
+    MAX_PUBLICATIONS, MemberSummary, Offering, Peer, Publication, View, candidate, candidate6,
 };
 use rusqlite::Connection;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
@@ -143,7 +143,7 @@ impl AuthLimiter {
 pub struct App {
     pub inner: Arc<Mutex<Group>>,
     auth_limiter: Arc<Mutex<AuthLimiter>>,
-    pub view_frame: watch::Sender<(u64, Utf8Bytes)>,
+    view_gen: watch::Sender<u64>,
     pub password_slots: Arc<tokio::sync::Semaphore>,
     pub dummy_hash: Arc<String>,
     pub origin: Url,
@@ -161,12 +161,6 @@ impl App {
         udp_port: u16,
         stun: Option<String>,
     ) -> Result<Self, Code> {
-        let initial_frame = Utf8Bytes::from(
-            serde_json::to_string(&Event::View {
-                view: View::default(),
-            })
-            .map_err(|_| Code::Internal)?,
-        );
         let origin_header: Arc<str> = origin.origin().ascii_serialization().into();
         let expected_authority: Arc<str> = match (origin.host_str(), origin.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}").into(),
@@ -186,7 +180,7 @@ impl App {
                 view_gen: 0,
             })),
             auth_limiter: Arc::new(Mutex::new(AuthLimiter::default())),
-            view_frame: watch::channel((0u64, initial_frame)).0,
+            view_gen: watch::channel(0u64).0,
             password_slots: Arc::new(tokio::sync::Semaphore::new(3)),
             dummy_hash: Arc::new(store::password_hash(&store::secret())?),
             origin,
@@ -198,19 +192,24 @@ impl App {
         })
     }
 
+    pub fn subscribe_views(&self) -> watch::Receiver<u64> {
+        self.view_gen.subscribe()
+    }
+
     pub fn changed(&self) {
-        let (revision, view) = self.inner.lock().unwrap().next_view();
-        if let Ok(json) = serde_json::to_string(&Event::View { view }) {
-            let frame = Utf8Bytes::from(json);
-            self.view_frame.send_if_modified(|slot| {
-                if revision > slot.0 {
-                    *slot = (revision, frame);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
+        let rev = {
+            let mut g = self.inner.lock().unwrap();
+            g.view_gen = g.view_gen.wrapping_add(1);
+            g.view_gen
+        };
+        self.view_gen.send_if_modified(|slot| {
+            if rev > *slot {
+                *slot = rev;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub async fn verify_limited(
@@ -442,11 +441,6 @@ impl Group {
         }
     }
 
-    pub fn next_view(&mut self) -> (u64, View) {
-        self.view_gen = self.view_gen.wrapping_add(1);
-        (self.view_gen, self.view())
-    }
-
     pub fn services(&self) -> Vec<Offering> {
         let cap: usize = self.online.values().map(|d| d.publications.len()).sum();
         let mut services = Vec::with_capacity(cap);
@@ -470,23 +464,45 @@ impl Group {
         services
     }
 
-    pub fn view(&self) -> View {
-        let mut peers = Vec::with_capacity(self.online.len());
-        let cap: usize = self.online.values().map(|d| d.publications.len()).sum();
-        let mut services = Vec::with_capacity(cap);
-        for (id, d) in &self.online {
-            peers.push(Peer {
-                id: id.clone(),
-                certificate: d.cert.clone(),
-                generation: d.session.generation,
+    pub fn view_for(&self, viewer_id: &str, viewer_member: &str) -> (u64, View) {
+        let viewer_online = self.online.get(viewer_id);
+        let mut peers = Vec::new();
+        let mut services = Vec::new();
+        let mut online_members = HashSet::with_capacity(self.online.len());
+        for (peer_id, d) in &self.online {
+            online_members.insert(d.member.as_str());
+            let mut can_view_any = false;
+            for s in &d.publications {
+                if s.scope.allows(&d.member, viewer_member) {
+                    can_view_any = true;
+                    let mut service = s.clone();
+                    service.scope = s.scope.redacted_for(&d.member, viewer_member);
+                    services.push(Offering {
+                        owner: peer_id.clone(),
+                        member: d.member.clone(),
+                        device: Some(d.label.clone()),
+                        device_os: d.os,
+                        service,
+                    });
+                }
+            }
+            let can_connect_to_viewer = viewer_online.is_some_and(|me| {
+                me.publications
+                    .iter()
+                    .any(|p| p.scope.allows(viewer_member, &d.member))
             });
-            services.extend(d.publications.iter().map(|s| Offering {
-                owner: id.clone(),
-                member: d.member.clone(),
-                device: Some(d.label.clone()),
-                device_os: d.os,
-                service: s.clone(),
-            }));
+            if peer_id == viewer_id
+                || d.member == viewer_member
+                || can_view_any
+                || can_connect_to_viewer
+            {
+                peers.push(Peer {
+                    id: peer_id.clone(),
+                    member: d.member.clone(),
+                    certificate: d.cert.clone(),
+                    generation: d.session.generation,
+                });
+            }
         }
         peers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         services.sort_unstable_by(|a, b| {
@@ -497,7 +513,21 @@ impl Group {
                 &b.service.id,
             ))
         });
-        View { peers, services }
+        let members = store::enabled_members(&self.db)
+            .into_iter()
+            .map(|name| {
+                let online = online_members.contains(name.as_str());
+                MemberSummary { name, online }
+            })
+            .collect();
+        (
+            self.view_gen,
+            View {
+                peers,
+                services,
+                members,
+            },
+        )
     }
 
     pub fn call(&mut self, id: &str, session: &Arc<Session>, call: Call) -> Result<bool, Code> {
@@ -505,17 +535,24 @@ impl Group {
             return Err(Code::Unauthorized);
         }
         match call {
-            Call::Publish { service } => {
+            Call::Publish { mut service } => {
+                let member = self.online[id].member.clone();
+                service.scope = service.scope.checked_for_owner(&member)?;
                 let service = service.checked()?;
                 let mut pool = Vec::new();
                 let mut publications = 0;
+                let mut replace_idx = None;
                 for (other_id, other) in &self.online {
-                    for existing in &other.publications {
+                    for (idx, existing) in other.publications.iter().enumerate() {
                         if existing.id == service.id {
-                            if other_id == id && existing == &service {
+                            if other_id != id {
+                                return Err(Code::Conflict);
+                            }
+                            if existing == &service {
                                 return Ok(false);
                             }
-                            return Err(Code::Conflict);
+                            replace_idx = Some(idx);
+                            continue;
                         }
                         if other_id == id && existing.rules.conflicts(&service.rules) {
                             return Err(Code::Conflict);
@@ -538,13 +575,17 @@ impl Group {
                         .map(|r| (u32::from(r.start), u32::from(r.end))),
                 );
                 let mine = &mut self.online.get_mut(id).unwrap().publications;
-                if mine.len() >= 32
-                    || publications >= MAX_PUBLICATIONS
-                    || count(&union(pool)) > MAX_ADDRESSES
-                {
+                if replace_idx.is_none() && (mine.len() >= 32 || publications >= MAX_PUBLICATIONS) {
                     return Err(Code::Limit);
                 }
-                mine.push(service);
+                if count(&union(pool)) > MAX_ADDRESSES {
+                    return Err(Code::Limit);
+                }
+                if let Some(idx) = replace_idx {
+                    mine[idx] = service;
+                } else {
+                    mine.push(service);
+                }
                 Ok(true)
             }
             Call::Unpublish { id: publication } => {
@@ -584,10 +625,14 @@ impl Group {
                     return Err(Code::Invalid);
                 }
                 let b = self.online.get(&peer).ok_or(Code::Offline)?;
-                if b.publications.is_empty() {
+                let a = &self.online[id];
+                if !b
+                    .publications
+                    .iter()
+                    .any(|p| p.scope.allows(&b.member, &a.member))
+                {
                     return Err(Code::Unauthorized);
                 }
-                let a = &self.online[id];
                 let to_b = serde_json::to_string(&Event::Punch {
                     peer: id.to_owned(),
                     generation: Some(a.session.generation),
@@ -684,5 +729,405 @@ impl Group {
                 p
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use fesen_acl::Rules;
+    use fesen_proto::ShareScope;
+
+    fn make_pub(id: &str, name: &str, ip: &str, port: &str, scope: ShareScope) -> Publication {
+        Publication {
+            id: id.into(),
+            name: name.into(),
+            rules: Rules::parse(ip, port).unwrap(),
+            follow_local: false,
+            http: false,
+            kind: None,
+            host_os: None,
+            scope,
+        }
+    }
+
+    fn add_device(
+        group: &mut Group,
+        id: &str,
+        member: &str,
+        label: &str,
+    ) -> (Arc<Session>, mpsc::Receiver<Utf8Bytes>) {
+        let (tx, rx) = mpsc::channel(4);
+        let session = group
+            .connect(ConnectDevice {
+                id: id.into(),
+                member: member.into(),
+                label: label.into(),
+                os: Some(DeviceOs::Linux),
+                machine_id: None,
+                cert: vec![id.as_bytes()[0]],
+                outgoing: tx,
+            })
+            .unwrap();
+        (session, rx)
+    }
+
+    fn setup_db_and_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store::db(&dir.path().join("db")).unwrap();
+        let app = App::new(db, Url::parse("http://127.0.0.1:8080").unwrap(), 0, None).unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn self_only_scope_isolates_service_peers_and_punch() {
+        let (_dir, app) = setup_db_and_app();
+        let mut g = app.inner.lock().unwrap();
+        let (alice1, _rx_a1) = add_device(&mut g, "alice-1", "alice", "AliceMac");
+        let (alice2, _rx_a2) = add_device(&mut g, "alice-2", "alice", "AlicePhone");
+        let (bob, _rx_b) = add_device(&mut g, "bob-1", "bob", "BobPC");
+
+        let svc_id = "00000000000000000000000000000001";
+        let changed = g
+            .call(
+                "alice-1",
+                &alice1,
+                Call::Publish {
+                    service: make_pub(
+                        svc_id,
+                        "Private",
+                        "192.0.2.10",
+                        "8080",
+                        ShareScope::SelfOnly,
+                    ),
+                },
+            )
+            .unwrap();
+        assert!(changed);
+
+        // Publisher's own second device sees the service and alice-1 peer.
+        let (_, alice2_view) = g.view_for("alice-2", "alice");
+        assert_eq!(alice2_view.services.len(), 1);
+        assert_eq!(alice2_view.services[0].service.id, svc_id);
+        assert_eq!(alice2_view.services[0].service.scope, ShareScope::SelfOnly);
+        assert!(
+            alice2_view
+                .peers
+                .iter()
+                .any(|p| p.id == "alice-1" && p.member == "alice")
+        );
+
+        // Bob cannot see the service, does not receive alice-1's peer cert, and cannot punch.
+        let (_, bob_view) = g.view_for("bob-1", "bob");
+        assert!(bob_view.services.is_empty());
+        assert_eq!(
+            bob_view
+                .peers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bob-1"]
+        );
+        assert_eq!(
+            g.call(
+                "bob-1",
+                &bob,
+                Call::Punch {
+                    peer: "alice-1".into(),
+                },
+            ),
+            Err(Code::Unauthorized)
+        );
+        // Same-member device CAN punch.
+        assert_eq!(
+            g.call(
+                "alice-2",
+                &alice2,
+                Call::Punch {
+                    peer: "alice-1".into(),
+                },
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn members_scope_redacts_recipients_and_blocks_excluded_members() {
+        let (_dir, app) = setup_db_and_app();
+        let mut g = app.inner.lock().unwrap();
+        let (alice1, _rx_a1) = add_device(&mut g, "alice-1", "alice", "AliceMac");
+        let (_alice2, _rx_a2) = add_device(&mut g, "alice-2", "alice", "AlicePhone");
+        let (bob, _rx_b) = add_device(&mut g, "bob-1", "bob", "BobPC");
+        let (_carol, _rx_c) = add_device(&mut g, "carol-1", "carol", "CarolPC");
+        let (dave, _rx_d) = add_device(&mut g, "dave-1", "dave", "DavePC");
+
+        let svc_id = "00000000000000000000000000000002";
+        g.call(
+            "alice-1",
+            &alice1,
+            Call::Publish {
+                service: make_pub(
+                    svc_id,
+                    "TeamOnly",
+                    "192.0.2.20",
+                    "443",
+                    ShareScope::Members {
+                        members: vec!["carol".into(), "alice".into(), "bob".into()],
+                    },
+                ),
+            },
+        )
+        .unwrap();
+
+        // Publisher's own second device and admin services() see full list (owner removed by checked_for_owner).
+        let expected_full = ShareScope::Members {
+            members: vec!["bob".into(), "carol".into()],
+        };
+        let (_, alice2_view) = g.view_for("alice-2", "alice");
+        assert_eq!(alice2_view.services[0].service.scope, expected_full);
+        assert_eq!(g.services()[0].service.scope, expected_full);
+
+        // Included member bob sees the service redacted to only himself, plus alice-1 in peers.
+        let (_, bob_view) = g.view_for("bob-1", "bob");
+        assert_eq!(bob_view.services.len(), 1);
+        assert_eq!(
+            bob_view.services[0].service.scope,
+            ShareScope::Members {
+                members: vec!["bob".into()],
+            }
+        );
+        assert!(bob_view.peers.iter().any(|p| p.id == "alice-1"));
+        assert!(!bob_view.peers.iter().any(|p| p.id == "carol-1"));
+        assert_eq!(
+            g.call(
+                "bob-1",
+                &bob,
+                Call::Punch {
+                    peer: "alice-1".into(),
+                },
+            ),
+            Ok(false)
+        );
+
+        // Publisher sees bob-1 and carol-1 in peers (reverse direction) but not dave-1.
+        let (_, alice1_view) = g.view_for("alice-1", "alice");
+        let peer_ids: Vec<_> = alice1_view.peers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(peer_ids, vec!["alice-1", "alice-2", "bob-1", "carol-1"]);
+
+        // Excluded member dave sees nothing and cannot punch.
+        let (_, dave_view) = g.view_for("dave-1", "dave");
+        assert!(dave_view.services.is_empty());
+        assert_eq!(
+            dave_view
+                .peers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dave-1"]
+        );
+        assert_eq!(
+            g.call(
+                "dave-1",
+                &dave,
+                Call::Punch {
+                    peer: "alice-1".into(),
+                },
+            ),
+            Err(Code::Unauthorized)
+        );
+
+        // Members scope containing only owner is rejected.
+        assert_eq!(
+            g.call(
+                "alice-1",
+                &alice1,
+                Call::Publish {
+                    service: make_pub(
+                        "00000000000000000000000000000009",
+                        "Bad",
+                        "192.0.2.21",
+                        "443",
+                        ShareScope::Members {
+                            members: vec!["alice".into()],
+                        },
+                    ),
+                },
+            ),
+            Err(Code::Invalid)
+        );
+    }
+
+    #[test]
+    fn mixed_services_on_one_device_expose_only_allowed_service() {
+        let (_dir, app) = setup_db_and_app();
+        let mut g = app.inner.lock().unwrap();
+        let (alice, _rx_a) = add_device(&mut g, "alice-1", "alice", "AliceMac");
+        let (bob, _rx_b) = add_device(&mut g, "bob-1", "bob", "BobPC");
+
+        let group_id = "00000000000000000000000000000003";
+        let self_id = "00000000000000000000000000000004";
+        g.call(
+            "alice-1",
+            &alice,
+            Call::Publish {
+                service: make_pub(group_id, "Shared", "192.0.2.30", "80", ShareScope::Group),
+            },
+        )
+        .unwrap();
+        g.call(
+            "alice-1",
+            &alice,
+            Call::Publish {
+                service: make_pub(self_id, "Secret", "192.0.2.30", "22", ShareScope::SelfOnly),
+            },
+        )
+        .unwrap();
+
+        let (_, bob_view) = g.view_for("bob-1", "bob");
+        assert_eq!(bob_view.services.len(), 1);
+        assert_eq!(bob_view.services[0].service.id, group_id);
+        assert!(
+            bob_view
+                .peers
+                .iter()
+                .any(|p| p.id == "alice-1" && p.member == "alice")
+        );
+        assert_eq!(
+            g.call(
+                "bob-1",
+                &bob,
+                Call::Punch {
+                    peer: "alice-1".into(),
+                },
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn live_publish_updates_scope_atomically_in_place() {
+        let (_dir, app) = setup_db_and_app();
+        let mut g = app.inner.lock().unwrap();
+        let (alice, _rx_a) = add_device(&mut g, "alice-1", "alice", "AliceMac");
+        let (bob, _rx_b) = add_device(&mut g, "bob-1", "bob", "BobPC");
+
+        let svc_id = "00000000000000000000000000000005";
+        let other_id = "00000000000000000000000000000006";
+        g.call(
+            "alice-1",
+            &alice,
+            Call::Publish {
+                service: make_pub(svc_id, "App", "192.0.2.40", "80", ShareScope::Group),
+            },
+        )
+        .unwrap();
+        g.call(
+            "alice-1",
+            &alice,
+            Call::Publish {
+                service: make_pub(other_id, "Other", "192.0.2.41", "80", ShareScope::SelfOnly),
+            },
+        )
+        .unwrap();
+
+        // Identical republish is a no-op.
+        assert_eq!(
+            g.call(
+                "alice-1",
+                &alice,
+                Call::Publish {
+                    service: make_pub(svc_id, "App", "192.0.2.40", "80", ShareScope::Group),
+                },
+            ),
+            Ok(false)
+        );
+
+        let (_, bob_before) = g.view_for("bob-1", "bob");
+        assert_eq!(bob_before.services.len(), 1);
+        assert!(bob_before.peers.iter().any(|p| p.id == "alice-1"));
+
+        // Conflicting rule with another service on same device fails without mutating existing publication.
+        assert_eq!(
+            g.call(
+                "alice-1",
+                &alice,
+                Call::Publish {
+                    service: make_pub(svc_id, "App", "192.0.2.41", "80", ShareScope::SelfOnly),
+                },
+            ),
+            Err(Code::Conflict)
+        );
+        assert_eq!(g.view_for("bob-1", "bob").1.services.len(), 1);
+
+        // Changing scope from Group -> SelfOnly updates in-place and immediately hides service & peer from bob.
+        assert_eq!(
+            g.call(
+                "alice-1",
+                &alice,
+                Call::Publish {
+                    service: make_pub(svc_id, "App", "192.0.2.40", "80", ShareScope::SelfOnly),
+                },
+            ),
+            Ok(true)
+        );
+        let (_, bob_after) = g.view_for("bob-1", "bob");
+        assert!(bob_after.services.is_empty());
+        assert!(!bob_after.peers.iter().any(|p| p.id == "alice-1"));
+        assert_eq!(
+            g.call(
+                "bob-1",
+                &bob,
+                Call::Punch {
+                    peer: "alice-1".into(),
+                },
+            ),
+            Err(Code::Unauthorized)
+        );
+
+        // Another device cannot hijack svc_id via in-place update.
+        assert_eq!(
+            g.call(
+                "bob-1",
+                &bob,
+                Call::Publish {
+                    service: make_pub(svc_id, "Hijack", "192.0.2.42", "80", ShareScope::Group),
+                },
+            ),
+            Err(Code::Conflict)
+        );
+    }
+
+    #[test]
+    fn view_members_lists_enabled_members_with_online_status() {
+        let (_dir, app) = setup_db_and_app();
+        let mut g = app.inner.lock().unwrap();
+        let hash = "unused-hash";
+        store::create(&g.db, "carol", hash, false).unwrap();
+        store::create(&g.db, "alice", hash, false).unwrap();
+        store::create(&g.db, "bob", hash, false).unwrap();
+        store::create(&g.db, "disabled_user", hash, false).unwrap();
+        store::change_user(&mut g.db, "disabled_user", None, Some(true)).unwrap();
+
+        let _a = add_device(&mut g, "alice-1", "alice", "AliceMac");
+        let _d = add_device(&mut g, "disabled-1", "disabled_user", "DisabledPC");
+
+        let (_, view) = g.view_for("alice-1", "alice");
+        assert_eq!(
+            view.members,
+            vec![
+                MemberSummary {
+                    name: "alice".into(),
+                    online: true,
+                },
+                MemberSummary {
+                    name: "bob".into(),
+                    online: false,
+                },
+                MemberSummary {
+                    name: "carol".into(),
+                    online: false,
+                },
+            ]
+        );
     }
 }

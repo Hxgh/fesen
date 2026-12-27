@@ -5,6 +5,16 @@ export type ServiceKind = "tcp" | "http" | "https" | "ssh" | "rdp" | "smb";
 export type HostOs = "linux" | "windows";
 export type DeviceOs = "macos" | "windows" | "android" | "linux";
 
+export type ShareScope =
+  | { mode: "group" }
+  | { mode: "self" }
+  | { mode: "members"; members: string[] };
+
+export type MemberSummary = {
+  name: string;
+  online?: boolean;
+};
+
 export type RoutingState = "active" | "ready" | "not_installed" | "outdated" | "failed";
 
 export type RoutingStatus = {
@@ -22,6 +32,7 @@ export type Share = {
   http?: boolean;
   kind?: ServiceKind;
   host_os?: HostOs;
+  scope?: ShareScope;
   rules: { ips: Span<string>[]; ports: Span<number>[] };
 };
 
@@ -161,6 +172,8 @@ export type Status = {
   active: string[];
   active_flows?: number;
   services: Offering[];
+  members?: MemberSummary[];
+  default_scope?: ShareScope;
   labels: Label[];
   virtual_ips: Mapping[];
   service_virtual_ips?: Record<string, Mapping[]>;

@@ -58,6 +58,7 @@ type Reply = oneshot::Sender<Result<(), Code>>;
 
 pub struct Link {
     pub id: String,
+    pub member: String,
     pub direct: Arc<Direct>,
     pub server_ip: Ipv4Addr,
     control: mpsc::Sender<(Call, Reply)>,
@@ -126,6 +127,7 @@ impl Link {
     pub fn isolated(direct: Arc<Direct>) -> Arc<Self> {
         Arc::new(Self {
             id: "owner".into(),
+            member: "owner".into(),
             direct,
             server_ip: Ipv4Addr::LOCALHOST,
             control: mpsc::channel(1).0,
@@ -341,6 +343,7 @@ impl Session {
         let (signals, _) = broadcast::channel(64);
         let link = Arc::new(Link {
             id,
+            member: member.clone(),
             direct,
             server_ip,
             control,
@@ -1119,6 +1122,7 @@ mod tests {
             kind: FlowKind::OutboundForward,
             service: "svc".into(),
             peer_id: "peer".into(),
+            peer_member: String::new(),
             src_port: None,
             target: "192.0.2.10:80".parse().unwrap(),
             local_port: None,
@@ -1176,6 +1180,7 @@ mod tests {
             certificate: Arc::from([1]),
             generation: 1,
             cancel: CancellationToken::new(),
+            member: String::new(),
         };
         let now = Instant::now();
         let a = "192.0.2.1:4040".parse().unwrap();

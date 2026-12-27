@@ -7,7 +7,8 @@ use crate::{
     traffic::TrafficSnapshot,
 };
 use fesen_proto::{
-    Code, DeviceOs, DeviceProfile, HostOs, LocalForwardStatus, Offering, Publication, ServiceKind,
+    Code, DeviceOs, DeviceProfile, HostOs, LocalForwardStatus, MemberSummary, Offering,
+    Publication, ServiceKind, ShareScope,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,6 +28,8 @@ pub(super) const COPY_BUF: usize = 64 * 1024;
 pub struct HostServiceInput {
     pub port: u16,
     pub kind: ServiceKind,
+    #[serde(default)]
+    pub scope: ShareScope,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +71,8 @@ pub enum Command {
         #[serde(default)]
         host_os: Option<HostOs>,
         #[serde(default)]
+        scope: ShareScope,
+        #[serde(default)]
         republish: bool,
     },
     SaveHost {
@@ -94,6 +99,10 @@ pub enum Command {
     ShareMany {
         ids: Vec<String>,
         enabled: bool,
+    },
+    SetScope {
+        ids: Vec<String>,
+        scope: ShareScope,
     },
     Remove {
         id: String,
@@ -138,6 +147,8 @@ pub enum Command {
         auto_share: Option<bool>,
         #[serde(default)]
         cloud_backup: Option<bool>,
+        #[serde(default)]
+        default_scope: Option<ShareScope>,
     },
     SetLocalForward {
         service: String,
@@ -213,6 +224,8 @@ pub struct Status {
     #[serde(default)]
     pub admin_ready: bool,
     pub services: Vec<Offering>,
+    #[serde(default)]
+    pub members: Vec<MemberSummary>,
     pub shares: Vec<Publication>,
     pub active: Vec<String>,
     #[serde(default)]
@@ -235,6 +248,8 @@ pub struct Status {
     pub auto_share: bool,
     #[serde(default = "default_true")]
     pub cloud_backup: bool,
+    #[serde(default)]
+    pub default_scope: ShareScope,
     #[serde(default)]
     pub auto_share_blocked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -275,6 +290,7 @@ pub(super) struct State {
     pub(super) network: Network,
     pub(super) network_generation: u64,
     pub(super) view: Vec<Offering>,
+    pub(super) members: Vec<MemberSummary>,
     pub(super) peer_names: HashMap<String, String>,
     pub(super) latest: HashSet<String>,
     pub(super) sharing: HashMap<String, Sharing>,
