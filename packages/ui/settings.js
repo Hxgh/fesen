@@ -1,4 +1,4 @@
-import { createIconButton, icon } from "./icons.js";
+import { icon } from "./icons.js";
 
 function el(tag, cls = "", ...children) {
   const node = document.createElement(tag);
@@ -316,13 +316,10 @@ export function openSettingsModal(dialog, opts) {
 
     const title = el("h2", "", t("settings"));
     title.id = "settings-heading";
-    const closeBtn = createIconButton({
-      icon: "close",
-      title: t("close"),
-      variant: "ghost",
-      size: "md",
-      onClick: () => dialog.close(),
-    });
+    dialog.setAttribute("aria-labelledby", title.id);
+    const closeBtn = el("button", "settings-done-btn", t("done"));
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => dialog.close());
     closeBtn.dataset.settingFocus = "close";
     dialog.append(el("div", "dialog-header settings-header", title, closeBtn));
 
@@ -432,8 +429,13 @@ export function openSettingsModal(dialog, opts) {
     dialog.focus();
   }
   if (opts.initialSection) scrollToSection(activeId, true);
+  const onBackdropClick = (event) => {
+    if (event.target === dialog) dialog.close();
+  };
+  dialog.addEventListener("click", onBackdropClick);
   const cleanup = () => {
     dialog.removeEventListener("close", cleanup);
+    dialog.removeEventListener("click", onBackdropClick);
     if (scrollRaf) {
       window.cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;

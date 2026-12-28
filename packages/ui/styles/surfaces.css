@@ -70,7 +70,9 @@ dialog {
 dialog[open] {
   display: flex;
   flex-direction: column;
-  animation: fesen-enter 160ms var(--ease);
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open] { animation: fesen-enter 140ms var(--ease); }
 }
 dialog > form {
   display: flex;
@@ -820,7 +822,23 @@ dialog::backdrop {
 .dialog-header.settings-header {
   height: 49px;
   min-height: 49px;
-  padding: 0 14px 0 20px;
+  padding: 0 20px;
+}
+.settings-done-btn {
+  min-width: 68px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--soft);
+  color: var(--ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+@media (hover: hover) {
+  .settings-done-btn:hover { background: var(--elevated); }
 }
 .settings-shell {
   flex: 1;

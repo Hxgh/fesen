@@ -55,6 +55,7 @@ export const SHARED_COPY = {
   copied: ["已复制", "Copied"],
   open_join: ["打开飞弦", "Open Fesen"],
   close: ["关闭", "Close"],
+  done: ["完成", "Done"],
   cancel: ["取消", "Cancel"],
   save: ["保存", "Save"],
   create: ["新建成员", "Add member"],

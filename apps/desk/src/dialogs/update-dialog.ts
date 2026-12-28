@@ -12,8 +12,16 @@ import {
   startUpdateDownload,
 } from "../app/updater";
 import {
-  bindDialogBackdropClose, formatBytes, formatShortDate, formatVersionTransition,
-  getUpdatePercent, isActionableUpdateState, renderReleaseNotes,
+  UPDATE_RING_CIRCUMFERENCE,
+  bindDialogBackdropClose,
+  describeUpdateTrigger,
+  formatBytes,
+  formatShortDate,
+  formatUpdateProgress,
+  formatVersionTransition,
+  isActionableUpdateState,
+  renderReleaseNotes,
+  shouldAutoCloseUpdateModal,
 } from "../kit/panel";
 import { desktop, state } from "../model/state";
 import type { UpdateState } from "../model/types";
@@ -22,18 +30,6 @@ import { button, el, notify } from "../ui/dom";
 const updateDialog = document.querySelector<HTMLDialogElement>("#update-dialog")!;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const RING_CIRCUMFERENCE = 64.403;
-
-function progressSummary(u: UpdateState): string {
-  if (u.status !== "downloading" && u.status !== "paused") return "";
-  const pct = getUpdatePercent(u);
-  const done = formatBytes(u.downloaded) || "0 B";
-  const total = formatBytes(u.total);
-  const progress = pct !== null && total ? `${pct}% · ${done} / ${total}` : done;
-  return u.status === "downloading" && u.speed_bps > 0
-    ? `${progress} · ${formatBytes(u.speed_bps)}/s`
-    : progress;
-}
 
 function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>): SVGElementTagNameMap[K] {
   const node = document.createElementNS(SVG_NS, tag);
@@ -41,15 +37,28 @@ function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<strin
   return node;
 }
 
-function buildUpdateButtonGlyph() {
-  const svg = svgEl("svg", {
+function buildUpdateTriggerNodes() {
+  const glyph = svgEl("svg", {
     viewBox: "0 0 24 24",
     fill: "none",
-    class: "icon kit-update-ring",
+    class: "icon",
     "stroke-linecap": "round",
     "stroke-linejoin": "round",
     "aria-hidden": "true",
   });
+  glyph.append(
+    svgEl("path", { d: "M12 17V3" }),
+    svgEl("path", { d: "m6 11 6 6 6-6" }),
+    svgEl("path", { d: "M19 21H5" }),
+  );
+
+  const ring = svgEl("svg", {
+    viewBox: "0 0 24 24",
+    fill: "none",
+    class: "kit-update-ring",
+    "aria-hidden": "true",
+  });
+  ring.setAttribute("hidden", "");
   const ringTrack = svgEl("circle", {
     cx: "12",
     cy: "12",
@@ -61,62 +70,55 @@ function buildUpdateButtonGlyph() {
     cy: "12",
     r: "10.25",
     class: "upd-ring-prog",
-    "stroke-dasharray": RING_CIRCUMFERENCE.toFixed(3),
-    "stroke-dashoffset": RING_CIRCUMFERENCE.toFixed(3),
-    transform: "rotate(-90 12 12)",
+    "stroke-dasharray": String(UPDATE_RING_CIRCUMFERENCE),
+    "stroke-dashoffset": String(UPDATE_RING_CIRCUMFERENCE),
   });
-  const dlGroup = svgEl("g", { class: "upd-glyph-dl" });
-  const dlArrow = svgEl("path", {
-    d: "M12 6.8v7.4m0 0-3-3m3 3 3-3",
-    class: "upd-arrow",
-  });
-  const dlTray = svgEl("path", {
-    d: "M8.2 16.8h7.6",
-    class: "upd-tray",
-  });
-  dlGroup.append(dlArrow, dlTray);
+  ring.append(ringTrack, ringProg);
 
-  const checkGroup = svgEl("g", { class: "upd-glyph-check" });
-  checkGroup.append(
-    svgEl("path", { d: "M8.8 11.8l2.3 2.3 4.3-4.6", class: "upd-check" }),
-    svgEl("path", { d: "M8.2 16.8h7.6", class: "upd-tray" }),
-  );
+  const dot = el("span", "upd-dot");
+  dot.setAttribute("aria-hidden", "true");
+  dot.hidden = true;
 
-  svg.append(ringTrack, ringProg, dlGroup, checkGroup);
-  return { svg, ringProg };
+  return { glyph, ring, ringProg, dot };
 }
 
-const triggerGlyph = buildUpdateButtonGlyph();
+const triggerNodes = buildUpdateTriggerNodes();
 export const updateTrigger = document.createElement("button");
 updateTrigger.type = "button";
 updateTrigger.id = "update-btn";
 updateTrigger.className = "icon-btn ghost lg update-trigger";
 updateTrigger.setAttribute("aria-haspopup", "dialog");
 updateTrigger.hidden = true;
-updateTrigger.append(triggerGlyph.svg);
+updateTrigger.append(triggerNodes.glyph, triggerNodes.ring, triggerNodes.dot);
 
 let renderedDialogKey = "";
 
 function updateDialogProgressInPlace(u: UpdateState): boolean {
   if (u.status !== "downloading" && u.status !== "paused") return false;
   const fill = updateDialog.querySelector<HTMLElement>('[data-upd-fill="1"]');
-  const text = updateDialog.querySelector<HTMLElement>('[data-upd-text="1"]');
-  if (!fill || !text) return false;
-  const pct = getUpdatePercent(u);
-  if (pct !== null) {
+  const bytesEl = updateDialog.querySelector<HTMLElement>('[data-upd-bytes="1"]');
+  const speedEl = updateDialog.querySelector<HTMLElement>('[data-upd-speed="1"]');
+  if (!fill || !bytesEl || !speedEl) return false;
+  const prog = formatUpdateProgress(u);
+  if (prog.percent !== null) {
     fill.classList.remove("indeterminate");
-    fill.style.width = `${pct}%`;
+    fill.style.width = `${prog.percent}%`;
   } else {
     fill.style.width = "";
     fill.classList.toggle("indeterminate", u.status === "downloading");
   }
-  text.textContent = progressSummary(u);
+  bytesEl.textContent = [prog.percent !== null ? `${prog.percent}%` : "", prog.transferred].filter(Boolean).join(" · ");
+  speedEl.textContent = prog.speed;
   return true;
 }
 
 function renderUpdateDialog(forceRebuild = false) {
   if (!updateDialog.open) return;
   const u = state.update;
+  if (shouldAutoCloseUpdateModal(u)) {
+    updateDialog.close();
+    return;
+  }
   const ver = "version" in u && u.version ? u.version : "";
   const stage = u.status === "error" ? u.stage : "";
   const key = `${getLocale()}:${u.status}:${ver}:${stage}:${"notes" in u ? (u.notes ?? "").length : 0}`;
@@ -127,16 +129,42 @@ function renderUpdateDialog(forceRebuild = false) {
   const cur = "current" in u && u.current ? u.current : state.appVersion;
   const busyInstalling = u.status === "installing";
 
-  const title = el("h2", "", t(
-    u.status === "restart_required"
-      ? "update_restart_required"
-      : u.status === "downloading"
-        ? "update_downloading_title"
-        : u.status === "paused"
-          ? "update_paused_title"
-          : "update_confirm_title",
-  ).replace("{ver}", ver));
+  const titleKey = u.status === "available"
+    ? "update_available_head"
+    : u.status === "downloading"
+      ? "update_downloading_head"
+      : u.status === "paused"
+        ? "update_paused_head"
+        : u.status === "ready"
+          ? "update_ready_head"
+          : u.status === "installing"
+            ? "update_installing_title"
+            : u.status === "restart_required"
+              ? "update_restart_required"
+              : u.status === "error"
+                ? "update_error_head"
+                : "update_confirm_title";
+  const title = el("h2", "", t(titleKey));
   title.id = "update-title";
+
+  const versionText = formatVersionTransition(cur, ver);
+  const titleRow = el(
+    "div",
+    "update-title-row",
+    title,
+    ...(versionText ? [el("span", "update-version-badge", versionText)] : []),
+  );
+  const sizeBytes = u.status === "ready" || (u.status === "available" && u.size) || (u.status === "error" && u.size)
+    ? ("size" in u ? u.size : null)
+    : (u.status === "downloading" || u.status === "paused") && u.total
+      ? u.total
+      : null;
+  const metaParts = [
+    "pub_date" in u && u.pub_date ? formatShortDate(u.pub_date) : "",
+    formatBytes(sizeBytes),
+  ].filter(Boolean);
+  const metaEl = el("span", "update-meta", u.status === "available" || u.status === "ready" ? metaParts.join(" · ") : "");
+  const head = el("div", "update-head", titleRow, metaEl);
 
   const closeBtn = createIconButton({
     icon: "close",
@@ -147,59 +175,35 @@ function renderUpdateDialog(forceRebuild = false) {
   });
   closeBtn.hidden = busyInstalling;
   closeBtn.disabled = busyInstalling;
-  const header = el("div", "dialog-header", title, closeBtn);
+  const header = el("div", "dialog-header", head, closeBtn);
 
   const body = el("div", "dialog-body");
 
-  if (ver) {
-    const metaRight: HTMLElement[] = [];
-    const sizeText = u.status === "ready" || (u.status === "available" && u.size) || (u.status === "error" && u.size)
-      ? formatBytes("size" in u ? u.size : null)
-      : (u.status === "downloading" || u.status === "paused") && u.total
-        ? formatBytes(u.total)
-        : "";
-    if (sizeText) metaRight.push(el("span", "confirm-port", sizeText));
-    const card = el(
-      "div",
-      "confirm-card",
-      el(
-        "div",
-        "confirm-head",
-        el("span", "confirm-addr", formatVersionTransition(cur, ver)),
-        el("div", "update-card-badges", ...metaRight),
-      ),
-      ...("pub_date" in u && u.pub_date && formatShortDate(u.pub_date)
-        ? [el("span", "confirm-name", formatShortDate(u.pub_date))]
-        : []),
-    );
-    body.append(card);
-  }
-
   if (u.status === "downloading" || u.status === "paused") {
-    const pct = getUpdatePercent(u);
+    const prog = formatUpdateProgress(u);
     const barFill = el("div", "update-progress-fill");
     barFill.setAttribute("data-upd-fill", "1");
-    if (pct !== null) barFill.style.width = `${pct}%`;
+    if (prog.percent !== null) barFill.style.width = `${prog.percent}%`;
     else if (u.status === "downloading") barFill.classList.add("indeterminate");
-    const progText = el("span", "muted mono", progressSummary(u));
-    progText.setAttribute("data-upd-text", "1");
+    const bytesEl = el("span", "muted mono", [prog.percent !== null ? `${prog.percent}%` : "", prog.transferred].filter(Boolean).join(" · "));
+    bytesEl.setAttribute("data-upd-bytes", "1");
+    const speedEl = el("span", "muted mono", prog.speed);
+    speedEl.setAttribute("data-upd-speed", "1");
     body.append(el(
       "div",
       "update-progress-box",
+      el("div", "update-progress-meta", bytesEl, speedEl),
       el("div", "update-progress-track", barFill),
-      progText,
     ));
   }
 
-  if ("notes" in u && u.notes !== undefined) {
-    const notes = el("div", "update-notes-body");
-    renderReleaseNotes(notes, u.notes, t("update_empty_notes"));
-    body.append(el(
-      "div",
-      "update-notes-panel",
-      el("div", "field-label", t("update_notes")),
-      notes,
-    ));
+  if (u.status === "installing") {
+    const barFill = el("div", "update-progress-fill indeterminate");
+    body.append(el("div", "update-progress-box", el("div", "update-progress-track", barFill)));
+  }
+
+  if (u.status === "restart_required") {
+    body.append(el("div", "settings-note is-warn", t("update_restart_notice")));
   }
 
   if (u.status === "ready" || u.status === "installing") {
@@ -212,6 +216,17 @@ function renderUpdateDialog(forceRebuild = false) {
         ]
         : [el("span", "impact-chip", t("impact_auto_restart"))];
     body.append(el("div", "impact-strip", ...chips));
+  }
+
+  if ("notes" in u && u.notes !== undefined && (u.status === "available" || u.status === "ready")) {
+    const notes = el("div", "update-notes-body");
+    renderReleaseNotes(notes, u.notes, t("update_empty_notes"));
+    body.append(el(
+      "div",
+      "update-notes-panel",
+      el("div", "field-label", t("update_notes")),
+      notes,
+    ));
   }
 
   if (u.status === "error") {
@@ -236,11 +251,8 @@ function renderUpdateDialog(forceRebuild = false) {
 
   const footer = el("div", "dialog-footer");
   const manual = u.status === "error" && u.message === "update_rollback_failed";
-  const releaseUrl = manual ? u.release_url || RELEASES_PAGE_URL : "release_url" in u ? u.release_url : null;
-  if (releaseUrl) {
-    const linkBtn = button(t("update_view_github"), () => void openUpdateReleaseUrl(releaseUrl), "button ghost leading");
-    footer.append(linkBtn);
-  }
+  const releaseUrl = manual ? u.release_url || RELEASES_PAGE_URL : ("release_url" in u && u.release_url) ? u.release_url : RELEASES_PAGE_URL;
+  footer.append(button(t("about_open_github"), () => void openUpdateReleaseUrl(releaseUrl), "button ghost leading"));
 
   if (u.status === "available") {
     footer.append(
@@ -249,18 +261,12 @@ function renderUpdateDialog(forceRebuild = false) {
     );
   } else if (u.status === "downloading") {
     footer.append(
-      button(t("update_cancel_download"), () => {
-        void cancelUpdateDownload();
-        updateDialog.close();
-      }),
-      button(t("update_pause_download"), () => void pauseUpdateDownload(), "button primary"),
+      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button ghost"),
+      button(t("update_pause_download"), () => void pauseUpdateDownload(), "button"),
     );
   } else if (u.status === "paused") {
     footer.append(
-      button(t("update_cancel_download"), () => {
-        void cancelUpdateDownload();
-        updateDialog.close();
-      }),
+      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button ghost"),
       button(t("update_resume_download"), () => void startUpdateDownload(), "button primary"),
     );
   } else if (u.status === "ready") {
@@ -268,10 +274,8 @@ function renderUpdateDialog(forceRebuild = false) {
       button(t("update_later"), () => updateDialog.close(), "button"),
       button(t(desktop ? "update_install_now" : "update_install_android"), () => void confirmInstallUpdate(), "button primary"),
     );
-  } else if (u.status === "installing") {
-    const btn = button(t("update_installing_title"), () => {}, "button primary");
-    btn.disabled = true;
-    footer.append(btn);
+  } else if (u.status === "restart_required") {
+    footer.append(button(t("close"), () => updateDialog.close(), "button primary"));
   } else if (u.status === "error") {
     footer.append(button(t("close"), () => updateDialog.close(), "button"));
     if (u.stage === "install" && u.version && !manual) {
@@ -287,7 +291,7 @@ function renderUpdateDialog(forceRebuild = false) {
     } else if (!manual) {
       footer.append(button(t("update_retry"), () => void checkForUpdates(false), "button primary"));
     }
-  } else {
+  } else if (u.status !== "installing") {
     footer.append(button(t("close"), () => updateDialog.close(), "button"));
   }
 
@@ -295,7 +299,9 @@ function renderUpdateDialog(forceRebuild = false) {
 }
 
 export function openUpdateDialog() {
+  if (!isActionableUpdateState(state.update)) return;
   closePopoverMenu();
+  document.querySelector<HTMLDialogElement>("#settings-dialog[open]")?.close();
   updateDialog.tabIndex = -1;
   if (!updateDialog.open) {
     updateDialog.showModal();
@@ -308,34 +314,28 @@ export function openUpdateDialog() {
 
 export function syncUpdateUi() {
   const u = state.update;
-  const visible = isActionableUpdateState(u);
-  updateTrigger.hidden = !visible;
-  if (!visible) {
-    if (updateDialog.open && u.status === "up_to_date") updateDialog.close();
+  const trig = describeUpdateTrigger(u);
+  updateTrigger.hidden = !trig.visible;
+  if (!trig.visible) {
+    if (updateDialog.open && shouldAutoCloseUpdateModal(u)) updateDialog.close();
     return;
   }
 
   const ver = "version" in u && u.version ? u.version : "";
-  const pct = getUpdatePercent(u);
-  const indeterminate = u.status === "downloading" && pct === null;
-  let offset = RING_CIRCUMFERENCE;
-  if (u.status === "ready" || u.status === "restart_required") {
-    offset = 0;
-  } else if (u.status === "installing") {
-    offset *= 0.72;
-  } else if (u.status === "downloading" || u.status === "paused") {
-    const frac = pct !== null ? Math.max(0.03, pct / 100) : 0.28;
-    offset = RING_CIRCUMFERENCE * (1 - frac);
+  triggerNodes.ring.toggleAttribute("hidden", !trig.showRing);
+  if (trig.showRing) {
+    triggerNodes.ringProg.setAttribute("stroke-dasharray", trig.ringDasharray);
+    triggerNodes.ringProg.setAttribute("stroke-dashoffset", String(trig.ringOffset));
   }
-  triggerGlyph.ringProg.setAttribute("stroke-dashoffset", offset.toFixed(3));
+  triggerNodes.dot.hidden = !trig.showDot;
 
-  updateTrigger.classList.toggle("is-available", u.status === "available");
-  updateTrigger.classList.toggle("is-downloading", u.status === "downloading");
-  updateTrigger.classList.toggle("is-indeterminate", indeterminate);
-  updateTrigger.classList.toggle("is-paused", u.status === "paused");
-  updateTrigger.classList.toggle("is-ready", u.status === "ready" || u.status === "restart_required");
-  updateTrigger.classList.toggle("is-installing", u.status === "installing");
-  updateTrigger.classList.toggle("is-error", u.status === "error");
+  updateTrigger.classList.toggle("is-available", trig.tone === "available");
+  updateTrigger.classList.toggle("is-downloading", trig.tone === "downloading");
+  updateTrigger.classList.toggle("is-indeterminate", trig.tone === "downloading" && trig.spinning);
+  updateTrigger.classList.toggle("is-paused", trig.tone === "paused");
+  updateTrigger.classList.toggle("is-ready", trig.tone === "ready" || trig.tone === "restart_required");
+  updateTrigger.classList.toggle("is-installing", trig.tone === "installing");
+  updateTrigger.classList.toggle("is-error", trig.tone === "error");
 
   let ariaLabel = "";
   if (u.status === "available") {
@@ -365,65 +365,59 @@ export function buildSettingsUpdateControl(): {
   control: HTMLButtonElement;
 } {
   const u = state.update;
+  const actionable = isActionableUpdateState(u);
   let statusText = "";
   let btnText = t("check_updates");
-  let btnCls = "button";
   let disabled = false;
-  let onClick = () => {
-    void checkForUpdates(false);
+  const runInlineCheck = () => {
+    void checkForUpdates(false).then((next) => {
+      if (isActionableUpdateState(next)) openUpdateDialog();
+    });
   };
+  let onClick: () => void = runInlineCheck;
 
   if (u.status === "checking") {
+    statusText = t("checking_updates");
     btnText = t("checking_updates");
     disabled = true;
   } else if (u.status === "up_to_date") {
     statusText = t("up_to_date");
   } else if (u.status === "available") {
-    statusText = t("update_available_short").replace("{ver}", u.version);
-    btnText = t("update_download_now");
-    btnCls = "button primary";
-    onClick = () => void startUpdateDownload();
+    statusText = t("update_available_title").replace("{ver}", u.version);
+    btnText = t("update_details");
+    onClick = openUpdateDialog;
   } else if (u.status === "downloading") {
-    statusText = progressSummary(u);
-    btnText = t("update_pause_download");
-    onClick = () => void pauseUpdateDownload();
+    statusText = formatUpdateProgress(u).detail;
+    btnText = t("update_details");
+    onClick = openUpdateDialog;
   } else if (u.status === "paused") {
-    statusText = progressSummary(u);
-    btnText = t("update_resume_download");
-    btnCls = "button primary";
-    onClick = () => void startUpdateDownload();
+    statusText = formatUpdateProgress(u).detail;
+    btnText = t("update_details");
+    onClick = openUpdateDialog;
   } else if (u.status === "ready") {
     statusText = t("update_ready_title").replace("{ver}", u.version);
-    btnText = t("update_ready_short").replace("{ver}", u.version);
-    btnCls = "button primary";
-    onClick = () => {
-      document.querySelector<HTMLDialogElement>("#settings-dialog")?.close();
-      openUpdateDialog();
-    };
+    btnText = t("update_details");
+    onClick = openUpdateDialog;
   } else if (u.status === "installing") {
+    statusText = t("update_installing_title");
     btnText = t("update_installing_title");
     disabled = true;
   } else if (u.status === "restart_required") {
     statusText = t("update_restart_required");
-    btnText = `v${u.version}`;
-    disabled = true;
+    btnText = t("update_details");
+    onClick = openUpdateDialog;
   } else if (u.status === "error") {
     statusText = failure(u.message);
-    const needsRedownload = u.stage === "install"
-      && !!u.version
-      && (u.message === "update_verify_failed" || u.message === "update_not_ready");
-    const manual = u.message === "update_rollback_failed";
-    btnText = t(manual ? "update_view_github" : needsRedownload ? "update_redownload" : "update_retry");
-    onClick = () => {
-      if (manual) void openUpdateReleaseUrl(u.release_url || RELEASES_PAGE_URL);
-      else if (needsRedownload) void startUpdateDownload();
-      else if (u.stage === "install" && u.version) void confirmInstallUpdate();
-      else if (u.stage === "download" && u.version) void startUpdateDownload();
-      else void checkForUpdates(false);
-    };
+    if (actionable) {
+      btnText = t("update_details");
+      onClick = openUpdateDialog;
+    } else {
+      btnText = t("update_retry");
+      onClick = runInlineCheck;
+    }
   }
 
-  const control = button(btnText, onClick, btnCls);
+  const control = button(btnText, onClick, "button");
   control.dataset.settingFocus = "update-action";
   control.disabled = disabled;
   return { sub: statusText, badSub: u.status === "error", control };
@@ -451,7 +445,7 @@ export function initUpdateUi(onSettingsRedraw: () => void) {
       const subText = document.querySelector<HTMLElement>(
         '#settings-dialog[open] .settings-item-sub-text[data-update-status="1"]',
       );
-      if (subText) subText.textContent = progressSummary(next);
+      if (subText) subText.textContent = formatUpdateProgress(next).detail;
       return;
     }
     onSettingsRedraw();
