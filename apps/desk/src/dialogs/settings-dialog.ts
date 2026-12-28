@@ -255,6 +255,7 @@ export function openSettings(initialSection?: string) {
   let currentBehavior = getCloseBehavior();
   let saveError = false;
   let prefAutoStart: boolean | null = null;
+  let autostartSupported: boolean | null = null;
   let autoStartGen = 0;
   let autoStartError = false;
   let pendingAutoConnect: boolean | null = null;
@@ -350,6 +351,17 @@ export function openSettings(initialSection?: string) {
 
   if (desktop) {
     const loadGen = autoStartGen;
+    void invoke<boolean>("autostart_supported")
+      .then((supported) => {
+        if (loadGen !== autoStartGen) return;
+        autostartSupported = supported;
+        if (settingsDialog.open) redrawSettingsFooter?.();
+      })
+      .catch(() => {
+        if (loadGen !== autoStartGen) return;
+        autostartSupported = true;
+        if (settingsDialog.open) redrawSettingsFooter?.();
+      });
     void invoke<boolean>("auto_start_setting", { enabled: null })
       .then((val) => {
         if (loadGen !== autoStartGen) return;
@@ -457,6 +469,7 @@ export function openSettings(initialSection?: string) {
         const windowItems: HTMLElement[] = [
           createSettingsItem({
             title: t("header_style"),
+            sub: t("header_style_sub"),
             control: createSelectControl({
               label: t("header_style"),
               value: getHeaderStyle(),
@@ -482,45 +495,14 @@ export function openSettings(initialSection?: string) {
           }),
         ];
 
-        const autoStartReady = prefAutoStart !== null;
-        const behaviorItems: HTMLElement[] = [
-          createSettingsItem({
-            title: t("auto_start"),
-            sub: autoStartError ? t("auto_start_save_failed") : null,
-            badSub: autoStartError,
-            control: createSwitchControl({
-              checked: prefAutoStart === true,
-              label: t("auto_start"),
-              disabled: !autoStartReady,
-              focusKey: "auto_start",
-              onToggle: (next) => {
-                if (!autoStartReady || prefAutoStart === next) return;
-                const prev = prefAutoStart;
-                const gen = ++autoStartGen;
-                prefAutoStart = next;
-                autoStartError = false;
-                redraw();
-                void invoke<boolean>("auto_start_setting", { enabled: next })
-                  .then((saved) => {
-                    if (gen !== autoStartGen) return;
-                    prefAutoStart = saved;
-                    if (settingsDialog.open) redraw();
-                  })
-                  .catch(() => {
-                    if (gen !== autoStartGen) return;
-                    prefAutoStart = prev;
-                    autoStartError = true;
-                    if (settingsDialog.open) redraw();
-                  });
-              },
-            }),
-          }),
-        ];
+        const behaviorItems: HTMLElement[] = [];
 
         if (mac) {
           behaviorItems.push(createSettingsItem({
             title: t("on_window_close"),
-            sub: saveError ? t("menu_save_failed") : null,
+            sub: saveError
+              ? t("menu_save_failed")
+              : t(currentBehavior === "quit" ? "close_quit_sub" : "close_to_tray_sub"),
             badSub: saveError,
             control: createSelectControl({
               label: t("on_window_close"),
@@ -544,6 +526,43 @@ export function openSettings(initialSection?: string) {
             }),
           }));
         }
+
+        const autoStartReady = prefAutoStart !== null && autostartSupported === true;
+        behaviorItems.push(createSettingsItem({
+          title: t("auto_start"),
+          sub: autoStartError
+            ? t("auto_start_save_failed")
+            : autostartSupported === false
+              ? t("autostart_uninstalled")
+              : t("auto_start_sub"),
+          badSub: autoStartError,
+          control: createSwitchControl({
+            checked: prefAutoStart === true,
+            label: t("auto_start"),
+            disabled: !autoStartReady,
+            focusKey: "auto_start",
+            onToggle: (next) => {
+              if (!autoStartReady || prefAutoStart === next) return;
+              const prev = prefAutoStart;
+              const gen = ++autoStartGen;
+              prefAutoStart = next;
+              autoStartError = false;
+              redraw();
+              void invoke<boolean>("auto_start_setting", { enabled: next })
+                .then((saved) => {
+                  if (gen !== autoStartGen) return;
+                  prefAutoStart = saved;
+                  if (settingsDialog.open) redraw();
+                })
+                .catch(() => {
+                  if (gen !== autoStartGen) return;
+                  prefAutoStart = prev;
+                  autoStartError = true;
+                  if (settingsDialog.open) redraw();
+                });
+            },
+          }),
+        }));
 
         list.push({
           id: "window",

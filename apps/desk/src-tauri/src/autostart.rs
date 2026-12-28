@@ -343,6 +343,13 @@ fn apply_os(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn supported() -> bool {
+    std::env::current_exe()
+        .ok()
+        .as_deref()
+        .is_some_and(crate::kit::lifecycle::is_valid_installed_exe)
+}
+
 pub fn init_default<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let Some(path) = pref_path(app) else {
         return;

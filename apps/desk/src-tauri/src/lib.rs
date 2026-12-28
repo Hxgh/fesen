@@ -181,6 +181,12 @@ async fn uninstall_routing(window: tauri::Webview) -> Result<(), String> {
 
 #[cfg(any(windows, target_os = "macos"))]
 #[tauri::command]
+fn autostart_supported() -> bool {
+    autostart::supported()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[tauri::command]
 async fn auto_start_setting(
     window: tauri::Webview,
     app: tauri::AppHandle,
@@ -409,6 +415,7 @@ pub fn run() {
         install_routing,
         uninstall_routing,
         menu_bar_setting,
+        autostart_supported,
         auto_start_setting,
         reset_window_bounds,
         set_header_style
@@ -445,6 +452,7 @@ pub fn run() {
         install_update,
         open_url,
         sync_snap_button,
+        autostart_supported,
         auto_start_setting,
         reset_window_bounds,
         set_header_style

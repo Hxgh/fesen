@@ -107,10 +107,15 @@ export function createSettingsItem(opts) {
  */
 export function createGeneralSettingsItems(opts, redraw) {
   const { t, theme, scale, i18n } = opts;
+  const sub = (k) => {
+    const val = t(k);
+    return val !== k ? val : null;
+  };
   const items = [];
 
   items.push(createSettingsItem({
     title: t("appearance"),
+    sub: sub("appearance_sub"),
     control: createSelectControl({
       label: t("appearance"),
       value: theme.get(),
@@ -130,6 +135,7 @@ export function createGeneralSettingsItems(opts, redraw) {
   const langMode = i18n.getMode ? i18n.getMode() : i18n.getLocale();
   items.push(createSettingsItem({
     title: t("language"),
+    sub: sub("language_sub"),
     control: createSelectControl({
       label: t("language"),
       value: langMode,
@@ -150,6 +156,7 @@ export function createGeneralSettingsItems(opts, redraw) {
   if (scale) {
     items.push(createSettingsItem({
       title: t("ui_scale"),
+      sub: sub("ui_scale_sub"),
       control: createSelectControl({
         label: t("ui_scale"),
         value: scale.get(),
