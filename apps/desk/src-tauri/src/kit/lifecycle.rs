@@ -108,7 +108,11 @@ pub fn launch_agent_plist(label: &str, program: &str, args: &[&str]) -> String {
     )
 }
 
-fn read_bounded_line(stream: &mut TcpStream, max_bytes: usize, total_wait: Duration) -> Option<String> {
+fn read_bounded_line(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    total_wait: Duration,
+) -> Option<String> {
     let deadline = Instant::now() + total_wait;
     let mut buf = Vec::with_capacity(64);
     let mut chunk = [0u8; 64];
@@ -256,7 +260,8 @@ impl SingleInstance {
                     let Ok(mut stream) = incoming else {
                         break;
                     };
-                    let Some(line) = read_bounded_line(&mut stream, 256, Duration::from_millis(400))
+                    let Some(line) =
+                        read_bounded_line(&mut stream, 256, Duration::from_millis(400))
                     else {
                         continue;
                     };

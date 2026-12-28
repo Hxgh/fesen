@@ -18,11 +18,53 @@ jobs:
     name: Safety & Syntax
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Public safety check
-        run: bash scripts/check-public.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Public safety check (working tree and archive)
+        run: |
+          set -euo pipefail
+          bash scripts/check-public.sh
+          archive="$(mktemp -d)"
+          trap 'rm -rf "$archive"' EXIT
+          git archive HEAD | tar -x -C "$archive"
+          git init -q "$archive"
+          git -C "$archive" add -f .
+          bash "$archive/scripts/check-public.sh"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Hxgh/tauri-kit
+          ref: 82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+          path: _tauri-kit
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify foundation modules and release config
+        run: |
+          kit="_tauri-kit/.agents/skills/tauri-kit"
+          node "$kit/scripts/sync.mjs" check "$PWD/apps/desk/src-tauri/src/kit" --tracked --require-current
+          node "$kit/scripts/sync.mjs" check "$PWD/apps/desk/src/kit" --tracked --require-current
+          node "$kit/scripts/check-icon.mjs" apps/desk/src-tauri/icons/icon.ico
+          node --input-type=module <<'NODE'
+          import { readFileSync } from "node:fs";
+          import { readVersionFromSource } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-meta.mjs";
+          import { validateConfig } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-pack.mjs";
+          import { parseMinisignPubkey } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-verify.mjs";
+          const config = JSON.parse(readFileSync("release.config.json", "utf8"));
+          const version = readVersionFromSource(".", config.versionFiles[0]);
+          if (config.slug !== "fesen" || config.minisign !== "required" || !config.legacyAndroidInPlatforms) throw Error("Invalid release policy");
+          for (const file of config.versionFiles) {
+            const actual = readVersionFromSource(".", file);
+            console.log(file.path, actual);
+            if (actual !== version) throw Error("Version mismatch: " + file.path);
+          }
+          validateConfig(config, version);
+          parseMinisignPubkey(readFileSync(config.pubkeyPath, "utf8"));
+          NODE
       - name: Shell syntax check
-        run: bash -n scripts/*.sh
+        run: for script in scripts/*.sh; do bash -n "$script"; done
       - name: Compose config check
         env:
           FESEN_DOMAIN: group.example.com
@@ -32,11 +74,14 @@ jobs:
     name: Rust Workspace
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.90.0
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Test workspace
         run: cargo test --locked --workspace
       - name: Clippy
@@ -46,11 +91,13 @@ jobs:
     name: Client Frontend
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 11
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
@@ -65,11 +112,14 @@ jobs:
     name: Client Native Checks (macOS)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.90.0
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/desk/src-tauri -> target
       - name: Check macOS networking helper
@@ -103,11 +153,14 @@ jobs:
     name: Client Native Checks (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.90.0
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target

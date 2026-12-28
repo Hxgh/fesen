@@ -1,3 +1,5 @@
+use super::CachedArtifact;
+#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use tauri::AppHandle;
 
@@ -19,7 +21,7 @@ use std::{
 #[cfg(windows)]
 pub(super) async fn platform_install<R: tauri::Runtime>(
     _app: &AppHandle<R>,
-    installer_path: &Path,
+    artifact: &CachedArtifact,
 ) -> Result<bool, String> {
     use fesen_core::{
         ipc,
@@ -47,7 +49,9 @@ pub(super) async fn platform_install<R: tauri::Runtime>(
         wait_windows_core_release(&dir, Duration::from_millis(4500)).await;
     }
 
-    let installer = installer_path.to_path_buf();
+    // The core shutdown can take several seconds; recheck immediately before launch.
+    super::verify_package(&artifact.path, &artifact.candidate).await?;
+    let installer = artifact.path.clone();
     tokio::task::spawn_blocking(move || launch_installer(&installer, &args))
         .await
         .map_err(|_| "update_failed".to_owned())?
@@ -81,7 +85,7 @@ async fn wait_windows_core_release(dir: &Path, limit: Duration) {
 #[cfg(target_os = "macos")]
 pub(super) async fn platform_install<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    package_path: &Path,
+    artifact: &CachedArtifact,
 ) -> Result<bool, String> {
     crate::macos::ensure_update_allowed().await?;
     let exe = std::env::current_exe().map_err(|_| "update_failed".to_owned())?;
@@ -102,10 +106,11 @@ pub(super) async fn platform_install<R: tauri::Runtime>(
     }
 
     let work_root = updates_dir(app)?;
-    let pkg = package_path.to_path_buf();
+    let pkg = artifact.path.clone();
+    let version = artifact.candidate.version.clone();
     let expected_team = codesign_team_identifier(&app_bundle);
     let stage = tokio::task::spawn_blocking(move || {
-        prepare_macos_bundle(&pkg, &work_root, expected_team.as_deref())
+        prepare_macos_bundle(&pkg, &work_root, expected_team.as_deref(), &version)
     })
     .await
     .map_err(|_| "update_failed".to_owned())??;
@@ -231,6 +236,7 @@ fn prepare_macos_bundle(
     package_path: &Path,
     work_root: &Path,
     expected_team: Option<&str>,
+    version: &str,
 ) -> Result<PathBuf, String> {
     let stage_dir = work_root.join(format!(".stage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage_dir);
@@ -286,31 +292,35 @@ fn prepare_macos_bundle(
     }
 
     let extracted_app = ext_dir.join("Fesen.app");
+    if !verify_macos_app_bundle(&extracted_app, expected_team, version) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err("update_verify_failed".to_owned());
+    }
     let _ = std::process::Command::new("/usr/bin/xattr")
         .args(["-dr", "com.apple.quarantine"])
         .arg(&extracted_app)
         .status();
-    if !verify_macos_app_bundle(&extracted_app, expected_team) {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return Err("update_verify_failed".to_owned());
-    }
     Ok(stage_dir)
 }
 
 #[cfg(target_os = "macos")]
-fn verify_macos_app_bundle(app: &Path, expected_team: Option<&str>) -> bool {
+fn verify_macos_app_bundle(app: &Path, expected_team: Option<&str>, version: &str) -> bool {
     let info_plist = app.join("Contents/Info.plist");
-    if !app.is_dir() || !info_plist.is_file() {
+    if app.is_symlink() || !app.is_dir() || !info_plist.is_file() {
         return false;
     }
-    let id_ok = std::process::Command::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
-        .arg(&info_plist)
-        .output()
-        .is_ok_and(|o| {
-            o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "io.fesen.client"
-        });
-    if !id_ok {
+    let matches_field = |key, expected: &str| {
+        std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(&info_plist)
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == expected
+            })
+    };
+    if !matches_field("CFBundleIdentifier", "io.fesen.client")
+        || !matches_field("CFBundleShortVersionString", version)
+    {
         return false;
     }
     let codesign_ok = std::process::Command::new("/usr/bin/codesign")
@@ -399,9 +409,12 @@ fn exchange_apps(installed: &Path, staged: &Path) -> io::Result<()> {
 #[cfg(target_os = "android")]
 pub(super) async fn platform_install<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    apk_path: &Path,
+    artifact: &CachedArtifact,
 ) -> Result<bool, String> {
-    let path = apk_path.to_str().ok_or_else(|| "update_failed".to_owned())?;
+    let path = artifact
+        .path
+        .to_str()
+        .ok_or_else(|| "update_failed".to_owned())?;
     tauri_plugin_fesen::install_apk(app, path).await?;
     Ok(false)
 }
@@ -409,7 +422,7 @@ pub(super) async fn platform_install<R: tauri::Runtime>(
 #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 pub(super) async fn platform_install<R: tauri::Runtime>(
     _app: &AppHandle<R>,
-    _path: &Path,
+    _artifact: &CachedArtifact,
 ) -> Result<bool, String> {
     Err("update_failed".to_owned())
 }

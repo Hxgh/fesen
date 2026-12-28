@@ -1,6 +1,6 @@
 import { createIconButton } from "../../../../packages/ui/icons.js";
 import { closePopoverMenu } from "../../../../packages/ui/popover.js";
-import { failure, t } from "../i18n";
+import { failure, getLocale, t } from "../i18n";
 import {
   RELEASES_PAGE_URL,
   cancelUpdateDownload,
@@ -11,7 +11,10 @@ import {
   pauseUpdateDownload,
   startUpdateDownload,
 } from "../app/updater";
-import { formatBytes, formatShortDate, getUpdatePercent, isActionableUpdateState } from "../kit/panel";
+import {
+  bindDialogBackdropClose, formatBytes, formatShortDate, formatVersionTransition,
+  getUpdatePercent, isActionableUpdateState, renderReleaseNotes,
+} from "../kit/panel";
 import { desktop, state } from "../model/state";
 import type { UpdateState } from "../model/types";
 import { button, el, notify } from "../ui/dom";
@@ -19,69 +22,17 @@ import { button, el, notify } from "../ui/dom";
 const updateDialog = document.querySelector<HTMLDialogElement>("#update-dialog")!;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const RING_CIRCUMFERENCE = 2 * Math.PI * 9.75; // ~61.261
-
-function appendInlineCode(parent: HTMLElement, text: string) {
-  const parts = text.split(/(`[^`]+`)/g);
-  for (const part of parts) {
-    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-      parent.append(el("code", "update-inline-code", part.slice(1, -1)));
-    } else if (part) {
-      parent.append(document.createTextNode(part));
-    }
-  }
-}
-
-function renderReleaseNotes(raw?: string | null): HTMLElement {
-  const box = el("div", "update-notes-body");
-  const clean = (raw ?? "").trim();
-  if (!clean) {
-    box.append(el("p", "muted", t("update_empty_notes")));
-    return box;
-  }
-  let list: HTMLUListElement | null = null;
-  const flushList = () => {
-    if (list) {
-      box.append(list);
-      list = null;
-    }
-  };
-  for (const line of clean.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      flushList();
-      continue;
-    }
-    const heading = trimmed.match(/^#{1,4}\s+(.+)$/);
-    if (heading?.[1]) {
-      flushList();
-      box.append(el("div", "update-notes-heading", heading[1]));
-      continue;
-    }
-    const bullet = trimmed.match(/^[-*]\s+(.+)$/);
-    if (bullet?.[1]) {
-      if (!list) list = document.createElement("ul");
-      const li = document.createElement("li");
-      appendInlineCode(li, bullet[1]);
-      list.append(li);
-      continue;
-    }
-    flushList();
-    const p = document.createElement("p");
-    appendInlineCode(p, trimmed);
-    box.append(p);
-  }
-  flushList();
-  return box;
-}
+const RING_CIRCUMFERENCE = 64.403;
 
 function progressSummary(u: UpdateState): string {
   if (u.status !== "downloading" && u.status !== "paused") return "";
   const pct = getUpdatePercent(u);
   const done = formatBytes(u.downloaded) || "0 B";
   const total = formatBytes(u.total);
-  if (pct !== null && total) return `${pct}% · ${done} / ${total}`;
-  return done || t(u.status === "paused" ? "update_paused_title" : "update_downloading_title").replace("{ver}", u.version);
+  const progress = pct !== null && total ? `${pct}% · ${done} / ${total}` : done;
+  return u.status === "downloading" && u.speed_bps > 0
+    ? `${progress} · ${formatBytes(u.speed_bps)}/s`
+    : progress;
 }
 
 function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>): SVGElementTagNameMap[K] {
@@ -94,7 +45,7 @@ function buildUpdateButtonGlyph() {
   const svg = svgEl("svg", {
     viewBox: "0 0 24 24",
     fill: "none",
-    class: "icon update-glyph",
+    class: "icon kit-update-ring",
     "stroke-linecap": "round",
     "stroke-linejoin": "round",
     "aria-hidden": "true",
@@ -102,16 +53,16 @@ function buildUpdateButtonGlyph() {
   const ringTrack = svgEl("circle", {
     cx: "12",
     cy: "12",
-    r: "9.75",
+    r: "10.25",
     class: "upd-ring-track",
   });
   const ringProg = svgEl("circle", {
     cx: "12",
     cy: "12",
-    r: "9.75",
+    r: "10.25",
     class: "upd-ring-prog",
-    "stroke-dasharray": RING_CIRCUMFERENCE.toFixed(2),
-    "stroke-dashoffset": RING_CIRCUMFERENCE.toFixed(2),
+    "stroke-dasharray": RING_CIRCUMFERENCE.toFixed(3),
+    "stroke-dashoffset": RING_CIRCUMFERENCE.toFixed(3),
     transform: "rotate(-90 12 12)",
   });
   const dlGroup = svgEl("g", { class: "upd-glyph-dl" });
@@ -139,7 +90,7 @@ const triggerGlyph = buildUpdateButtonGlyph();
 export const updateTrigger = document.createElement("button");
 updateTrigger.type = "button";
 updateTrigger.id = "update-btn";
-updateTrigger.className = "icon-btn solid lg update-trigger";
+updateTrigger.className = "icon-btn ghost lg update-trigger";
 updateTrigger.setAttribute("aria-haspopup", "dialog");
 updateTrigger.hidden = true;
 updateTrigger.append(triggerGlyph.svg);
@@ -168,7 +119,7 @@ function renderUpdateDialog(forceRebuild = false) {
   const u = state.update;
   const ver = "version" in u && u.version ? u.version : "";
   const stage = u.status === "error" ? u.stage : "";
-  const key = `${u.status}:${ver}:${stage}:${"notes" in u ? (u.notes ?? "").length : 0}`;
+  const key = `${getLocale()}:${u.status}:${ver}:${stage}:${"notes" in u ? (u.notes ?? "").length : 0}`;
   if (!forceRebuild && key === renderedDialogKey && updateDialogProgressInPlace(u)) {
     return;
   }
@@ -177,8 +128,8 @@ function renderUpdateDialog(forceRebuild = false) {
   const busyInstalling = u.status === "installing";
 
   const title = el("h2", "", t(
-    u.status === "ready" || u.status === "installing"
-      ? "update_confirm_title"
+    u.status === "restart_required"
+      ? "update_restart_required"
       : u.status === "downloading"
         ? "update_downloading_title"
         : u.status === "paused"
@@ -194,6 +145,7 @@ function renderUpdateDialog(forceRebuild = false) {
     size: "md",
     onClick: () => { if (!busyInstalling) updateDialog.close(); },
   });
+  closeBtn.hidden = busyInstalling;
   closeBtn.disabled = busyInstalling;
   const header = el("div", "dialog-header", title, closeBtn);
 
@@ -213,7 +165,7 @@ function renderUpdateDialog(forceRebuild = false) {
       el(
         "div",
         "confirm-head",
-        el("span", "confirm-addr", cur ? `v${cur} → v${ver}` : `v${ver}`),
+        el("span", "confirm-addr", formatVersionTransition(cur, ver)),
         el("div", "update-card-badges", ...metaRight),
       ),
       ...("pub_date" in u && u.pub_date && formatShortDate(u.pub_date)
@@ -240,11 +192,13 @@ function renderUpdateDialog(forceRebuild = false) {
   }
 
   if ("notes" in u && u.notes !== undefined) {
+    const notes = el("div", "update-notes-body");
+    renderReleaseNotes(notes, u.notes, t("update_empty_notes"));
     body.append(el(
       "div",
       "update-notes-panel",
       el("div", "field-label", t("update_notes")),
-      renderReleaseNotes(u.notes),
+      notes,
     ));
   }
 
@@ -365,19 +319,21 @@ export function syncUpdateUi() {
   const pct = getUpdatePercent(u);
   const indeterminate = u.status === "downloading" && pct === null;
   let offset = RING_CIRCUMFERENCE;
-  if (u.status === "ready" || u.status === "installing") {
+  if (u.status === "ready" || u.status === "restart_required") {
     offset = 0;
+  } else if (u.status === "installing") {
+    offset *= 0.72;
   } else if (u.status === "downloading" || u.status === "paused") {
     const frac = pct !== null ? Math.max(0.03, pct / 100) : 0.28;
     offset = RING_CIRCUMFERENCE * (1 - frac);
   }
-  triggerGlyph.ringProg.setAttribute("stroke-dashoffset", offset.toFixed(2));
+  triggerGlyph.ringProg.setAttribute("stroke-dashoffset", offset.toFixed(3));
 
   updateTrigger.classList.toggle("is-available", u.status === "available");
   updateTrigger.classList.toggle("is-downloading", u.status === "downloading");
   updateTrigger.classList.toggle("is-indeterminate", indeterminate);
   updateTrigger.classList.toggle("is-paused", u.status === "paused");
-  updateTrigger.classList.toggle("is-ready", u.status === "ready");
+  updateTrigger.classList.toggle("is-ready", u.status === "ready" || u.status === "restart_required");
   updateTrigger.classList.toggle("is-installing", u.status === "installing");
   updateTrigger.classList.toggle("is-error", u.status === "error");
 
@@ -392,6 +348,8 @@ export function syncUpdateUi() {
     ariaLabel = t("update_ready_title").replace("{ver}", ver);
   } else if (u.status === "installing") {
     ariaLabel = t("update_installing_title");
+  } else if (u.status === "restart_required") {
+    ariaLabel = t("update_restart_required");
   } else if (u.status === "error") {
     ariaLabel = failure(u.message);
   }
@@ -445,6 +403,10 @@ export function buildSettingsUpdateControl(): {
   } else if (u.status === "installing") {
     btnText = t("update_installing_title");
     disabled = true;
+  } else if (u.status === "restart_required") {
+    statusText = t("update_restart_required");
+    btnText = `v${u.version}`;
+    disabled = true;
   } else if (u.status === "error") {
     statusText = failure(u.message);
     const needsRedownload = u.stage === "install"
@@ -473,14 +435,7 @@ export function initUpdateUi(onSettingsRedraw: () => void) {
   if (updateUiInitialized) return;
   updateUiInitialized = true;
 
-  updateDialog.addEventListener("click", (event) => {
-    if (event.target === updateDialog && state.update.status !== "installing") {
-      updateDialog.close();
-    }
-  });
-  updateDialog.addEventListener("cancel", (event) => {
-    if (state.update.status === "installing") event.preventDefault();
-  });
+  bindDialogBackdropClose(updateDialog, () => state.update.status !== "installing");
 
   updateTrigger.addEventListener("click", () => {
     openUpdateDialog();

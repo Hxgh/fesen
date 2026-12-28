@@ -21,7 +21,7 @@ import { currentWinSize, getCloseBehavior, getHeaderStyle, isWinSizeDefault, res
 import { customize } from "./access-dialog";
 import { refreshDiagI18n } from "./diag-dialog";
 import { refreshSiteDialogI18n } from "./site-dialog";
-import { buildSettingsUpdateControl } from "./update-dialog";
+import { buildSettingsUpdateControl, syncUpdateUi } from "./update-dialog";
 
 let redrawSettingsFooter: (() => void) | null = null;
 
@@ -376,6 +376,7 @@ export function openSettings(initialSection?: string) {
     scale,
     i18n,
     onLocaleChange: () => {
+      syncUpdateUi();
       refreshSiteDialogI18n();
       refreshDiagI18n();
       syncBrand();
@@ -405,6 +406,7 @@ export function openSettings(initialSection?: string) {
         scale,
         i18n,
         onLocaleChange: () => {
+          syncUpdateUi();
           refreshSiteDialogI18n();
           refreshDiagI18n();
           syncBrand();

@@ -9,6 +9,7 @@ use tauri::Manager;
 #[allow(dead_code)]
 mod kit {
     pub mod lifecycle;
+    pub mod update_verify;
     pub mod updater;
     pub mod window;
 }
@@ -38,7 +39,7 @@ async fn update_state(
 }
 
 #[tauri::command]
-async fn check_for_update(
+async fn check_update(
     window: tauri::Webview,
     app: tauri::AppHandle,
     updater: tauri::State<'_, Arc<update::ManagerState>>,
@@ -47,7 +48,7 @@ async fn check_for_update(
     if window.label() != "main" {
         return Err("unauthorized".into());
     }
-    Ok(update::check_for_update(&app, &updater, silent.unwrap_or(false)).await)
+    Ok(update::check_update(&app, &updater, silent.unwrap_or(false)).await)
 }
 
 #[tauri::command]
@@ -63,7 +64,7 @@ async fn download_update(
 }
 
 #[tauri::command]
-async fn pause_update_download(
+async fn pause_update(
     window: tauri::Webview,
     app: tauri::AppHandle,
     updater: tauri::State<'_, Arc<update::ManagerState>>,
@@ -71,11 +72,11 @@ async fn pause_update_download(
     if window.label() != "main" {
         return Err("unauthorized".into());
     }
-    Ok(update::pause_update_download(&app, &updater).await)
+    Ok(update::pause_update(&app, &updater).await)
 }
 
 #[tauri::command]
-async fn cancel_update_download(
+async fn cancel_update(
     window: tauri::Webview,
     app: tauri::AppHandle,
     updater: tauri::State<'_, Arc<update::ManagerState>>,
@@ -83,7 +84,7 @@ async fn cancel_update_download(
     if window.label() != "main" {
         return Err("unauthorized".into());
     }
-    Ok(update::cancel_update_download(&app, &updater).await)
+    Ok(update::cancel_update(&app, &updater).await)
 }
 
 #[tauri::command]
@@ -99,7 +100,7 @@ async fn install_update(
 }
 
 #[tauri::command]
-async fn open_release_url(
+async fn open_url(
     window: tauri::Webview,
     app: tauri::AppHandle,
     url: String,
@@ -107,7 +108,7 @@ async fn open_release_url(
     if window.label() != "main" {
         return Err("unauthorized".into());
     }
-    update::open_release_url(&app, &url)
+    update::open_url(&app, &url)
 }
 
 // The hidden WebView boots concurrently with native autostart. Hand it the
@@ -138,7 +139,9 @@ async fn core_command(
     {
         let pending = startup.0.lock().unwrap().take();
         if let Some(rx) = pending {
-            let mut reply = rx.await.unwrap_or_else(|_| json!({"error": "not_connected"}));
+            let mut reply = rx
+                .await
+                .unwrap_or_else(|_| json!({"error": "not_connected"}));
             reply["autostart"] = Value::Bool(true);
             return reply;
         }
@@ -396,12 +399,12 @@ pub fn run() {
         site::site_view,
         site::service_action,
         update_state,
-        check_for_update,
+        check_update,
         download_update,
-        pause_update_download,
-        cancel_update_download,
+        pause_update,
+        cancel_update,
         install_update,
-        open_release_url,
+        open_url,
         routing_status,
         install_routing,
         uninstall_routing,
@@ -417,12 +420,12 @@ pub fn run() {
         site::site_view,
         site::service_action,
         update_state,
-        check_for_update,
+        check_update,
         download_update,
-        pause_update_download,
-        cancel_update_download,
+        pause_update,
+        cancel_update,
         install_update,
-        open_release_url,
+        open_url,
         add_quick_tile,
         local_network_permission,
         sync_android_theme,
@@ -435,12 +438,12 @@ pub fn run() {
         site::site_view,
         site::service_action,
         update_state,
-        check_for_update,
+        check_update,
         download_update,
-        pause_update_download,
-        cancel_update_download,
+        pause_update,
+        cancel_update,
         install_update,
-        open_release_url,
+        open_url,
         sync_snap_button,
         auto_start_setting,
         reset_window_bounds,
@@ -453,12 +456,12 @@ pub fn run() {
         site::site_view,
         site::service_action,
         update_state,
-        check_for_update,
+        check_update,
         download_update,
-        pause_update_download,
-        cancel_update_download,
+        pause_update,
+        cancel_update,
         install_update,
-        open_release_url
+        open_url
     ]);
     let app = app.manage(Arc::new(update::ManagerState::new()));
     // Install the receiver before Tauri creates the WebView. The update's
@@ -577,7 +580,11 @@ pub fn run() {
                                 .await
                                 .unwrap_or(Value::Null);
                             let retrying = retrying_in_background(&start, &status);
-                            let _ = attached.send(if status["data"].is_object() { status } else { start });
+                            let _ = attached.send(if status["data"].is_object() {
+                                status
+                            } else {
+                                start
+                            });
                             if !retrying {
                                 show_window();
                                 return;

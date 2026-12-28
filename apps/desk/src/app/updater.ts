@@ -21,11 +21,11 @@ export function onUpdateState(fn: Listener): () => void {
 }
 
 export async function checkForUpdates(silent = false): Promise<UpdateState> {
-  if (!silent && !["checking", "downloading", "paused", "ready", "installing"].includes(state.update.status)) {
+  if (!silent && !["checking", "downloading", "paused", "ready", "installing", "restart_required"].includes(state.update.status)) {
     emit({ status: "checking" });
   }
   try {
-    const next = await invoke<UpdateState>("check_for_update", { silent });
+    const next = await invoke<UpdateState>("check_update", { silent });
     emit(next);
     return next;
   } catch (err) {
@@ -65,14 +65,14 @@ export async function startUpdateDownload(): Promise<void> {
 
 export async function pauseUpdateDownload(): Promise<void> {
   try {
-    const next = await invoke<UpdateState>("pause_update_download");
+    const next = await invoke<UpdateState>("pause_update");
     emit(next);
   } catch {}
 }
 
 export async function cancelUpdateDownload(): Promise<void> {
   try {
-    const next = await invoke<UpdateState>("cancel_update_download");
+    const next = await invoke<UpdateState>("cancel_update");
     emit(next);
   } catch {}
 }
@@ -102,7 +102,7 @@ export const RELEASES_PAGE_URL = "https://github.com/Hxgh/fesen/releases";
 
 export async function openUpdateReleaseUrl(url: string): Promise<void> {
   try {
-    await invoke("open_release_url", { url });
+    await invoke("open_url", { url });
   } catch {}
 }
 
@@ -111,8 +111,8 @@ export function startUpdater(): void {
   booted = true;
   startUpdateLifecycle<UpdateState>({
     getState: () => invoke<UpdateState>("update_state"),
-    check: (silent) => invoke<UpdateState>("check_for_update", { silent }),
-    subscribe: (cb) => listen<UpdateState>("update://state", ({ payload }) => cb(payload)).catch(() => {}),
+    check: (silent) => invoke<UpdateState>("check_update", { silent }),
+    subscribe: (cb) => listen<UpdateState>("kit-update-state", ({ payload }) => cb(payload)).catch(() => {}),
     onState: emit,
   });
 }

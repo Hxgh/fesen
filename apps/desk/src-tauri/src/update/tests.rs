@@ -2,20 +2,20 @@
 use super::install::swap_macos_bundle;
 use super::{
     Candidate, EndpointConfig, FALLBACK_API_URL, FALLBACK_DOWNLOAD_BASE, FALLBACK_WEB_URL,
-    ManagerState, PRIMARY_MANIFEST_URL, PartMeta, UpdateState, ensure_download_dir, file_sha256,
-    hex_lower, part_matches_candidate, part_meta_path, read_part_meta, remove_part_files,
-    set_state, should_skip_check_commit, write_part_meta,
+    ManagerState, PRIMARY_MANIFEST_URL, PartMeta, UpdateState, ensure_download_dir,
+    part_matches_candidate, part_meta_path, read_part_meta, remove_part_files,
     resolve::{
-        GitHubAsset, ManifestPlatform, PlatformKind, build_http_client, clean_release_notes,
+        GitHubAsset, LatestManifest, PlatformKind, build_http_client, clean_release_notes,
         extract_notes_from_release_html, is_allowed_url, merge_multi_version_notes,
         parse_checksum_for_asset, parse_version_allowed, read_bounded_bytes, resolve_candidate,
         safe_asset_filename, select_github_asset, select_manifest_platform, sync_live_github_notes,
     },
+    set_state, should_skip_check_commit, verify_package, write_part_meta,
 };
 use reqwest::Url;
 use semver::Version;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io::Write, sync::Arc};
+use std::{io::Write, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -76,19 +76,43 @@ fn version_and_platform_selection_protect_signed_and_stable_channels() {
     assert!(parse_version_allowed("0.1.5", &stable).is_none());
     assert!(parse_version_allowed("v0.1.6-rc.1", &stable).is_none());
 
-    let mut platforms = HashMap::new();
-    platforms.insert(
-        "darwin-aarch64-unsigned".into(),
-        ManifestPlatform {
-            url: "https://github.com/Hxgh/fesen/releases/download/v0.1.6/fesen_0.1.6_macos-arm64-unsigned.app.tar.gz".into(),
-            sha256: "a".repeat(64),
-            size: Some(100),
-        },
-    );
+    let platforms: LatestManifest = serde_json::from_value(serde_json::json!({
+        "version": "0.1.6",
+        "platforms": {"darwin-aarch64-unsigned": {
+            "url": "https://github.com/Hxgh/fesen/releases/download/v0.1.6/fesen_0.1.6_macos-arm64-unsigned.app.tar.gz",
+            "sha256": "a".repeat(64), "size": 100
+        }}
+    })).unwrap();
     // Signed macOS build must never auto-downgrade to unsigned bundle.
-    assert!(select_manifest_platform(&platforms, PlatformKind::MacosArm64, true, false).is_none());
+    assert!(select_manifest_platform(&platforms, PlatformKind::MacosArm64, true).is_none());
     // Unsigned macOS build accepts unsigned bundle.
-    assert!(select_manifest_platform(&platforms, PlatformKind::MacosArm64, false, false).is_some());
+    assert!(select_manifest_platform(&platforms, PlatformKind::MacosArm64, false).is_some());
+}
+
+#[test]
+fn android_prefers_native_metadata_and_never_selects_debug() {
+    let entry = |url| serde_json::json!({ "url": url, "sha256": "a".repeat(64) });
+    let mut raw = serde_json::json!({
+        "version": "9.9.9",
+        "android": { "android-aarch64": entry("new") },
+        "platforms": {
+            "android-aarch64": entry("legacy"),
+            "android-aarch64-debug": entry("debug")
+        }
+    });
+    let selected = |value| {
+        let manifest: LatestManifest = serde_json::from_value(value).unwrap();
+        select_manifest_platform(&manifest, PlatformKind::AndroidArm64, false)
+            .map(|p| p.url.clone())
+    };
+    assert_eq!(selected(raw.clone()).as_deref(), Some("new"));
+    raw.as_object_mut().unwrap().remove("android");
+    assert_eq!(selected(raw.clone()).as_deref(), Some("legacy"));
+    raw["platforms"]
+        .as_object_mut()
+        .unwrap()
+        .remove("android-aarch64");
+    assert_eq!(selected(raw), None);
 }
 
 #[test]
@@ -103,8 +127,9 @@ fn checksum_parser_and_filename_sanitizer_work_strictly() {
     assert!(safe_asset_filename("fesen_0.1.6_windows-x64-setup.exe").is_some());
 }
 
+#[cfg(not(target_os = "android"))]
 #[tokio::test]
-async fn streaming_file_sha256_matches_multi_chunk_payload() {
+async fn desktop_refuses_missing_or_invalid_signature_even_with_matching_hash() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("chunked.bin");
     let mut payload = Vec::with_capacity(210 * 1024);
@@ -112,16 +137,33 @@ async fn streaming_file_sha256_matches_multi_chunk_payload() {
         payload.push((i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8);
     }
     std::fs::write(&path, &payload).unwrap();
-    let expected = hex_lower(Sha256::digest(&payload).as_slice());
-    let (actual, size) = file_sha256(&path).await.unwrap();
-    assert_eq!(actual, expected);
-    assert_eq!(size, payload.len() as u64);
+    let expected = format!("{:x}", Sha256::digest(&payload));
+    let mut candidate = Candidate {
+        version: "9.9.9".into(),
+        asset_name: "fesen_9.9.9_windows-x64-setup.exe".into(),
+        notes: String::new(),
+        pub_date: None,
+        release_url: None,
+        download_url: String::new(),
+        sha256: expected,
+        size: Some(payload.len() as u64),
+        signature: None,
+    };
+    assert!(super::update_key(PlatformKind::WindowsX64).is_some());
+    assert!(super::update_key(PlatformKind::AndroidArm64).is_none());
+    for signature in [None, Some("bogus".to_owned())] {
+        candidate.signature = signature;
+        assert_eq!(
+            verify_package(&path, &candidate).await.unwrap_err(),
+            "update_verify_failed"
+        );
+    }
 }
 
 #[tokio::test]
 async fn check_download_verify_and_cancel_against_local_mock_server() {
     let payload = b"FESEN_UPDATE_PAYLOAD_0_1_6".to_vec();
-    let digest = hex_lower(Sha256::digest(&payload).as_slice());
+    let digest = format!("{:x}", Sha256::digest(&payload));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -201,12 +243,23 @@ async fn check_download_verify_and_cancel_against_local_mock_server() {
     let endpoints = test_endpoints(addr);
     let client = build_http_client(&endpoints).unwrap();
     let current = Version::new(0, 1, 5);
+    assert_eq!(
+        resolve_candidate(
+            &client,
+            &endpoints,
+            &current,
+            PlatformKind::MacosArm64,
+            false
+        )
+        .await
+        .unwrap_err(),
+        "update_verify_failed"
+    );
     let candidate = resolve_candidate(
         &client,
         &endpoints,
         &current,
-        PlatformKind::MacosArm64,
-        false,
+        PlatformKind::AndroidArm64,
         false,
     )
     .await
@@ -222,7 +275,7 @@ async fn check_download_verify_and_cancel_against_local_mock_server() {
     serve_bad.store(true, std::sync::atomic::Ordering::Relaxed);
     let resp = client.get(&candidate.download_url).send().await.unwrap();
     let body = read_bounded_bytes(resp, 1024).await.unwrap();
-    let bad_hash = hex_lower(Sha256::digest(&body).as_slice());
+    let bad_hash = format!("{:x}", Sha256::digest(&body));
     assert_ne!(bad_hash, candidate.sha256);
 
     // Verify good download matches SHA-256 and produces exact artifact
@@ -234,7 +287,9 @@ async fn check_download_verify_and_cancel_against_local_mock_server() {
         f.write_all(&body).unwrap();
     }
     std::fs::rename(&part, &final_pkg).unwrap();
-    let (got_hash, got_size) = file_sha256(&final_pkg).await.unwrap();
+    let data = std::fs::read(&final_pkg).unwrap();
+    let got_hash = format!("{:x}", Sha256::digest(&data));
+    let got_size = data.len() as u64;
     assert_eq!(got_hash, candidate.sha256);
     assert_eq!(got_size, expected_len);
 }
@@ -242,7 +297,7 @@ async fn check_download_verify_and_cancel_against_local_mock_server() {
 #[tokio::test]
 async fn github_api_fallback_resolves_sha256sums_when_digest_absent() {
     let payload = b"FALLBACK_BINARY".to_vec();
-    let digest = hex_lower(Sha256::digest(&payload).as_slice());
+    let digest = format!("{:x}", Sha256::digest(&payload));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -257,6 +312,12 @@ async fn github_api_fallback_resolves_sha256sums_when_digest_absent() {
             {
                 "name": "fesen_9.8.0_windows-x64-setup.exe",
                 "browser_download_url": format!("http://{addr}/fesen_9.8.0_windows-x64-setup.exe"),
+                "digest": format!("sha256:{digest}"),
+                "size": payload.len()
+            },
+            {
+                "name": "fesen_9.8.0_android-arm64.apk",
+                "browser_download_url": format!("http://{addr}/fesen_9.8.0_android-arm64.apk"),
                 "size": payload.len()
             },
             {
@@ -267,7 +328,7 @@ async fn github_api_fallback_resolves_sha256sums_when_digest_absent() {
         ]
     })
     .to_string();
-    let sums_txt = format!("{digest}  fesen_9.8.0_windows-x64-setup.exe\n");
+    let sums_txt = format!("{digest}  fesen_9.8.0_android-arm64.apk\n");
 
     tokio::spawn(async move {
         loop {
@@ -311,13 +372,24 @@ async fn github_api_fallback_resolves_sha256sums_when_digest_absent() {
         &client,
         &endpoints,
         &current,
-        PlatformKind::WindowsX64,
+        PlatformKind::AndroidArm64,
         true,
-        false,
     )
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(
+        resolve_candidate(
+            &client,
+            &endpoints,
+            &current,
+            PlatformKind::WindowsX64,
+            true
+        )
+        .await
+        .unwrap_err(),
+        "update_verify_failed"
+    );
     assert_eq!(candidate.version, "9.8.0");
     assert_eq!(candidate.sha256, digest);
     assert_eq!(candidate.notes, "* fix: fallback checksum resolution");
@@ -352,26 +424,27 @@ fn github_asset_selection_matches_real_release_naming_across_all_platforms() {
         },
     ];
     assert_eq!(
-        select_github_asset(&assets, PlatformKind::WindowsX64, false, false)
+        select_github_asset(&assets, PlatformKind::WindowsX64, false)
             .unwrap()
             .name,
         "fesen_0.1.5_windows-x64-setup.exe"
     );
     assert_eq!(
-        select_github_asset(&assets, PlatformKind::AndroidArm64, false, false)
+        select_github_asset(&assets, PlatformKind::AndroidArm64, false)
             .unwrap()
             .name,
         "fesen_0.1.5_android-arm64.apk"
     );
+    assert!(select_github_asset(&assets[1..2], PlatformKind::AndroidArm64, false).is_none());
     // Signed macOS refuses unsigned DMG; unsigned macOS accepts it.
-    assert!(select_github_asset(&assets, PlatformKind::MacosArm64, true, false).is_none());
+    assert!(select_github_asset(&assets, PlatformKind::MacosArm64, true).is_none());
     assert_eq!(
-        select_github_asset(&assets, PlatformKind::MacosArm64, false, false)
+        select_github_asset(&assets, PlatformKind::MacosArm64, false)
             .unwrap()
             .name,
         "fesen_0.1.5_macos-arm64-unsigned.dmg"
     );
-    assert!(select_github_asset(&assets, PlatformKind::Unsupported, false, false).is_none());
+    assert!(select_github_asset(&assets, PlatformKind::Unsupported, false).is_none());
 }
 
 #[cfg(target_os = "macos")]
@@ -494,12 +567,14 @@ fn macos_handoff_uses_only_the_inherited_socket() {
 #[tokio::test]
 async fn web_fallback_resolves_tag_notes_and_sha256sums_when_api_rate_limited() {
     let payload = b"WEB_FALLBACK_EXE".to_vec();
-    let digest = hex_lower(Sha256::digest(&payload).as_slice());
+    let digest = format!("{:x}", Sha256::digest(&payload));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let html = "<html><body><div class=\"markdown-body my-3\"><h2>What's Changed</h2><ul><li>fix: fallback when rate limited</li></ul></div></body></html>";
-    let sums = format!("{digest}  fesen_9.7.0_windows-x64-setup.exe\n");
+    let sums = format!(
+        "{digest}  fesen_9.7.0_android-arm64.apk\n{digest}  fesen_9.7.0_windows-x64-setup.exe\n"
+    );
 
     tokio::spawn(async move {
         loop {
@@ -557,13 +632,24 @@ async fn web_fallback_resolves_tag_notes_and_sha256sums_when_api_rate_limited() 
         &client,
         &endpoints,
         &current,
-        PlatformKind::WindowsX64,
+        PlatformKind::AndroidArm64,
         true,
-        false,
     )
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(
+        resolve_candidate(
+            &client,
+            &endpoints,
+            &current,
+            PlatformKind::WindowsX64,
+            true
+        )
+        .await
+        .unwrap_err(),
+        "update_verify_failed"
+    );
     assert_eq!(candidate.version, "9.7.0");
     assert_eq!(candidate.sha256, digest);
     assert!(candidate.notes.contains("fix: fallback when rate limited"));
@@ -580,12 +666,14 @@ async fn pause_preserves_state_and_live_notes_sync_overrides_manifest_notes() {
         asset_name: "fesen_9.9.9_windows-x64-setup.exe".into(),
         download_url: "https://github.com/Hxgh/fesen/releases/download/v9.9.9/fesen_9.9.9_windows-x64-setup.exe".into(),
         sha256: "a".repeat(64),
+        signature: None,
         size: Some(1024),
     };
     {
         let mut g = mgr.inner.lock().await;
         g.candidate = Some(cand.clone());
         g.state = UpdateState::Downloading {
+            speed_bps: 1024,
             current: "0.1.5".into(),
             version: cand.version.clone(),
             notes: cand.notes.clone(),
@@ -595,6 +683,16 @@ async fn pause_preserves_state_and_live_notes_sync_overrides_manifest_notes() {
             release_url: None,
         };
     }
+    let snapshot = serde_json::to_value(mgr.snapshot().await).unwrap();
+    assert_eq!(snapshot["speed_bps"], 1024);
+    let restart = UpdateState::RestartRequired {
+        version: "9.9.9".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&restart).unwrap()["status"],
+        "restart_required"
+    );
+    assert!(should_skip_check_commit(1, 1, &restart));
     let paused = mgr.pause_download().await;
     assert!(matches!(
         paused,
@@ -625,7 +723,8 @@ async fn pause_preserves_state_and_live_notes_sync_overrides_manifest_notes() {
                     html
                 )
             } else {
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
             };
             let _ = sock.write_all(res.as_bytes()).await;
         }
@@ -679,6 +778,7 @@ async fn state_rev_and_download_dir_errors_never_clobber_active_state() {
         asset_name: "fesen_9.9.9_macos-arm64.app.tar.gz".into(),
         download_url: "https://github.com/Hxgh/fesen/releases/download/v9.9.9/fesen_9.9.9_macos-arm64.app.tar.gz".into(),
         sha256: "a".repeat(64),
+        signature: None,
         size: Some(2048),
     };
     let avail = UpdateState::Available {
@@ -693,7 +793,11 @@ async fn state_rev_and_download_dir_errors_never_clobber_active_state() {
         let mut g = mgr.inner.lock().await;
         g.candidate = Some(cand.clone());
         set_state(&mut g, avail.clone());
-        assert!(!should_skip_check_commit(g.state_rev, g.state_rev, &g.state));
+        assert!(!should_skip_check_commit(
+            g.state_rev,
+            g.state_rev,
+            &g.state
+        ));
         g.state_rev
     };
 
@@ -713,6 +817,7 @@ async fn state_rev_and_download_dir_errors_never_clobber_active_state() {
         set_state(
             &mut g,
             UpdateState::Downloading {
+                speed_bps: 1024,
                 current: "0.1.5".into(),
                 version: cand.version.clone(),
                 notes: cand.notes.clone(),
@@ -722,7 +827,11 @@ async fn state_rev_and_download_dir_errors_never_clobber_active_state() {
                 release_url: None,
             },
         );
-        assert!(should_skip_check_commit(g.state_rev, expected_rev, &g.state));
+        assert!(should_skip_check_commit(
+            g.state_rev,
+            expected_rev,
+            &g.state
+        ));
         assert!(should_skip_check_commit(g.state_rev, g.state_rev, &g.state));
     }
     let paused = mgr.pause_download().await;
@@ -730,7 +839,11 @@ async fn state_rev_and_download_dir_errors_never_clobber_active_state() {
     {
         let g = mgr.inner.lock().await;
         assert!(g.state_rev > expected_rev + 1);
-        assert!(should_skip_check_commit(g.state_rev, expected_rev, &g.state));
+        assert!(should_skip_check_commit(
+            g.state_rev,
+            expected_rev,
+            &g.state
+        ));
     }
 }
 
@@ -766,30 +879,18 @@ async fn live_github_latest_release_check() {
     let endpoints = EndpointConfig::default();
     let client = build_http_client(&endpoints).unwrap();
     let older = Version::new(0, 1, 4);
-    let mac_candidate = resolve_candidate(
-        &client,
-        &endpoints,
-        &older,
-        PlatformKind::MacosArm64,
-        false,
-        false,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let mac_candidate =
+        resolve_candidate(&client, &endpoints, &older, PlatformKind::MacosArm64, false)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(Version::parse(&mac_candidate.version).unwrap() > older);
     assert_eq!(mac_candidate.sha256.len(), 64);
-    let win_candidate = resolve_candidate(
-        &client,
-        &endpoints,
-        &older,
-        PlatformKind::WindowsX64,
-        true,
-        false,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let win_candidate =
+        resolve_candidate(&client, &endpoints, &older, PlatformKind::WindowsX64, true)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(win_candidate.asset_name.ends_with("_windows-x64-setup.exe"));
     assert_eq!(win_candidate.sha256.len(), 64);
 }

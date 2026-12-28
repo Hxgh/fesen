@@ -1,4 +1,8 @@
-use super::{Candidate, EndpointConfig, MAX_CHECKSUMS_BYTES, MAX_MANIFEST_BYTES, REPO, current_version_str};
+use super::{
+    Candidate, EndpointConfig, MAX_CHECKSUMS_BYTES, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, REPO,
+    current_version_str, update_key,
+};
+use crate::kit::update_verify::{MAX_SIGNATURE_BYTES, verify_signature_metadata};
 use futures_util::StreamExt;
 use reqwest::{Client, Url, redirect};
 use semver::Version;
@@ -14,6 +18,9 @@ pub(super) struct LatestManifest {
     notes: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    android: HashMap<String, ManifestPlatform>,
+    #[serde(default)]
     platforms: HashMap<String, ManifestPlatform>,
 }
 
@@ -21,6 +28,7 @@ pub(super) struct LatestManifest {
 pub(super) struct ManifestPlatform {
     pub(super) url: String,
     pub(super) sha256: String,
+    pub(super) signature: Option<String>,
     #[serde(default)]
     pub(super) size: Option<u64>,
 }
@@ -145,11 +153,10 @@ pub(super) fn safe_asset_filename(name: &str) -> Option<String> {
 }
 
 pub(super) fn select_manifest_platform(
-    platforms: &HashMap<String, ManifestPlatform>,
+    manifest: &LatestManifest,
     kind: PlatformKind,
     mac_signed: bool,
-    debug: bool,
-) -> Option<(String, &ManifestPlatform)> {
+) -> Option<&ManifestPlatform> {
     let keys: &[&str] = match kind {
         PlatformKind::WindowsX64 => &["windows-x86_64"],
         PlatformKind::MacosArm64 => {
@@ -165,27 +172,20 @@ pub(super) fn select_manifest_platform(
             }
         }
         PlatformKind::AndroidArm64 => {
-            if debug {
-                &["android-aarch64", "android-aarch64-debug"]
-            } else {
-                &["android-aarch64"]
-            }
+            return manifest
+                .android
+                .get("android-aarch64")
+                .or_else(|| manifest.platforms.get("android-aarch64"));
         }
         PlatformKind::Unsupported => return None,
     };
-    for &key in keys {
-        if let Some(entry) = platforms.get(key) {
-            return Some((key.to_owned(), entry));
-        }
-    }
-    None
+    keys.iter().find_map(|&key| manifest.platforms.get(key))
 }
 
 pub(super) fn select_github_asset(
     assets: &[GitHubAsset],
     kind: PlatformKind,
     mac_signed: bool,
-    debug: bool,
 ) -> Option<&GitHubAsset> {
     let suffixes: &[&str] = match kind {
         PlatformKind::WindowsX64 => &["_windows-x64-setup.exe"],
@@ -201,13 +201,7 @@ pub(super) fn select_github_asset(
                 ]
             }
         }
-        PlatformKind::AndroidArm64 => {
-            if debug {
-                &["_android-arm64.apk", "_android-arm64-debug.apk"]
-            } else {
-                &["_android-arm64.apk"]
-            }
-        }
+        PlatformKind::AndroidArm64 => &["_android-arm64.apk"],
         PlatformKind::Unsupported => return None,
     };
     for suffix in suffixes {
@@ -381,13 +375,56 @@ pub(super) async fn read_bounded_bytes(
     Ok(buf)
 }
 
+fn checked_signature(
+    kind: PlatformKind,
+    raw: Option<&str>,
+    version: &Version,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let Some(key) = update_key(kind) else {
+        return Ok(None);
+    };
+    let sig = raw.filter(|s| s.len() <= MAX_SIGNATURE_BYTES);
+    verify_signature_metadata(Some(key), sig, &version.to_string(), name)
+        .map_err(|_| "update_verify_failed".to_owned())?;
+    Ok(sig.map(str::to_owned))
+}
+
+// GitHub fallback assets have detached signatures alongside the installers.
+async fn fetch_signature(
+    client: &Client,
+    endpoints: &EndpointConfig,
+    kind: PlatformKind,
+    version: &Version,
+    name: &str,
+    url: &Url,
+) -> Result<Option<String>, String> {
+    if matches!(kind, PlatformKind::AndroidArm64) {
+        return Ok(None);
+    }
+    let mut sig_url = url.clone();
+    sig_url.set_path(&format!("{}.sig", url.path()));
+    if !is_allowed_url(&sig_url, endpoints) {
+        return Err("update_verify_failed".into());
+    }
+    let resp = client
+        .get(sig_url)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|_| "update_network".to_owned())?
+        .error_for_status()
+        .map_err(|_| "update_verify_failed".to_owned())?;
+    let bytes = read_bounded_bytes(resp, MAX_SIGNATURE_BYTES).await?;
+    checked_signature(kind, std::str::from_utf8(&bytes).ok(), version, name)
+}
+
 async fn resolve_from_manifest(
     client: &Client,
     endpoints: &EndpointConfig,
     current: &Version,
     kind: PlatformKind,
     mac_signed: bool,
-    debug: bool,
 ) -> Result<Option<Candidate>, String> {
     let url = Url::parse(&endpoints.manifest_url).map_err(|_| "internal".to_owned())?;
     if !is_allowed_url(&url, endpoints) {
@@ -409,8 +446,7 @@ async fn resolve_from_manifest(
     let Some(next_ver) = parse_version_allowed(&manifest.version, current) else {
         return Ok(None);
     };
-    let Some((_, entry)) = select_manifest_platform(&manifest.platforms, kind, mac_signed, debug)
-    else {
+    let Some(entry) = select_manifest_platform(&manifest, kind, mac_signed) else {
         return Ok(None);
     };
     let dl_url = Url::parse(&entry.url).map_err(|_| "manifest_invalid".to_owned())?;
@@ -423,16 +459,24 @@ async fn resolve_from_manifest(
         .and_then(safe_asset_filename)
         .ok_or_else(|| "manifest_invalid".to_owned())?;
     let sha256 = valid_sha256_hex(&entry.sha256).ok_or_else(|| "manifest_invalid".to_owned())?;
+    if entry.size.is_some_and(|n| n == 0 || n > MAX_PACKAGE_BYTES)
+        || (matches!(kind, PlatformKind::AndroidArm64)
+            && !asset_name.ends_with("_android-arm64.apk"))
+    {
+        return Err("update_verify_failed".into());
+    }
+    let signature = checked_signature(kind, entry.signature.as_deref(), &next_ver, &asset_name)?;
     let notes = clean_release_notes(manifest.notes.as_deref().unwrap_or_default());
     Ok(Some(Candidate {
         version: next_ver.to_string(),
         notes,
+        size: entry.size,
         pub_date: manifest.pub_date,
         release_url: safe_release_page(manifest.url.as_deref(), endpoints),
         asset_name,
         download_url: dl_url.to_string(),
         sha256,
-        size: entry.size,
+        signature,
     }))
 }
 
@@ -442,7 +486,6 @@ async fn resolve_from_github_api(
     current: &Version,
     kind: PlatformKind,
     mac_signed: bool,
-    debug: bool,
 ) -> Result<Option<Candidate>, String> {
     let url = Url::parse(&endpoints.api_url).map_err(|_| "internal".to_owned())?;
     if !is_allowed_url(&url, endpoints) {
@@ -470,17 +513,19 @@ async fn resolve_from_github_api(
     let Some(next_ver) = parse_version_allowed(&release.tag_name, current) else {
         return Ok(None);
     };
-    let Some(asset) = select_github_asset(&release.assets, kind, mac_signed, debug) else {
+    let Some(asset) = select_github_asset(&release.assets, kind, mac_signed) else {
         return Ok(None);
     };
-    let asset_name =
-        safe_asset_filename(&asset.name).ok_or_else(|| "update_network".to_owned())?;
+    let asset_name = safe_asset_filename(&asset.name).ok_or_else(|| "update_network".to_owned())?;
     let dl_url =
         Url::parse(&asset.browser_download_url).map_err(|_| "update_network".to_owned())?;
     if !is_allowed_url(&dl_url, endpoints) {
         return Err("update_network".to_owned());
     }
 
+    if asset.size.is_some_and(|n| n == 0 || n > MAX_PACKAGE_BYTES) {
+        return Err("update_verify_failed".into());
+    }
     let mut sha256 = asset.digest.as_deref().and_then(valid_sha256_hex);
     if sha256.is_none()
         && let Some(sums_asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS.txt")
@@ -498,6 +543,8 @@ async fn resolve_from_github_api(
     let notes = clean_release_notes(release.body.as_deref().unwrap_or_default());
     Ok(Some(Candidate {
         version: next_ver.to_string(),
+        signature: fetch_signature(client, endpoints, kind, &next_ver, &asset_name, &dl_url)
+            .await?,
         notes,
         pub_date: release.published_at,
         release_url: safe_release_page(release.html_url.as_deref(), endpoints),
@@ -514,7 +561,6 @@ async fn resolve_from_web_fallback(
     current: &Version,
     kind: PlatformKind,
     mac_signed: bool,
-    debug: bool,
 ) -> Result<Option<Candidate>, String> {
     let url = Url::parse(&endpoints.web_latest_url).map_err(|_| "internal".to_owned())?;
     if !is_allowed_url(&url, endpoints) {
@@ -591,7 +637,7 @@ async fn resolve_from_web_fallback(
         });
     }
 
-    let Some(asset) = select_github_asset(&assets, kind, mac_signed, debug) else {
+    let Some(asset) = select_github_asset(&assets, kind, mac_signed) else {
         return Ok(None);
     };
     let dl_url =
@@ -606,6 +652,8 @@ async fn resolve_from_web_fallback(
         .ok_or_else(|| "update_verify_failed".to_owned())?;
     Ok(Some(Candidate {
         version: next_ver.to_string(),
+        signature: fetch_signature(client, endpoints, kind, &next_ver, &asset.name, &dl_url)
+            .await?,
         notes,
         pub_date: None,
         release_url: safe_release_page(Some(final_url.as_str()), endpoints),
@@ -726,7 +774,8 @@ pub(super) async fn sync_live_github_notes(
     if !is_allowed_url(&page_url, endpoints) {
         return;
     }
-    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), client.get(page_url).send()).await
+    let Ok(Ok(resp)) =
+        tokio::time::timeout(Duration::from_secs(4), client.get(page_url).send()).await
     else {
         return;
     };
@@ -756,9 +805,8 @@ pub(super) async fn resolve_candidate(
     current: &Version,
     kind: PlatformKind,
     mac_signed: bool,
-    debug: bool,
 ) -> Result<Option<Candidate>, String> {
-    match resolve_from_manifest(client, endpoints, current, kind, mac_signed, debug).await {
+    match resolve_from_manifest(client, endpoints, current, kind, mac_signed).await {
         Ok(Some(mut cand)) => {
             sync_live_github_notes(client, endpoints, current, &mut cand).await;
             Ok(Some(cand))
@@ -769,7 +817,7 @@ pub(super) async fn resolve_candidate(
                 || err == "manifest_invalid"
                 || err == "update_network" =>
         {
-            match resolve_from_github_api(client, endpoints, current, kind, mac_signed, debug).await {
+            match resolve_from_github_api(client, endpoints, current, kind, mac_signed).await {
                 Ok(Some(mut cand)) => {
                     if is_multi_version_jump(current, &cand.version)
                         && let Some(multi) =
@@ -781,9 +829,9 @@ pub(super) async fn resolve_candidate(
                     Ok(Some(cand))
                 }
                 Ok(None) => Ok(None),
+                Err(err) if err == "update_verify_failed" => Err(err),
                 Err(_) => {
-                    resolve_from_web_fallback(client, endpoints, current, kind, mac_signed, debug)
-                        .await
+                    resolve_from_web_fallback(client, endpoints, current, kind, mac_signed).await
                 }
             }
         }

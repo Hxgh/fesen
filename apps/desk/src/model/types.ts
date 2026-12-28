@@ -253,6 +253,7 @@ export type UpdateState =
       notes: string;
       pub_date?: string | null;
       downloaded: number;
+      speed_bps: number;
       total?: number | null;
       release_url?: string | null;
     }
@@ -283,6 +284,7 @@ export type UpdateState =
       pub_date?: string | null;
       release_url?: string | null;
     }
+  | { status: "restart_required"; version: string }
   | {
       status: "error";
       current: string;

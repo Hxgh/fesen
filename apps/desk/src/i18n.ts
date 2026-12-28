@@ -226,6 +226,7 @@ const CLIENT_COPY = {
   update_ready_title: ["新版本 v{ver} 已就绪", "v{ver} ready to install"],
   update_downloading_title: ["正在下载 v{ver}", "Downloading v{ver}"],
   update_paused_title: ["已暂停下载 v{ver}", "Download paused v{ver}"],
+  update_restart_required: ["请重新启动飞弦以完成更新", "Restart Fesen to finish updating"],
   update_installing_title: ["正在安装更新…", "Installing update…"],
   update_notes: ["更新内容", "What's new"],
   update_empty_notes: ["包含问题修复与稳定性优化。", "Bug fixes and stability improvements."],

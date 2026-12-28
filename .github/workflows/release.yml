@@ -11,107 +11,68 @@ on:
         required: false
         type: string
       publish_release:
-        description: "Create/update GitHub Release"
+        description: "Sign and publish a GitHub Release (false runs a build check only)"
         required: false
-        default: true
+        default: false
         type: boolean
-      push_docker:
-        description: "Push multi-arch Server image to GHCR"
-        required: false
-        default: true
-        type: boolean
+
+concurrency:
+  group: "release-${{ inputs.tag || github.ref }}"
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   meta:
-    name: Prepare Metadata
+    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+    with:
+      config_path: "release.config.json"
+      tag: ${{ inputs.tag }}
+      publish_release: ${{ inputs.publish_release }}
+
+  safety:
     runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.info.outputs.tag }}
-      version: ${{ steps.info.outputs.version }}
-      bundle_version: ${{ steps.info.outputs.bundle_version }}
-      prerelease: ${{ steps.info.outputs.prerelease }}
-      repo: ${{ steps.info.outputs.repo }}
-      image: ${{ steps.info.outputs.image }}
-      docker_tags: ${{ steps.info.outputs.docker_tags }}
     steps:
-      - uses: actions/checkout@v7
-      - name: Safety gate
-        run: bash scripts/check-public.sh
-      - name: Compute release metadata
-        id: info
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          RUN_NUMBER: ${{ github.run_number }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Public safety check (working tree and archive)
         run: |
           set -euo pipefail
-          repo_lower="${REPO_NAME,,}"
-          owner_lower="${REPO_OWNER,,}"
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            tag="$REF_NAME"
-          elif [[ -n "$INPUT_TAG" ]]; then
-            tag="$INPUT_TAG"
-          else
-            pkg_ver="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
-            tag="v${pkg_ver}-build.${RUN_NUMBER}"
-          fi
-          version="${tag#v}"
-          bundle_version=""
-          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            bundle_version="$version"
-          fi
-          prerelease="false"
-          image="ghcr.io/${owner_lower}/${repo_lower}-server"
-          docker_tags="${image}:${tag}"
-          if [[ "$tag" == *-* ]]; then
-            prerelease="true"
-          else
-            docker_tags="${docker_tags},${image}:latest"
-          fi
-          {
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "bundle_version=$bundle_version"
-            echo "prerelease=$prerelease"
-            echo "repo=$repo_lower"
-            echo "image=$image"
-            echo "docker_tags=$docker_tags"
-          } >> "$GITHUB_OUTPUT"
+          bash scripts/check-public.sh
+          archive="$(mktemp -d)"
+          trap 'rm -rf "$archive"' EXIT
+          git archive HEAD | tar -x -C "$archive"
+          git init -q "$archive"
+          git -C "$archive" add -f .
+          bash "$archive/scripts/check-public.sh"
 
   desktop-windows:
     name: Windows Client (x64)
-    needs: meta
+    needs: [meta, safety]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.90.0
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
             apps/desk/src-tauri -> target
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 11
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desk/pnpm-lock.yaml
-      - name: Sync app version
-        if: needs.meta.outputs.bundle_version != ''
-        shell: pwsh
-        env:
-          BUNDLE_VERSION: ${{ needs.meta.outputs.bundle_version }}
-        run: node -e "const fs=require('fs'),p='apps/desk/src-tauri/tauri.conf.json',c=JSON.parse(fs.readFileSync(p,'utf8'));c.version=process.env.BUNDLE_VERSION;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n');"
       - name: Build Windows installer
         shell: pwsh
         run: ./scripts/build-windows.ps1
@@ -126,38 +87,37 @@ jobs:
           $installer = Get-ChildItem "apps/desk/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $installer) { throw "NSIS installer not found" }
           Copy-Item $installer.FullName (Join-Path $out "${env:REPO}_${env:VERSION}_windows-x64-setup.exe")
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-windows
           path: dist-release/*
+          if-no-files-found: error
 
   desktop-macos:
     name: macOS Client (Apple Silicon)
-    needs: meta
+    needs: [meta, safety]
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.90.0
           targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
             apps/desk/src-tauri -> target
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 11
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desk/pnpm-lock.yaml
-      - name: Sync app version
-        if: needs.meta.outputs.bundle_version != ''
-        env:
-          BUNDLE_VERSION: ${{ needs.meta.outputs.bundle_version }}
-        run: node -e "const fs=require('fs'),p='apps/desk/src-tauri/tauri.conf.json',c=JSON.parse(fs.readFileSync(p,'utf8'));c.version=process.env.BUNDLE_VERSION;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n');"
       - name: Build macOS client
         env:
           REPO: ${{ needs.meta.outputs.repo }}
@@ -172,7 +132,21 @@ jobs:
           set -euo pipefail
           mkdir -p dist-release
           app_path="target/release/bundle/macos/Fesen.app"
-          if [[ -n "$APPLE_SIGN_ID" && -n "$APPLE_CERT_P12_BASE64" && -n "$APPLE_CERT_PASSWORD" ]]; then
+          signing=0
+          notarizing=0
+          for value in "$APPLE_SIGN_ID" "$APPLE_CERT_P12_BASE64" "$APPLE_CERT_PASSWORD"; do
+            if [[ -n "$value" ]]; then signing=$((signing + 1)); fi
+          done
+          for value in "$APPLE_TEAM_ID" "$APPLE_ID" "$APPLE_APP_PASSWORD"; do
+            if [[ -n "$value" ]]; then notarizing=$((notarizing + 1)); fi
+          done
+          if (( signing != 0 && signing != 3 )); then
+            echo "::error::Incomplete Apple signing credentials"; exit 1
+          fi
+          if (( notarizing != 0 && (notarizing != 3 || signing != 3) )); then
+            echo "::error::Notarization requires complete Apple signing and notary credentials"; exit 1
+          fi
+          if (( signing == 3 )); then
             keychain="$RUNNER_TEMP/signing.keychain-db"
             kc_pass="$(openssl rand -base64 24)"
             p12="$RUNNER_TEMP/cert.p12"
@@ -185,7 +159,7 @@ jobs:
             security list-keychains -d user -s "$keychain" login.keychain-db
             export FESEN_SIGN_ID="$APPLE_SIGN_ID"
             bash scripts/build-macos.sh
-            if [[ -n "$APPLE_TEAM_ID" && -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            if (( notarizing == 3 )); then
               notary_zip="$RUNNER_TEMP/fesen-notary.zip"
               ditto -c -k --sequesterRsrc --keepParent "$app_path" "$notary_zip"
               xcrun notarytool submit "$notary_zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
@@ -206,54 +180,64 @@ jobs:
           COPYFILE_DISABLE=1 tar -C "$dmg_stage" -czf "$tar_out" Fesen.app
           ln -s /Applications "$dmg_stage/Applications"
           hdiutil create -volname "Fesen" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"
+          if (( signing == 3 )); then
+            codesign --force --timestamp --sign "$APPLE_SIGN_ID" "$dmg_out"
+            codesign --verify --strict "$dmg_out"
+            if (( notarizing == 3 )); then
+              xcrun notarytool submit "$dmg_out" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+              xcrun stapler staple "$dmg_out"
+              xcrun stapler validate "$dmg_out"
+            fi
+          fi
           rm -rf "$dmg_stage"
       - name: Cleanup temporary keychain
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/cert.p12"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-macos-arm64
           path: dist-release/*
+          if-no-files-found: error
 
   mobile-android:
     name: Android Client (ARM64)
-    needs: meta
+    needs: [meta, safety]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "21"
-      - uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
       - name: Install Android SDK & NDK
         run: |
           sdkmanager --install "platforms;android-36" "platforms;android-37.0" "build-tools;36.1.0" "ndk;29.0.14206865"
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.90.0
           targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/desk/src-tauri -> target
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 11
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desk/pnpm-lock.yaml
-      - name: Sync app version
-        if: needs.meta.outputs.bundle_version != ''
-        env:
-          BUNDLE_VERSION: ${{ needs.meta.outputs.bundle_version }}
-        run: node -e "const fs=require('fs'),p='apps/desk/src-tauri/tauri.conf.json',c=JSON.parse(fs.readFileSync(p,'utf8'));c.version=process.env.BUNDLE_VERSION;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n');"
       - name: Build Android APK
+        id: apk
         env:
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
           REPO: ${{ needs.meta.outputs.repo }}
           VERSION: ${{ needs.meta.outputs.version }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -264,180 +248,83 @@ jobs:
           set -euo pipefail
           mkdir -p dist-release
           apk_dir="apps/desk/src-tauri/gen/android/app/build/outputs/apk"
-          if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASS" && -n "$ANDROID_KEY_ALIAS" ]]; then
+          configured=0
+          for value in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASS"; do
+            if [[ -n "$value" ]]; then configured=$((configured + 1)); fi
+          done
+          if (( configured != 0 && configured != 4 )); then
+            echo "::error::Incomplete Android signing credentials"; exit 1
+          fi
+          if (( configured == 4 )); then
+            umask 077
             ks="$RUNNER_TEMP/release.jks"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks"
+            umask 022
             export FESEN_ANDROID_KEYSTORE="$ks"
             export FESEN_ANDROID_KEYSTORE_PASS="$ANDROID_KEYSTORE_PASS"
             export FESEN_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
-            export FESEN_ANDROID_KEY_PASS="${ANDROID_KEY_PASS:-$ANDROID_KEYSTORE_PASS}"
+            export FESEN_ANDROID_KEY_PASS="$ANDROID_KEY_PASS"
             bash scripts/build-android.sh --target aarch64
             apk_path="$(find "$apk_dir" -type f -name '*-release.apk' | sort | head -n 1)"
             [[ -n "$apk_path" ]] || { echo "Signed release APK not found" >&2; exit 1; }
             cp "$apk_path" "dist-release/${REPO}_${VERSION}_android-arm64.apk"
-          else
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$PUBLISH_RELEASE" == false ]]; then
             bash scripts/build-android.sh --debug --target aarch64
             apk_path="$(find "$apk_dir" -type f -name '*-debug.apk' | sort | head -n 1)"
             [[ -n "$apk_path" ]] || { echo "Debug APK not found" >&2; exit 1; }
             cp "$apk_path" "dist-release/${REPO}_${VERSION}_android-arm64-debug.apk"
+          else
+            echo "::error::All public releases require a signed Android APK"; exit 1
           fi
       - name: Cleanup keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.apk.outputs.signed == 'true'
+        with:
+          repository: Hxgh/tauri-kit
+          ref: 82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+          path: _tauri-kit
+          persist-credentials: false
+      - name: Verify APK identity, release manifest and 16 KB native alignment
+        if: steps.apk.outputs.signed == 'true'
+        env:
+          REPO: ${{ needs.meta.outputs.repo }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          mkdir -p android-meta
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
+            --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
+            --expected-package io.fesen.client \
+            --expected-cert-sha256 83b6e4e3807bc4a6a15a35814c1f5859123f71966f73e4e6babf1fc68160ec64 \
+            --require-native-libs --out android-meta/android-meta.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.apk.outputs.signed == 'true'
+        with:
+          name: android-meta
+          path: android-meta/android-meta.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-android
           path: dist-release/*
+          if-no-files-found: error
 
-  server-docker:
-    name: Server Docker Image (GHCR)
-    needs: meta
-    if: github.event_name == 'push' || inputs.push_docker
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build & push multi-arch server image
-        uses: docker/build-push-action@v7
-        env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ needs.meta.outputs.docker_tags }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
-            org.opencontainers.image.licenses=MIT
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  publish:
-    name: Publish GitHub Release
-    needs: [meta, desktop-windows, desktop-macos, mobile-android, server-docker]
-    if: >-
-      always() &&
-      needs.meta.result == 'success' &&
-      needs.desktop-windows.result == 'success' &&
-      needs.desktop-macos.result == 'success' &&
-      needs.mobile-android.result == 'success' &&
-      (needs.server-docker.result == 'success' || needs.server-docker.result == 'skipped') &&
-      (github.event_name == 'push' || inputs.publish_release)
-    runs-on: ubuntu-latest
+  finalize:
+    name: Sign, Attest & Publish
+    needs: [meta, desktop-windows, desktop-macos, mobile-android]
+    if: needs.meta.outputs.publish_release == 'true'
+    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: release-*
-          path: release-assets
-          merge-multiple: true
-      - name: Generate checksums, latest.json & release body
-        env:
-          TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
-          IMAGE: ${{ needs.meta.outputs.image }}
-          REPO_FULL: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          prev_tag="$(git tag -l 'v*' --merged HEAD --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
-          if [[ -n "$prev_tag" ]]; then
-            changelog="$(git log --no-merges --pretty=format:'- %s' "${prev_tag}..HEAD" | head -n 40 || true)"
-          else
-            changelog="$(git log --no-merges --pretty=format:'- %s' -n 20 || true)"
-          fi
-          if [[ -z "$changelog" ]]; then
-            changelog="- Maintenance and stability updates"
-          fi
-          export FESEN_CHANGELOG="$changelog"
-
-          cd release-assets
-          sha256sum * > SHA256SUMS.txt
-          node - <<'JS'
-          const fs = require('fs');
-          const tag = process.env.TAG;
-          const version = process.env.VERSION;
-          const repo = process.env.REPO_FULL;
-          const notes = (process.env.FESEN_CHANGELOG || '').trim();
-          const sums = {};
-          for (const line of fs.readFileSync('SHA256SUMS.txt', 'utf8').split(/\r?\n/)) {
-            const m = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
-            if (m) sums[m[2]] = m[1].toLowerCase();
-          }
-          const files = Object.keys(sums);
-          const pick = (suffix) => {
-            const name = files.find((f) => f.endsWith(suffix));
-            if (!name) return null;
-            return {
-              url: `https://github.com/${repo}/releases/download/${tag}/${name}`,
-              sha256: sums[name],
-              size: fs.statSync(name).size,
-            };
-          };
-          const platforms = {};
-          const map = {
-            'windows-x86_64': '_windows-x64-setup.exe',
-            'darwin-aarch64': '_macos-arm64.app.tar.gz',
-            'darwin-aarch64-unsigned': '_macos-arm64-unsigned.app.tar.gz',
-            'darwin-aarch64-dmg': '_macos-arm64.dmg',
-            'darwin-aarch64-unsigned-dmg': '_macos-arm64-unsigned.dmg',
-            'android-aarch64': '_android-arm64.apk',
-            'android-aarch64-debug': '_android-arm64-debug.apk',
-          };
-          for (const [k, suffix] of Object.entries(map)) {
-            const item = pick(suffix);
-            if (item) platforms[k] = item;
-          }
-          const manifest = {
-            version,
-            tag,
-            pub_date: new Date().toISOString(),
-            notes,
-            url: `https://github.com/${repo}/releases/tag/${tag}`,
-            platforms,
-          };
-          fs.writeFileSync('latest.json', JSON.stringify(manifest, null, 2) + '\n');
-          JS
-
-          printf '%s\n' \
-            "### Server (Docker, linux/amd64 & linux/arm64)" \
-            "" \
-            "\`\`\`sh" \
-            "export FESEN_IMAGE=${IMAGE}:${TAG}" \
-            "export FESEN_DOMAIN=group.example.com" \
-            "export FESEN_ADMIN_PASSWORD='change-me-strong-password'" \
-            "docker compose -f deploy/compose.yaml pull" \
-            "docker compose -f deploy/compose.yaml up -d" \
-            "\`\`\`" \
-            "" \
-            "### Downloads" \
-            "" \
-            "- **Windows 10/11 (x64)**: \`*-windows-x64-setup.exe\`" \
-            "- **macOS 15+ (Apple Silicon)**: \`*-macos-arm64*.dmg\`" \
-            "- **Android 13+ (ARM64)**: \`*-android-arm64*.apk\`" \
-            "" \
-            "Verify checksums against \`SHA256SUMS.txt\`." \
-            "" \
-            "## What's Changed" \
-            "$changelog" \
-            > ../release-notes.md
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          name: ${{ needs.meta.outputs.tag }}
-          prerelease: ${{ needs.meta.outputs.prerelease }}
-          body_path: release-notes.md
-          files: release-assets/*
+      id-token: write
+      attestations: write
+    with:
+      config_path: "release.config.json"
+      tag: ${{ needs.meta.outputs.tag }}
+      version: ${{ needs.meta.outputs.version }}
+      android_meta_artifact: "android-meta"
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

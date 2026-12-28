@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.net.Uri
@@ -122,6 +123,17 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun siteView(invoke: Invoke) { main.post { preview?.command(invoke) ?: invoke.reject("browser_failed") } }
 
+    private fun isTrustedUpdate(file: File): Boolean {
+        val pm = activity.packageManager
+        val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+        val installed = pm.getPackageInfo(activity.packageName, flags)
+        val candidate = pm.getPackageArchiveInfo(file.path, flags) ?: return false
+        if (candidate.packageName != installed.packageName ||
+            candidate.longVersionCode <= installed.longVersionCode) return false
+        val trusted = installed.signingInfo?.apkContentsSigners?.toSet().orEmpty()
+        return trusted.isNotEmpty() && candidate.signingInfo?.apkContentsSigners?.toSet() == trusted
+    }
+
     @Command
     fun installApk(invoke: Invoke) {
         main.post {
@@ -134,6 +146,10 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
             val updatesRoot = runCatching { File(activity.cacheDir, "updates").canonicalFile }.getOrNull()
             if (file == null || updatesRoot == null || !file.path.startsWith(updatesRoot.path + File.separator) || !file.isFile) {
                 invoke.reject("invalid")
+                return@post
+            }
+            if (!runCatching { isTrustedUpdate(file) }.getOrDefault(false)) {
+                invoke.reject("update_verify_failed")
                 return@post
             }
             if (!activity.packageManager.canRequestPackageInstalls()) {

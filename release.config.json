@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "slug": "fesen",
+  "minisign": "required",
+  "pubkeyPath": "apps/desk/src-tauri/update.key.pub",
+  "legacyAndroidInPlatforms": true,
+  "versionFiles": [
+    { "type": "cargo_toml", "path": "Cargo.toml", "section": "workspace.package" },
+    { "type": "cargo_lock", "path": "Cargo.lock", "packages": ["fesen-acl", "fesen-core", "fesen-proto", "fesen-server"] },
+    { "type": "json", "path": "apps/desk/package.json" },
+    { "type": "cargo_toml", "path": "apps/desk/src-tauri/Cargo.toml", "section": "package" },
+    { "type": "cargo_lock", "path": "apps/desk/src-tauri/Cargo.lock", "packages": ["fesen", "fesen-acl", "fesen-core", "fesen-proto"] },
+    { "type": "json", "path": "apps/desk/src-tauri/tauri.conf.json" }
+  ],
+  "artifacts": [
+    {
+      "pattern": "{slug}_{version}_windows-x64-setup.exe",
+      "platformKeys": ["windows-x86_64", "windows-x86_64-nsis"],
+      "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64.app.tar.gz",
+      "platformKeys": ["darwin-aarch64"],
+      "flavorGroup": "macos", "flavor": "signed", "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64.dmg",
+      "platformKeys": ["darwin-aarch64-dmg"],
+      "flavorGroup": "macos", "flavor": "signed", "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64-unsigned.app.tar.gz",
+      "platformKeys": ["darwin-aarch64-unsigned"],
+      "flavorGroup": "macos", "flavor": "unsigned", "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64-unsigned.dmg",
+      "platformKeys": ["darwin-aarch64-unsigned-dmg"],
+      "flavorGroup": "macos", "flavor": "unsigned", "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_android-arm64.apk",
+      "platformKeys": ["android-aarch64"],
+      "minisign": false
+    }
+  ],
+  "extraAssets": []
+}

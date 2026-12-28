@@ -66,7 +66,7 @@ if ! $is_debug && [[ -n "${FESEN_ANDROID_KEYSTORE:-}" ]]; then
   while IFS= read -r unsigned_apk; do
     signed_apk="${unsigned_apk%-unsigned.apk}.apk"
     aligned_apk="${unsigned_apk%-unsigned.apk}-aligned.apk"
-    "$bt_dir/zipalign" -f -p 4 "$unsigned_apk" "$aligned_apk"
+    "$bt_dir/zipalign" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
     "$bt_dir/apksigner" sign \
       --ks "$FESEN_ANDROID_KEYSTORE" \
       --ks-pass env:FESEN_ANDROID_KEYSTORE_PASS \
