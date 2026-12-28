@@ -142,23 +142,44 @@ function createScopePicker(opts: {
 }): HTMLElement {
   let current: ShareScope | null = opts.value ? cloneScope(opts.value) : null;
   let lastMembers: string[] = current?.mode === "members" ? [...current.members] : [];
+  let hoveredMode: ShareScope["mode"] | null = null;
   const filterState = { q: "" };
   const root = el("div", "field-group scope-picker");
 
+  const modes: Array<{
+    mode: ShareScope["mode"];
+    iconName: "lock" | "users" | "globe";
+    label: string;
+    desc: string;
+  }> = [
+    { mode: "self", iconName: "lock", label: t("scope_self"), desc: t("scope_self_desc") },
+    { mode: "members", iconName: "users", label: t("scope_members"), desc: t("scope_members_desc") },
+    { mode: "group", iconName: "globe", label: t("scope_group"), desc: t("scope_group_desc") },
+  ];
+
+  function detailFor(mode: ShareScope["mode"] | null): { name: string; desc: string } {
+    const found = mode ? modes.find((m) => m.mode === mode) : null;
+    if (found) return { name: found.label, desc: found.desc };
+    return { name: t("scope_mixed"), desc: t("scope_mixed_desc") };
+  }
+
   function draw() {
     const mixed = !!opts.allowMixed && current === null;
-    const head = el("div", "host-ip-head", el("span", "field-label", t("scope_label")));
-    if (mixed) head.append(el("span", "scope-hint", t("scope_keep_per_port")));
+    const detailName = el("span", "scope-detail-name");
+    const detailDesc = el("span", "scope-detail-desc");
+    const detail = el("p", "scope-picker-detail", detailName, el("span", "meta-sep", "·"), detailDesc);
+
+    const syncDetail = () => {
+      const targetMode = hoveredMode ?? (mixed ? null : current?.mode ?? "group");
+      const info = detailFor(targetMode);
+      detailName.textContent = info.name;
+      detailDesc.textContent = info.desc;
+      detail.classList.toggle("is-preview", hoveredMode !== null && hoveredMode !== current?.mode);
+    };
 
     const seg = el("div", "segmented scope-seg");
     seg.setAttribute("role", "radiogroup");
     seg.setAttribute("aria-label", t("scope_label"));
-
-    const modes: Array<{ mode: ShareScope["mode"]; iconName: "lock" | "users" | "globe"; label: string }> = [
-      { mode: "self", iconName: "lock", label: t("scope_self") },
-      { mode: "members", iconName: "users", label: t("scope_members") },
-      { mode: "group", iconName: "globe", label: t("scope_group") },
-    ];
 
     for (const item of modes) {
       const active = current?.mode === item.mode;
@@ -168,8 +189,33 @@ function createScopePicker(opts: {
       btn.dataset.scopeMode = item.mode;
       btn.setAttribute("role", "radio");
       btn.setAttribute("aria-checked", String(active));
-      btn.append(icon(item.iconName), el("span", "", item.label));
+      btn.setAttribute("aria-label", `${item.label} · ${item.desc}`);
+      btn.append(icon(item.iconName));
+      btn.addEventListener("pointerenter", (e) => {
+        if (e.pointerType === "touch") return;
+        hoveredMode = item.mode;
+        syncDetail();
+      });
+      btn.addEventListener("pointerleave", () => {
+        if (hoveredMode === item.mode) {
+          hoveredMode = null;
+          syncDetail();
+        }
+      });
+      btn.addEventListener("focus", () => {
+        if (btn.matches(":focus-visible")) {
+          hoveredMode = item.mode;
+          syncDetail();
+        }
+      });
+      btn.addEventListener("blur", () => {
+        if (hoveredMode === item.mode) {
+          hoveredMode = null;
+          syncDetail();
+        }
+      });
       btn.addEventListener("click", () => {
+        hoveredMode = null;
         if (item.mode === "self") current = { mode: "self" };
         else if (item.mode === "group") current = { mode: "group" };
         else current = { mode: "members", members: [...lastMembers] };
@@ -179,7 +225,9 @@ function createScopePicker(opts: {
       seg.append(btn);
     }
 
-    const parts: HTMLElement[] = [head, seg];
+    syncDetail();
+    const head = el("div", "scope-picker-head", el("span", "field-label", t("scope_label")), seg);
+    const parts: HTMLElement[] = [head, detail];
     if (current?.mode === "members") {
       parts.push(createMemberTray(current.members, !!opts.disabled, (next) => {
         lastMembers = [...next];
@@ -831,9 +879,10 @@ export function openAddShare(prefill?: { ip?: string; name?: string }) {
     const renderPortScopeBadge = (item: DraftPort, slot: HTMLElement) => {
       let badge: HTMLButtonElement | null;
       if (item.scope.mode === "members" && item.scope.members.length === 0) {
-        badge = el("button", "scope-tag is-members is-btn", icon("users"), el("span", "scope-tag-text", t("scope_members"))) as HTMLButtonElement;
+        badge = el("button", "scope-tag is-members is-warn is-btn", icon("users")) as HTMLButtonElement;
         badge.type = "button";
-        badge.title = t("scope_need_member");
+        badge.dataset.tipTitle = t("scope_members");
+        badge.dataset.tipDesc = t("scope_need_member");
         badge.setAttribute("aria-label", t("scope_need_member"));
       } else {
         badge = scopeBadge(item.scope, { zh: isZh(), showGroup: true, interactive: true }) as HTMLButtonElement | null;

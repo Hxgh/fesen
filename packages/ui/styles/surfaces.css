@@ -422,6 +422,34 @@ dialog::backdrop {
 .menu-item.active .icon { color: var(--ink); }
 .menu-check { width: 13px; height: 13px; margin-left: auto; color: var(--ink); }
 .menu-sep { height: 1px; margin: 4px 6px; background: var(--line); }
+
+/* Floating monochrome tooltip for icon-only badges & controls */
+.ui-tooltip {
+  position: fixed;
+  z-index: 60;
+  max-width: min(260px, calc(100vw - 20px));
+  padding: 6px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--elevated);
+  color: var(--ink);
+  pointer-events: none;
+  display: grid;
+  gap: 2px;
+  animation: fesen-enter 100ms var(--ease);
+}
+.ui-tooltip-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+.ui-tooltip-desc {
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 @media (pointer: coarse) {
   .menu-item { height: 42px; font-size: var(--fs-md); }
 }
@@ -649,39 +677,28 @@ dialog::backdrop {
 .scope-tag {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: calc(var(--count-h) - 1px);
-  max-width: 9.5em;
-  padding: 0 6px;
-  border-radius: 4px;
+  justify-content: center;
+  width: var(--os-w);
+  height: var(--os-h);
+  padding: 0;
+  border-radius: 5px;
   border: 1px solid var(--line);
   background: var(--soft);
   color: var(--muted);
   font: inherit;
-  font-size: var(--fs-xs);
-  font-weight: 540;
-  line-height: 1;
-  white-space: nowrap;
   flex: none;
 }
 .scope-tag .icon,
 .scope-tag svg {
-  width: 11px;
-  height: 11px;
+  width: calc(var(--os-ico) - 1px);
+  height: calc(var(--os-ico) - 1px);
   display: block;
   flex: none;
-}
-.scope-tag-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 1;
 }
 .scope-tag.is-self {
   border-color: var(--line-strong);
   background: var(--soft);
   color: var(--ink);
-  font-weight: 560;
 }
 .scope-tag.is-members {
   border-color: var(--line-strong);
@@ -691,16 +708,44 @@ dialog::backdrop {
 .scope-tag.is-group {
   border-color: var(--line);
   background: var(--track);
-  color: var(--muted);
+  color: var(--faint);
 }
 .scope-tag.is-btn {
+  width: var(--btn-md);
+  height: var(--btn-md);
+  border-radius: var(--radius-sm);
+  border-color: transparent;
+  background: transparent;
   cursor: pointer;
   transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
+.scope-tag.is-btn .icon,
+.scope-tag.is-btn svg {
+  width: var(--ico-sm);
+  height: var(--ico-sm);
+}
+.scope-tag.is-btn.is-self,
+.scope-tag.is-btn.is-members {
+  color: var(--ink);
+}
+.scope-tag.is-btn.is-group {
+  color: var(--faint);
+}
+.scope-tag.is-btn.is-warn {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--warn) 28%, transparent);
+}
 @media (hover: hover) {
   .scope-tag.is-btn:hover:not(:disabled) {
-    border-color: var(--ink);
+    background: var(--soft);
+    border-color: transparent;
     color: var(--ink);
+  }
+  .scope-tag.is-btn.is-warn:hover:not(:disabled) {
+    background: var(--warn-bg);
+    border-color: color-mix(in srgb, var(--warn) 44%, transparent);
+    color: var(--warn);
   }
 }
 .scope-tag.is-btn:focus-visible {
@@ -708,6 +753,7 @@ dialog::backdrop {
   outline-offset: 1px;
 }
 .scope-tag.is-btn:disabled {
+  opacity: 0.45;
   cursor: default;
 }
 .proto-tag {

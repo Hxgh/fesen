@@ -62,6 +62,12 @@
   .host-controls .icon-btn {
     --btn-sz: max(var(--btn-md), 36px);
   }
+  .service-actions .scope-tag.is-btn,
+  .port-actions .scope-tag.is-btn,
+  .host-controls .scope-tag.is-btn {
+    width: max(var(--btn-md), 36px);
+    height: max(var(--btn-md), 36px);
+  }
   .probe-badge:is(.is-idle, .is-pending, .is-ok, .is-icon-bad, .is-icon-warn) {
     position: relative;
     height: var(--btn-md);

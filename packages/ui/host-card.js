@@ -122,68 +122,87 @@ export function commonScope(items) {
 export function scopeLabel(scope, { zh = false, redacted = false } = {}) {
   const norm = normalizeScope(scope);
   if (norm.mode === "self") {
+    const text = zh ? "仅自己" : "Only me";
+    const desc = zh
+      ? "仅本账号下的其他设备可见与直连"
+      : "Visible and reachable only by your own devices";
     return {
-      text: zh ? "仅自己" : "Only me",
-      title: zh
-        ? "仅自己：仅本账号下的其他设备可见与直连"
-        : "Only me: visible and reachable only by your own devices",
+      text,
+      tipTitle: text,
+      desc,
+      title: zh ? `${text}：${desc}` : `${text}: ${desc}`,
       iconName: "lock",
       mode: "self",
     };
   }
   if (norm.mode === "members") {
     if (redacted) {
+      const tipTitle = zh ? "定向共享" : "Direct share";
+      const desc = zh ? "定向共享给你的服务" : "Shared specifically with you";
       return {
         text: zh ? "定向" : "Direct",
-        title: zh ? "定向共享给你的服务" : "Shared specifically with you",
+        tipTitle,
+        desc,
+        title: desc,
         iconName: "users",
         mode: "members",
       };
     }
     if (norm.members.length === 1) {
       const target = norm.members[0];
+      const tipTitle = zh ? "指定成员" : "Selected members";
+      const desc = zh ? `仅自己与 ${target}` : `You and ${target}`;
       return {
         text: target,
-        title: zh ? `仅自己与 ${target}` : `You and ${target}`,
+        tipTitle,
+        desc,
+        title: desc,
         iconName: "users",
         mode: "members",
       };
     }
+    const tipTitle = zh
+      ? `指定成员（${norm.members.length} 人）`
+      : `Selected members (${norm.members.length})`;
+    const desc = norm.members.join(zh ? "、" : ", ");
     return {
       text: zh ? `${norm.members.length} 人` : `${norm.members.length} members`,
-      title: zh
-        ? `指定成员：${norm.members.join("、")}`
-        : `Selected members: ${norm.members.join(", ")}`,
+      tipTitle,
+      desc,
+      title: zh ? `指定成员：${desc}` : `Selected members: ${desc}`,
       iconName: "users",
       mode: "members",
     };
   }
+  const text = zh ? "全组" : "Group";
+  const desc = zh
+    ? "组内所有成员可见与直连"
+    : "Visible and reachable by everyone in the group";
   return {
-    text: zh ? "全组" : "Group",
-    title: zh
-      ? "全组：组内所有成员可见与直连"
-      : "Group: visible and reachable by everyone in the group",
+    text,
+    tipTitle: text,
+    desc,
+    title: zh ? `${text}：${desc}` : `${text}: ${desc}`,
     iconName: "globe",
     mode: "group",
   };
 }
 
 /**
- * Render a compact monochrome ShareScope badge element.
+ * Render a compact monochrome icon-only ShareScope badge element with hover/tap details.
  * Returns null when scope is `group` and `showGroup` is false.
  */
 export function scopeBadge(scope, { zh = false, redacted = false, showGroup = true, interactive = false } = {}) {
   const norm = normalizeScope(scope);
   if (norm.mode === "group" && !showGroup) return null;
-  const { text, title, iconName, mode } = scopeLabel(norm, { zh, redacted });
+  const { tipTitle, desc, title, iconName, mode } = scopeLabel(norm, { zh, redacted });
   const node = document.createElement(interactive ? "button" : "span");
   if (interactive) node.type = "button";
   node.className = interactive ? `scope-tag is-${mode} is-btn` : `scope-tag is-${mode}`;
-  node.title = title;
+  node.dataset.tipTitle = tipTitle;
+  node.dataset.tipDesc = desc;
+  if (!interactive) node.dataset.tipTap = "1";
   node.setAttribute("aria-label", title);
-  const label = document.createElement("span");
-  label.className = "scope-tag-text";
-  label.textContent = text;
-  node.append(icon(iconName), label);
+  node.append(icon(iconName));
   return node;
 }

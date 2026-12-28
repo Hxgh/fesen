@@ -181,20 +181,37 @@
 }
 
 /* Share scope picker & member selection tray */
+.scope-picker {
+  gap: 6px;
+}
+.scope-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
 .scope-seg {
-  width: 100%;
-  height: var(--ctl-input);
+  height: var(--ctl-sm);
+  flex: none;
 }
 .scope-seg button {
-  gap: 6px;
-  height: calc(var(--ctl-input) - 6px);
-  padding: 0 8px;
-  font-size: var(--fs-sm);
+  width: calc(var(--ctl-sm) + 8px);
+  height: calc(var(--ctl-sm) - 6px);
+  padding: 0;
 }
 .scope-seg button .icon {
   width: var(--ico-sm);
   height: var(--ico-sm);
   flex: none;
+}
+@media (pointer: coarse) {
+  .scope-seg {
+    height: var(--ctl-input);
+  }
+  .scope-seg button {
+    width: 44px;
+    height: calc(var(--ctl-input) - 6px);
+  }
 }
 .scope-seg button:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--ink) 40%, transparent);
@@ -204,7 +221,24 @@
   background: var(--elevated);
   border-color: var(--line-strong);
   color: var(--ink);
+}
+.scope-picker-detail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-height: 1.4em;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--muted);
+}
+.scope-detail-name {
+  color: var(--ink);
   font-weight: 580;
+  white-space: nowrap;
+}
+.scope-picker-detail.is-preview .scope-detail-desc {
+  color: var(--ink);
 }
 .scope-members {
   display: grid;
