@@ -582,7 +582,7 @@ dialog::backdrop {
 .host-title-line > :is(.host-os-tag, .target-os-pill, .tag-ico, .local-tag, .scope-tag, .state-dot) { align-self: center; }
 .inline-tags { display: inline-flex; align-items: center; gap: 5px; flex: none; white-space: nowrap; }
 :is(.service-main, .port-main, .host-title-line, .flat-main) > .inline-tags { align-items: baseline; gap: 6px; }
-.host-controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex: none; }
+.host-controls { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: none; }
 .host-os-tag {
   display: inline-flex;
   align-items: center;
@@ -651,6 +651,7 @@ dialog::backdrop {
   align-items: center;
   gap: 3px;
   height: calc(var(--count-h) - 1px);
+  max-width: 9.5em;
   padding: 0 6px;
   border-radius: 4px;
   border: 1px solid var(--line);
@@ -671,6 +672,9 @@ dialog::backdrop {
   flex: none;
 }
 .scope-tag-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   line-height: 1;
 }
 .scope-tag.is-self {

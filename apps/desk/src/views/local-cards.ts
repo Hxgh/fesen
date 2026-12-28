@@ -84,10 +84,9 @@ function buildLocalHostPorts(
         "port-main",
         el("span", "port-num", portText),
         el("span", "proto-tag", kindBadgeText(kind)),
-        ...(scopeEl ? [scopeEl] : []),
         ...(subName ? [el("span", "port-subname", subName)] : []),
       ),
-      el("div", "port-actions", publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),
+      el("div", "port-actions", ...(scopeEl ? [scopeEl] : []), publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),
     );
     return el("div", "port-row-wrap", row);
   });
@@ -112,7 +111,6 @@ function mineSubSingleRow(s: Share, data: Status) {
   const tags: HTMLElement[] = [];
   if (hostOsPill) tags.push(hostOsPill);
   if (kind !== "tcp") tags.push(el("span", "proto-tag", kindBadgeText(kind)));
-  if (scopeEl) tags.push(scopeEl);
   const row = el(
     "div",
     "device-sub-row",
@@ -122,7 +120,7 @@ function mineSubSingleRow(s: Share, data: Status) {
       el("div", "host-title-line", el("p", "endpoint", address), ...tags),
       ...(subtitle ? [el("div", "service-meta", el("span", "service-name", subtitle))] : []),
     ),
-    el("div", "service-actions", publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),
+    el("div", "service-actions", ...(scopeEl ? [scopeEl] : []), publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),
   );
   return el("div", "device-sub-wrap", row);
 }
@@ -256,10 +254,9 @@ export function flatMineRow(s: Share, data: Status, localIpOs?: Map<string, Host
       el("span", "local-tag", t("badge_local")),
       ...(hostOsPill ? [hostOsPill] : []),
       ...(kind !== "tcp" ? [el("span", "proto-tag", kindBadgeText(kind))] : []),
-      ...(scopeEl ? [scopeEl] : []),
       ...(subParts.length ? [el("span", "flat-sub", ...subParts)] : []),
     ),
-    el("div", "service-actions", publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),
+    el("div", "service-actions", ...(scopeEl ? [scopeEl] : []), publish, rowActions(s, s.name, undefined, true, shareEditAction(s))),
   );
   return el("div", "flat-row-wrap", row);
 }
