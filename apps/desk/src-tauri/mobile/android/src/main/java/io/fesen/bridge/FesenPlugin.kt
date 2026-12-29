@@ -19,6 +19,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.PowerManager
 import android.os.ResultReceiver
 import android.provider.Settings
 import android.view.View
@@ -269,8 +270,30 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
                 if (resultCode == Activity.RESULT_OK) connect(invoke, true) else invoke.reject("vpn_permission")
             }
         }
-        runCatching { activity.startForegroundService(Intent(activity, FesenVpn::class.java)
-            .setAction(FesenVpn.ARM).putExtra("ready", ready)) }.onFailure { invoke.reject("vpn_permission") }
+        val started = runCatching {
+            activity.startForegroundService(Intent(activity, FesenVpn::class.java)
+                .setAction(FesenVpn.ARM).putExtra("ready", ready))
+        }
+        if (started.isFailure) {
+            invoke.reject("vpn_permission")
+            return
+        }
+        requestBatteryExemptionOnce()
+    }
+
+    private fun requestBatteryExemptionOnce() {
+        runCatching {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return@runCatching
+            val power = activity.getSystemService(PowerManager::class.java) ?: return@runCatching
+            if (power.isIgnoringBatteryOptimizations(activity.packageName)) return@runCatching
+            val prefs = activity.getSharedPreferences("core_diagnostics", Activity.MODE_PRIVATE)
+            if (prefs.getBoolean("battery_opt_prompted", false)) return@runCatching
+            prefs.edit().putBoolean("battery_opt_prompted", true).commit()
+            activity.startActivity(Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${activity.packageName}")
+            ))
+        }
     }
 
     private fun connect(invoke: Invoke, create: Boolean) {

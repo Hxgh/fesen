@@ -27,6 +27,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.ResultReceiver
 import android.widget.Toast
 import org.json.JSONArray
@@ -43,6 +44,8 @@ class FesenVpn : VpnService() {
         internal const val START = "io.fesen.bridge.START"
         internal const val ARM = "io.fesen.bridge.ARM"
         private const val STOP = "io.fesen.bridge.STOP"
+        private const val KEEP_ALIVE = "keep_alive"
+        private const val WAKE_LOCK_TAG = "Fesen:FesenVpn"
         internal var current: FesenVpn? = null
             private set
         init { System.loadLibrary("fesen_lib") }
@@ -56,6 +59,7 @@ class FesenVpn : VpnService() {
     private external fun nativeDrop(engine: Long)
 
     private val display = Handler(Looper.getMainLooper())
+    private val power by lazy { getSystemService(PowerManager::class.java) }
     // Network handles may be reused after a reboot, even on another LAN.
     private val bootScope by lazy {
         runCatching {
@@ -75,6 +79,7 @@ class FesenVpn : VpnService() {
     private var running = false
     @Volatile private var tunnel = false
     private var foreground = false
+    private var wakeLock: PowerManager.WakeLock? = null
     internal val engaged: Boolean get() = !stopping && tunnel
     internal val pending: Boolean get() = starting || running
     internal val shuttingDown: Boolean get() = stopping
@@ -140,6 +145,11 @@ class FesenVpn : VpnService() {
     }
 
     private fun execute(body: String): String {
+        val op = runCatching { JSONObject(body).optString("op") }.getOrNull()
+        if (op == "login" || op == "start") {
+            markKeepAlive()
+            display.post { if (!stopping) acquireWakeLock() }
+        }
         val currentEngine = synchronized(coreLifecycleLock) {
             synchronized(engineLock) {
                 if (!stopping && engine == 0L) {
@@ -150,7 +160,6 @@ class FesenVpn : VpnService() {
             }
         }
         val reply = if (stopping || currentEngine == 0L) """{"error":"not_connected"}""" else nativeRequest(currentEngine, body)
-        val op = runCatching { JSONObject(body).optString("op") }.getOrNull()
         updateRunning(op == "login" || op == "start")
         return reply
     }
@@ -168,6 +177,39 @@ class FesenVpn : VpnService() {
         }
     }
 
+    private fun keepAlive(enabled: Boolean) {
+        synchronized(coreLifecycleLock) {
+            getSharedPreferences("core_diagnostics", MODE_PRIVATE).edit()
+                .putBoolean(KEEP_ALIVE, enabled)
+                .commit()
+        }
+    }
+
+    private fun markKeepAlive() {
+        synchronized(coreLifecycleLock) {
+            if (stopping) return
+            getSharedPreferences("core_diagnostics", MODE_PRIVATE).edit()
+                .putBoolean(KEEP_ALIVE, true)
+                .commit()
+        }
+    }
+
+    private fun shouldKeepAlive() = getSharedPreferences("core_diagnostics", MODE_PRIVATE)
+        .getBoolean(KEEP_ALIVE, false)
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val lock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG) ?: return
+        lock.setReferenceCounted(false)
+        runCatching { lock.acquire() }.onSuccess { wakeLock = lock }
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock ?: return
+        wakeLock = null
+        runCatching { if (lock.isHeld) lock.release() }
+    }
+
     internal fun refreshAccess() { background.post { updateRunning() } }
 
     override fun onBind(intent: Intent): IBinder? = if (intent.action == IPC) ipc.binder else super.onBind(intent)
@@ -176,7 +218,9 @@ class FesenVpn : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) { halt(); return START_NOT_STICKY }
         val ready = intent?.getParcelableExtra<ResultReceiver>("ready")
-        if (intent?.action !in listOf(ARM, START) || prepare(this) != null) {
+        val resume = intent == null && shouldKeepAlive()
+        if ((!resume && intent?.action !in listOf(ARM, START)) || prepare(this) != null) {
+            keepAlive(false)
             ready?.send(Activity.RESULT_CANCELED, null); stopSelf(startId); return START_NOT_STICKY
         }
         revoked = false
@@ -187,11 +231,26 @@ class FesenVpn : VpnService() {
         }
         val wasBusy = starting || running
         starting = true
+        if (intent?.action == START) markKeepAlive()
         if (!foreground) {
             startForeground(27, notification())
             foreground = true
         }
-        if (intent?.action == ARM) {
+        acquireWakeLock()
+        if (resume) {
+            // START_STICKY restarts the service with a null Intent after an OEM
+            // process kill. Recreate the native engine and resume the saved
+            // session without requiring the Activity or Quick Settings tile.
+            FesenTile.refresh()
+            background.post {
+                execute("""{"op":"start"}""")
+                display.post {
+                    starting = false
+                    if (!stopping && !running) halt()
+                    FesenTile.refresh()
+                }
+            }
+        } else if (intent?.action == ARM) {
             ready?.send(Activity.RESULT_OK, null)
             // If the requesting Activity disappears before sending its IPC, don't strand a notification.
             display.postDelayed({ if (starting && !running && !stopping) { starting = false; standDown() } }, 30_000)
@@ -209,11 +268,13 @@ class FesenVpn : VpnService() {
                 }
             }
         } else starting = false
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun standDown() {
         foreground = false
+        keepAlive(false)
+        releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -245,6 +306,8 @@ class FesenVpn : VpnService() {
         starting = false
         running = false
         tunnel = false
+        keepAlive(false)
+        releaseWakeLock()
         FesenTile.refresh()
         val toDrop = synchronized(engineLock) {
             val e = engine
@@ -262,6 +325,7 @@ class FesenVpn : VpnService() {
 
     override fun onDestroy() {
         halt()
+        releaseWakeLock()
         networks.unregisterNetworkCallback(physicalChanges)
         cachedUnderlying = null
         if (current === this) current = null
