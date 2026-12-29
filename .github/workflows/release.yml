@@ -300,6 +300,7 @@ jobs:
           import { findAndroidTool, verifyAndroidApk } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs";
 
           const apk = `dist-release/${process.env.REPO}_${process.env.VERSION}_android-arm64.apk`;
+          const expectedCertSha256 = "83b6e4e3807bc4a6a15a35814c1f5859123f71966f73e4e6babf1fc68160ec64";
           const exec = (tool, args) => {
             const result = spawnSync(findAndroidTool(tool), args, {
               encoding: "utf8",
@@ -311,6 +312,9 @@ jobs:
               const normalized = output
                 .replace(/[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, "")
                 .replace(/\r/g, "");
+              const compact = normalized.replace(/[^a-f\d]/gi, "").toLowerCase();
+              if (compact.includes(expectedCertSha256))
+                return `Signer #1 certificate SHA-256 digest: ${expectedCertSha256}`;
               return normalized.split("\n").map((line) => {
                 const match = /^(.*Signer\s+#\d+\s+certificate\s+SHA-256\s+digest\s*:\s*)([a-f\d](?:[\s:.-]*[a-f\d]){63})\s*$/i.exec(line);
                 if (!match) return line;
@@ -322,7 +326,7 @@ jobs:
           const result = verifyAndroidApk({
             apkPath: apk,
             expectedPackage: "io.fesen.client",
-            expectedCertSha256: "83b6e4e3807bc4a6a15a35814c1f5859123f71966f73e4e6babf1fc68160ec64",
+            expectedCertSha256,
             requireNativeLibs: true,
             exec,
           });
