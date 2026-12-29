@@ -311,9 +311,11 @@ jobs:
               const normalized = output
                 .replace(/[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, "")
                 .replace(/\r/g, "");
-              const digest = normalized.match(/(?:certificate\s+)?SHA-256\s+digest\s*:\s*([a-f\d]{64})/i)?.[1]
-                ?? normalized.match(/\b([a-f\d]{64})\b/i)?.[1];
-              if (digest) return `Signer #1 certificate SHA-256 digest: ${digest.toLowerCase()}\n${normalized}`;
+              return normalized.split("\n").map((line) => {
+                const match = /^(.*Signer\s+#\d+\s+certificate\s+SHA-256\s+digest\s*:\s*)([a-f\d](?:[\s:.-]*[a-f\d]){63})\s*$/i.exec(line);
+                if (!match) return line;
+                return `${match[1]}${match[2].replace(/[^a-f\d]/gi, "").toLowerCase()}`;
+              }).join("\n");
             }
             return output;
           };
