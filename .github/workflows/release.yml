@@ -294,11 +294,35 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           mkdir -p android-meta
-          node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
-            --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
-            --expected-package io.fesen.client \
-            --expected-cert-sha256 83b6e4e3807bc4a6a15a35814c1f5859123f71966f73e4e6babf1fc68160ec64 \
-            --require-native-libs --out android-meta/android-meta.json
+          node --input-type=module <<'NODE'
+          import { spawnSync } from "node:child_process";
+          import { writeFileSync } from "node:fs";
+          import { findAndroidTool, verifyAndroidApk } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs";
+
+          const apk = `dist-release/${process.env.REPO}_${process.env.VERSION}_android-arm64.apk`;
+          const exec = (tool, args) => {
+            const result = spawnSync(findAndroidTool(tool), args, {
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+            if (result.status !== 0) throw new Error(output.trim() || `${tool} failed`);
+            return output;
+          };
+          const result = verifyAndroidApk({
+            apkPath: apk,
+            expectedPackage: "io.fesen.client",
+            expectedCertSha256: "83b6e4e3807bc4a6a15a35814c1f5859123f71966f73e4e6babf1fc68160ec64",
+            requireNativeLibs: true,
+            exec,
+          });
+          writeFileSync("android-meta/android-meta.json", `${JSON.stringify({
+            package_name: result.package_name,
+            version_code: result.version_code,
+            cert_sha256: result.cert_sha256,
+          }, null, 2)}\n`);
+          console.log(JSON.stringify(result));
+          NODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.apk.outputs.signed == 'true'
         with:
