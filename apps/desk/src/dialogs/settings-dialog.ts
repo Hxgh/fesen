@@ -363,7 +363,7 @@ export function openSettings(initialSection?: string) {
     const action = button(t(checking ? "checking_updates" : "routing_recheck"), () => {
       routingError = "";
       void checkRouting();
-    }, "button ghost");
+    }, "button");
     action.dataset.settingFocus = "routing-recheck";
     action.disabled = disabled;
     const tone = ready ? "good" : mode === "outdated" ? "warn" : mode === "failed" ? "bad" : "";
@@ -373,7 +373,7 @@ export function openSettings(initialSection?: string) {
         editor.close();
         void changeRouting("uninstall");
       }, el("p", "", t("routing_confirm_detail")));
-    }, "button ghost text-danger");
+    }, "button danger");
     uninstall.disabled = disabled;
     uninstall.dataset.settingFocus = "routing-uninstall";
     const install = button(t(changing === "install" ? "routing_installing" : mode === "outdated"

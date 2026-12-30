@@ -252,7 +252,7 @@ function renderUpdateDialog(forceRebuild = false) {
   const footer = el("div", "dialog-footer");
   const manual = u.status === "error" && u.message === "update_rollback_failed";
   const releaseUrl = manual ? u.release_url || RELEASES_PAGE_URL : ("release_url" in u && u.release_url) ? u.release_url : RELEASES_PAGE_URL;
-  footer.append(button(t("about_open_github"), () => void openUpdateReleaseUrl(releaseUrl), "button ghost leading"));
+  footer.append(button(t("about_open_github"), () => void openUpdateReleaseUrl(releaseUrl), "button leading"));
 
   if (u.status === "available") {
     footer.append(
@@ -261,12 +261,12 @@ function renderUpdateDialog(forceRebuild = false) {
     );
   } else if (u.status === "downloading") {
     footer.append(
-      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button ghost"),
+      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button"),
       button(t("update_pause_download"), () => void pauseUpdateDownload(), "button"),
     );
   } else if (u.status === "paused") {
     footer.append(
-      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button ghost"),
+      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button"),
       button(t("update_resume_download"), () => void startUpdateDownload(), "button primary"),
     );
   } else if (u.status === "ready") {
