@@ -7,16 +7,53 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::copy_bidirectional_with_sizes, net::TcpListener, time::timeout};
+use tokio::{
+    io::copy_bidirectional_with_sizes,
+    net::TcpListener,
+    time::{Instant, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 impl Core {
     pub(super) async fn forward_worker(self: Arc<Self>) {
         let mut rx = self.changes.subscribe();
+        let mut epoch = self.network_epoch.subscribe();
+        let mut hold_until: Option<Instant> = None;
         loop {
             if self.quit.is_cancelled() {
                 break;
             }
+            let (wanted, online, same_network) = {
+                let s = self.state.lock().unwrap();
+                let same_network = !epoch.has_changed().unwrap_or(true);
+                epoch.borrow_and_update();
+                let online = s
+                    .link
+                    .as_ref()
+                    .is_some_and(|l| l.direct.membership.is_fresh());
+                (s.wanted, online, same_network)
+            };
+            // Mirror route_worker: a brief control reconnect on the same network
+            // need not churn 127.0.0.1 listeners. Active streams are cancelled
+            // by link.direct.close(), and with_peer still rejects stale opens.
+            if wanted && !online && same_network && !self.forwards_lock.lock().await.is_empty() {
+                let now = Instant::now();
+                let grace = self
+                    .platform
+                    .tun_teardown_grace()
+                    .min(Duration::from_secs(3));
+                if !grace.is_zero() {
+                    let deadline = *hold_until.get_or_insert(now + grace);
+                    if now < deadline {
+                        tokio::select! {
+                            _ = self.quit.cancelled() => break,
+                            _ = rx.changed() => continue,
+                            _ = tokio::time::sleep_until(deadline) => continue,
+                        }
+                    }
+                }
+            }
+            hold_until = None;
             self.reconcile_forwards().await;
             tokio::select! {
                 _ = self.quit.cancelled() => break,
@@ -337,4 +374,153 @@ pub(super) fn suggest_free_port(preferred: Option<u16>, used: &HashSet<u16>) -> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        control::Link,
+        direct::Direct,
+        local::Identity,
+        node::Command,
+        platform::{Network, Platform, Tun},
+    };
+    use fesen_acl::Rules;
+    use fesen_proto::{Offering, Peer, Publication, ShareScope, View};
+    use std::io;
+
+    struct GracePlatform {
+        grace: Duration,
+        allow_socket: bool,
+    }
+
+    impl Platform for GracePlatform {
+        fn tun_teardown_grace(&self) -> Duration {
+            self.grace
+        }
+        fn system_routing(&self) -> bool {
+            false
+        }
+        fn network(&self) -> io::Result<Network> {
+            Ok(Network {
+                marker: "lan".into(),
+                addresses: vec![Ipv4Addr::new(192, 0, 2, 10)],
+                ..Network::default()
+            })
+        }
+        fn protect(&self, _: &socket2::Socket, _: Option<Ipv4Addr>) -> io::Result<()> {
+            if self.allow_socket {
+                Ok(())
+            } else {
+                Err(io::Error::other("offline"))
+            }
+        }
+        fn apply(&self, _: &Tun) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_packet(&self, _: &[u8]) {}
+        fn set_input(&self, _: tokio::sync::mpsc::Sender<Vec<u8>>) {}
+    }
+
+    #[tokio::test]
+    async fn brief_same_network_reconnect_keeps_local_forward_listener_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(GracePlatform {
+            grace: Duration::from_millis(250),
+            allow_socket: false,
+        });
+        let core = Core::new(dir.path().to_path_buf(), platform.clone(), true).unwrap();
+        let identity = Identity::new().unwrap();
+        let direct = Direct::new(
+            identity.clone(),
+            &GracePlatform {
+                grace: Duration::ZERO,
+                allow_socket: true,
+            },
+            CancellationToken::new(),
+            false,
+        )
+        .unwrap();
+        let link = Link::isolated(direct);
+        let service_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let target_ip = Ipv4Addr::new(198, 51, 100, 30);
+        let view = View {
+            peers: vec![Peer {
+                id: "publisher".into(),
+                certificate: identity.cert,
+                generation: 1,
+                member: "alice".into(),
+            }],
+            services: vec![Offering {
+                owner: "publisher".into(),
+                member: "alice".into(),
+                device: Some("Host".into()),
+                device_os: None,
+                service: Publication {
+                    follow_local: false,
+                    id: service_id.clone(),
+                    name: "Web".into(),
+                    http: true,
+                    kind: Some(fesen_proto::ServiceKind::Http),
+                    host_os: None,
+                    rules: Rules::parse("198.51.100.30", "8080").unwrap(),
+                    scope: ShareScope::Group,
+                },
+            }],
+            members: vec![],
+        };
+        {
+            let mut s = core.state.lock().unwrap();
+            s.local.server = "http://127.0.0.1:1/".into();
+            s.local.session = Some(crate::local::Login {
+                member: "alice".into(),
+                token: "tok".into(),
+            });
+            s.wanted = true;
+            s.link = Some(link.clone());
+        }
+        core.update_view(&link, view.clone());
+        let local_port = suggest_free_port(None, &HashSet::new()).unwrap();
+        core.execute(Command::SetLocalForward {
+            service: service_id.clone(),
+            target_ip,
+            target_port: 8080,
+            local_port,
+        })
+        .await
+        .unwrap();
+        assert!(core.status().forwards.iter().any(|f| f.local_port == local_port && f.active));
+
+        // Brief control disconnect on the same network keeps the listener bound during grace.
+        core.link_ended(&link, Some(Code::NotConnected));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_port)).is_err(),
+            "listener should stay bound during reconnect grace"
+        );
+
+        // Reconnecting before grace expires restores active state without rebinding.
+        {
+            let mut s = core.state.lock().unwrap();
+            s.link = Some(link.clone());
+        }
+        core.update_view(&link, view);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !core.status().forwards.iter().any(|f| f.local_port == local_port && f.active) {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Staying disconnected past the grace window releases the local port cleanly.
+        core.link_ended(&link, Some(Code::NotConnected));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_port)).is_err() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        core.stop();
+        core.wait_stopped().await;
+    }
 }

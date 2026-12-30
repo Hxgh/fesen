@@ -238,6 +238,10 @@ impl Session {
                 log.connect_failed(&format!("tcp count={count} err={last_tcp:?}"));
                 return Err(Code::NotConnected);
             };
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(15))
+                .with_interval(Duration::from_secs(5));
+            let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
             let tls = if url.scheme() == "wss" {
                 Some(Connector::Rustls(tls_client_config().await?))
             } else {
@@ -264,6 +268,7 @@ impl Session {
             &mut ws,
             log,
             "hello",
+            None,
             &Hello {
                 version: PROTOCOL,
                 certificate: identity.cert.clone(),
@@ -281,7 +286,7 @@ impl Session {
         let text = match event {
             Some(Ok(Message::Text(text))) => text,
             Some(Err(err)) => {
-                log.connect_failed(&format!("welcome_closed err={}", ws_error_kind(&err)));
+                log.connect_failed(&format!("welcome_closed err={}", ws_error_detail(&err)));
                 return Err(Code::NotConnected);
             }
             _ => {
@@ -369,17 +374,20 @@ impl Session {
     }
 }
 
-fn ws_error_kind(err: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+fn ws_error_detail(err: &tokio_tungstenite::tungstenite::Error) -> String {
     use tokio_tungstenite::tungstenite::Error;
     match err {
-        Error::ConnectionClosed | Error::AlreadyClosed => "closed",
-        Error::Io(_) => "io",
-        Error::Tls(_) => "tls",
-        Error::Protocol(_) => "protocol",
-        Error::Capacity(_) => "capacity",
-        Error::WriteBufferFull(_) => "write_buf_full",
-        Error::Http(_) | Error::HttpFormat(_) => "http",
-        _ => "other",
+        Error::ConnectionClosed | Error::AlreadyClosed => "closed".into(),
+        Error::Io(io_err) => match io_err.raw_os_error() {
+            Some(code) => format!("io({:?}/{code})", io_err.kind()),
+            None => format!("io({:?})", io_err.kind()),
+        },
+        Error::Tls(_) => "tls".into(),
+        Error::Protocol(_) => "protocol".into(),
+        Error::Capacity(_) => "capacity".into(),
+        Error::WriteBufferFull(_) => "write_buf_full".into(),
+        Error::Http(_) | Error::HttpFormat(_) => "http".into(),
+        _ => "other".into(),
     }
 }
 
@@ -387,6 +395,7 @@ async fn send(
     ws: &mut Wire,
     log: &Log,
     stage: &str,
+    health: Option<&ControlHealth>,
     value: &impl serde::Serialize,
 ) -> Result<u64, Code> {
     let text = serde_json::to_string(value).map_err(|_| Code::Internal)?;
@@ -394,15 +403,26 @@ async fn send(
     match timeout(Duration::from_secs(3), ws.send(Message::Text(text.into()))).await {
         Ok(Ok(())) => Ok(bytes),
         Ok(Err(err)) => {
-            log.record(
-                "WARN",
-                "ctl",
-                &format!("ws_write_error stage={stage} err={}", ws_error_kind(&err)),
-            );
+            let detail = ws_error_detail(&err);
+            let msg = match health {
+                Some(h) => format!(
+                    "ws_write_error stage={stage} err={detail} {}",
+                    h.diag(Instant::now(), SystemTime::now())
+                ),
+                None => format!("ws_write_error stage={stage} err={detail}"),
+            };
+            log.record("WARN", "ctl", &msg);
             Err(Code::NotConnected)
         }
         Err(_) => {
-            log.record("WARN", "ctl", &format!("ws_write_timeout stage={stage}"));
+            let msg = match health {
+                Some(h) => format!(
+                    "ws_write_timeout stage={stage} {}",
+                    h.diag(Instant::now(), SystemTime::now())
+                ),
+                None => format!("ws_write_timeout stage={stage}"),
+            };
+            log.record("WARN", "ctl", &msg);
             Err(Code::NotConnected)
         }
     }
@@ -762,7 +782,7 @@ impl Worker {
             core.log.record_info("ctl", || {
                 format!("candidates init discovery={discovery} host={host:?} v6={local_ipv6:?}")
             });
-            let n = send(&mut self.ws, &core.log, "candidates_init", &Request { seq: 0, call: init }).await?;
+            let n = send(&mut self.ws, &core.log, "candidates_init", Some(&health), &Request { seq: 0, call: init }).await?;
             core.traffic.add_control_tx(n);
             loop {
                 tokio::select! {
@@ -805,7 +825,7 @@ impl Worker {
                                     "ctl",
                                     &format!(
                                         "control ws read failed err={}; reconnecting {}",
-                                        ws_error_kind(&err),
+                                        ws_error_detail(&err),
                                         health.diag(Instant::now(), SystemTime::now())
                                     ),
                                 );
@@ -909,7 +929,7 @@ impl Worker {
                             last_issue = result.issue;
                         }
                         if before != mapped {
-                            let n = send(&mut self.ws, &core.log, "candidates_stun", &Request { seq: 0, call: candidates(&host, mapped, &local_ipv6) }).await?;
+                            let n = send(&mut self.ws, &core.log, "candidates_stun", Some(&health), &Request { seq: 0, call: candidates(&host, mapped, &local_ipv6) }).await?;
                             core.traffic.add_control_tx(n);
                         }
                     }
@@ -932,7 +952,7 @@ impl Worker {
                             } => (refresh_candidates, send_ping),
                         };
                         if send_ping {
-                            let n = send(&mut self.ws, &core.log, "ping", &Request { seq: 0, call: Call::Ping }).await?;
+                            let n = send(&mut self.ws, &core.log, "ping", Some(&health), &Request { seq: 0, call: Call::Ping }).await?;
                             core.traffic.add_control_tx(n);
                         }
                         if let Some((server, probe)) = &self.probe {
@@ -976,7 +996,7 @@ impl Worker {
                             if changed || next_host != host || next_v6 != local_ipv6 {
                                 host = next_host;
                                 local_ipv6 = next_v6;
-                                let n = send(&mut self.ws, &core.log, "candidates_tick", &Request { seq: 0, call: candidates(&host, mapped, &local_ipv6) }).await?;
+                                let n = send(&mut self.ws, &core.log, "candidates_tick", Some(&health), &Request { seq: 0, call: candidates(&host, mapped, &local_ipv6) }).await?;
                                 core.traffic.add_control_tx(n);
                             }
                         }
@@ -984,7 +1004,7 @@ impl Worker {
                     }
                     Some((call, ret)) = self.calls.recv() => {
                         if ret.is_closed() { continue; }
-                        let n = send(&mut self.ws, &core.log, "call", &Request { seq, call }).await?;
+                        let n = send(&mut self.ws, &core.log, "call", Some(&health), &Request { seq, call }).await?;
                         core.traffic.add_control_tx(n);
                         pending.insert(seq, (Instant::now(), ret));
                         seq = seq.wrapping_add(1).max(1);
@@ -1343,5 +1363,26 @@ mod tests {
             }
         );
         assert_eq!(health.probe, None);
+    }
+
+    #[test]
+    fn ws_error_detail_includes_io_kind_and_os_code() {
+        use tokio_tungstenite::tungstenite::Error;
+        let synthetic = Error::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"));
+        assert_eq!(ws_error_detail(&synthetic), "io(BrokenPipe)");
+        #[cfg(unix)]
+        let raw_code = libc::ECONNRESET;
+        #[cfg(windows)]
+        let raw_code = 10054;
+        let os_err = Error::Io(std::io::Error::from_raw_os_error(raw_code));
+        assert_eq!(
+            ws_error_detail(&os_err),
+            format!("io({:?}/{raw_code})", os_err_kind(raw_code))
+        );
+        assert_eq!(ws_error_detail(&Error::ConnectionClosed), "closed");
+    }
+
+    fn os_err_kind(code: i32) -> std::io::ErrorKind {
+        std::io::Error::from_raw_os_error(code).kind()
     }
 }

@@ -34,6 +34,54 @@ let lanPermission: LanPermission | undefined;
 let checkingLan = false;
 let recheckLan = false;
 
+type BatteryStatus = "unrestricted" | "restricted" | "unknown";
+let batteryStatus: BatteryStatus | undefined;
+let checkingBattery = false;
+let recheckBattery = false;
+
+export async function checkBatteryOptimization(request = false) {
+  if (desktop) return;
+  if (checkingBattery) {
+    if (!request) recheckBattery = true;
+    return;
+  }
+  checkingBattery = true;
+  let next: BatteryStatus;
+  try {
+    const raw = await invoke<string>("battery_optimization", {
+      request: request && batteryStatus !== "unknown",
+    });
+    next = raw === "unrestricted" || raw === "restricted" ? raw : "unknown";
+  } catch {
+    next = "unknown";
+    if (request) notify(t("bg_keepalive_check_failed"), true);
+  } finally {
+    checkingBattery = false;
+  }
+  if (batteryStatus !== next) {
+    batteryStatus = next;
+    refreshSettingsIfOpen();
+    if (state.status?.member) render(true);
+  }
+  if (recheckBattery) {
+    recheckBattery = false;
+    void checkBatteryOptimization();
+  }
+}
+
+export function syncBatteryNotice(host: Element | null) {
+  if (desktop || !host) return;
+  host.querySelector("[data-battery-notice]")?.remove();
+  if (batteryStatus !== "restricted") return;
+  const notice = button("", () => void checkBatteryOptimization(true), "routing-note is-action");
+  notice.dataset.batteryNotice = "1";
+  notice.append(
+    el("span", "state-dot warn", t("bg_keepalive_reason")),
+    el("span", "", t("bg_keepalive_allow"), icon("chevron")),
+  );
+  host.append(notice);
+}
+
 export async function checkLocalNetwork(request = false) {
   if (desktop || lanPermission === "unneeded") return;
   if (checkingLan) {
@@ -435,6 +483,21 @@ export function openSettings(initialSection?: string) {
           generalItems.push(createSettingsItem({
             title: t("lan_permission"),
             sub: granted ? null : el("span", "", lanReason()),
+            control,
+          }));
+        }
+        if (batteryStatus) {
+          const granted = batteryStatus === "unrestricted";
+          const control = granted
+            ? el("span", "state-dot good", t("bg_keepalive_granted"))
+            : button(
+              t(batteryStatus === "unknown" ? "routing_recheck" : "bg_keepalive_allow"),
+              () => void checkBatteryOptimization(true),
+            );
+          control.dataset.settingFocus = "battery-keepalive";
+          generalItems.push(createSettingsItem({
+            title: t("bg_keepalive"),
+            sub: granted ? null : el("span", "", t(batteryStatus === "unknown" ? "bg_keepalive_check_failed" : "bg_keepalive_reason")),
             control,
           }));
         }

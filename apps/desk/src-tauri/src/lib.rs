@@ -236,6 +236,19 @@ async fn local_network_permission(
 
 #[cfg(target_os = "android")]
 #[tauri::command]
+async fn battery_optimization(
+    window: tauri::Webview,
+    app: tauri::AppHandle,
+    request: bool,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("unauthorized".into());
+    }
+    tauri_plugin_fesen::battery_optimization(&app, request).await
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
 async fn add_quick_tile(window: tauri::Webview, app: tauri::AppHandle) -> Result<String, String> {
     if window.label() != "main" {
         return Err("unauthorized".into());
@@ -435,6 +448,7 @@ pub fn run() {
         open_url,
         add_quick_tile,
         local_network_permission,
+        battery_optimization,
         sync_android_theme,
         android_move_to_back
     ]);

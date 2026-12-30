@@ -23,7 +23,7 @@ import {
   syncSigninSubmit,
   theme,
 } from "./app/runtime";
-import { checkLocalNetwork, openSettings, refreshSettingsIfOpen, syncLanNotice } from "./dialogs/settings-dialog";
+import { checkBatteryOptimization, checkLocalNetwork, openSettings, refreshSettingsIfOpen, syncLanNotice } from "./dialogs/settings-dialog";
 import { openDiagnostics, refreshDiagI18n, syncDiagDialog } from "./dialogs/diag-dialog";
 import { addShare } from "./dialogs/share-dialog";
 import { checkSiteDialog, refreshSiteDialogI18n } from "./dialogs/site-dialog";
@@ -474,6 +474,7 @@ async function boot() {
   });
   if (!desktop) {
     void checkLocalNetwork();
+    void checkBatteryOptimization();
     void onBackButtonPress(() => {
       if (isPopoverOpen()) { closePopoverMenu(); return; }
       if (siteDialogEl.open) { siteDialogEl.close(); return; }
@@ -573,11 +574,13 @@ async function boot() {
   };
   window.addEventListener("focus", () => {
     void checkLocalNetwork();
+    void checkBatteryOptimization();
     void pollOnce();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       void checkLocalNetwork();
+      void checkBatteryOptimization();
       void pollOnce();
     } else schedulePoll();
   });

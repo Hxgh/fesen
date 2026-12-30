@@ -176,6 +176,49 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    private fun batteryStatus(): String {
+        val power = activity.getSystemService(PowerManager::class.java) ?: return "unknown"
+        return if (power.isIgnoringBatteryOptimizations(activity.packageName)) "unrestricted" else "restricted"
+    }
+
+    @Command
+    fun batteryOptimization(invoke: Invoke) {
+        main.post {
+            runCatching {
+                val status = batteryStatus()
+                if (!invoke.getArgs().optBoolean("request") || status == "unrestricted") {
+                    invoke.resolve(JSObject().put("status", status))
+                    return@post
+                }
+                val prefs = activity.getSharedPreferences("ui_preferences", Activity.MODE_PRIVATE)
+                val openedDirect = if (!prefs.getBoolean("battery_opt_manual_prompted", false)) {
+                    runCatching {
+                        activity.startActivity(Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${activity.packageName}")
+                        ))
+                    }.onSuccess {
+                        prefs.edit().putBoolean("battery_opt_manual_prompted", true).apply()
+                    }.isSuccess
+                } else {
+                    false
+                }
+                if (!openedDirect) {
+                    val openedDetails = runCatching {
+                        activity.startActivity(Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${activity.packageName}")
+                        ))
+                    }.isSuccess
+                    if (!openedDetails) {
+                        activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }
+                }
+                invoke.resolve(JSObject().put("status", batteryStatus()))
+            }.onFailure { invoke.reject("internal") }
+        }
+    }
+
     @Command
     fun localNetwork(invoke: Invoke) {
         main.post {
@@ -283,16 +326,19 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun requestBatteryExemptionOnce() {
         runCatching {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return@runCatching
             val power = activity.getSystemService(PowerManager::class.java) ?: return@runCatching
             if (power.isIgnoringBatteryOptimizations(activity.packageName)) return@runCatching
-            val prefs = activity.getSharedPreferences("core_diagnostics", Activity.MODE_PRIVATE)
+            // Keep UI prefs separate from :core's core_diagnostics to avoid cross-process overwrites.
+            val prefs = activity.getSharedPreferences("ui_preferences", Activity.MODE_PRIVATE)
             if (prefs.getBoolean("battery_opt_prompted", false)) return@runCatching
-            prefs.edit().putBoolean("battery_opt_prompted", true).commit()
-            activity.startActivity(Intent(
-                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                Uri.parse("package:${activity.packageName}")
-            ))
+            runCatching {
+                activity.startActivity(Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${activity.packageName}")
+                ))
+            }.onSuccess {
+                prefs.edit().putBoolean("battery_opt_prompted", true).apply()
+            }
         }
     }
 

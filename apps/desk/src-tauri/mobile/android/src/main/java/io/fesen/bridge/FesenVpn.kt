@@ -10,6 +10,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.DnsResolver
 import android.net.LinkProperties
@@ -17,6 +18,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -46,6 +48,7 @@ class FesenVpn : VpnService() {
         private const val STOP = "io.fesen.bridge.STOP"
         private const val KEEP_ALIVE = "keep_alive"
         private const val WAKE_LOCK_TAG = "Fesen:FesenVpn"
+        private const val WIFI_LOCK_TAG = "Fesen:FesenVpnWifi"
         internal var current: FesenVpn? = null
             private set
         init { System.loadLibrary("fesen_lib") }
@@ -60,6 +63,7 @@ class FesenVpn : VpnService() {
 
     private val display = Handler(Looper.getMainLooper())
     private val power by lazy { getSystemService(PowerManager::class.java) }
+    private val wifi by lazy { applicationContext.getSystemService(WifiManager::class.java) }
     // Network handles may be reused after a reboot, even on another LAN.
     private val bootScope by lazy {
         runCatching {
@@ -78,8 +82,10 @@ class FesenVpn : VpnService() {
     private var starting = false
     private var running = false
     @Volatile private var tunnel = false
+    private val lockGuard = Any()
     private var foreground = false
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     internal val engaged: Boolean get() = !stopping && tunnel
     internal val pending: Boolean get() = starting || running
     internal val shuttingDown: Boolean get() = stopping
@@ -148,7 +154,7 @@ class FesenVpn : VpnService() {
         val op = runCatching { JSONObject(body).optString("op") }.getOrNull()
         if (op == "login" || op == "start") {
             markKeepAlive()
-            display.post { if (!stopping) acquireWakeLock() }
+            display.post { if (!stopping) acquireLocks() }
         }
         val currentEngine = synchronized(coreLifecycleLock) {
             synchronized(engineLock) {
@@ -197,17 +203,49 @@ class FesenVpn : VpnService() {
     private fun shouldKeepAlive() = getSharedPreferences("core_diagnostics", MODE_PRIVATE)
         .getBoolean(KEEP_ALIVE, false)
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val lock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG) ?: return
-        lock.setReferenceCounted(false)
-        runCatching { lock.acquire() }.onSuccess { wakeLock = lock }
+    private fun acquireLocks() {
+        synchronized(lockGuard) {
+            if (wakeLock?.isHeld != true) {
+                val lock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
+                if (lock != null) {
+                    lock.setReferenceCounted(false)
+                    runCatching { lock.acquire() }.onSuccess { wakeLock = lock }
+                }
+            }
+            if (wifiLock?.isHeld != true) {
+                val lock = runCatching {
+                    wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WIFI_LOCK_TAG)
+                }.getOrNull()
+                if (lock != null) {
+                    lock.setReferenceCounted(false)
+                    runCatching { lock.acquire() }.onSuccess { wifiLock = lock }
+                }
+            }
+        }
     }
 
-    private fun releaseWakeLock() {
-        val lock = wakeLock ?: return
-        wakeLock = null
-        runCatching { if (lock.isHeld) lock.release() }
+    private fun releaseLocks() {
+        synchronized(lockGuard) {
+            val wake = wakeLock
+            wakeLock = null
+            if (wake != null) runCatching { if (wake.isHeld) wake.release() }
+            val wLock = wifiLock
+            wifiLock = null
+            if (wLock != null) runCatching { if (wLock.isHeld) wLock.release() }
+        }
+    }
+
+    private fun isWakeLockHeld(): Boolean = synchronized(lockGuard) { wakeLock?.isHeld == true }
+
+    private fun enterForeground() {
+        if (foreground) return
+        val note = notification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(27, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } else {
+            startForeground(27, note)
+        }
+        foreground = true
     }
 
     internal fun refreshAccess() { background.post { updateRunning() } }
@@ -232,11 +270,8 @@ class FesenVpn : VpnService() {
         val wasBusy = starting || running
         starting = true
         if (intent?.action == START) markKeepAlive()
-        if (!foreground) {
-            startForeground(27, notification())
-            foreground = true
-        }
-        acquireWakeLock()
+        enterForeground()
+        acquireLocks()
         if (resume) {
             // START_STICKY restarts the service with a null Intent after an OEM
             // process kill. Recreate the native engine and resume the saved
@@ -274,7 +309,7 @@ class FesenVpn : VpnService() {
     private fun standDown() {
         foreground = false
         keepAlive(false)
-        releaseWakeLock()
+        releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -292,6 +327,7 @@ class FesenVpn : VpnService() {
         return Notification.Builder(this, "fesen").setSmallIcon(R.drawable.fesen_tile)
             .setContentTitle("${getString(R.string.fesen_tile_label)} VPN").setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true)
             .setShowWhen(false).setCategory(Notification.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(Notification.Action.Builder(null, getString(R.string.fesen_disconnect), stop).build()).build()
     }
 
@@ -300,14 +336,17 @@ class FesenVpn : VpnService() {
         display.post { if (revoked) halt() }
     }
 
-    internal fun halt() {
-        if (stopping) return
+    private fun stopEngine(clearKeepAlive: Boolean) {
+        if (stopping) {
+            if (clearKeepAlive) keepAlive(false)
+            return
+        }
         stopping = true
         starting = false
         running = false
         tunnel = false
-        keepAlive(false)
-        releaseWakeLock()
+        if (clearKeepAlive) keepAlive(false)
+        releaseLocks()
         FesenTile.refresh()
         val toDrop = synchronized(engineLock) {
             val e = engine
@@ -320,12 +359,18 @@ class FesenVpn : VpnService() {
         }
         callbacks.values.forEach { runCatching { it.send(Message.obtain(null, 2)) } }
         callbacks.clear()
+    }
+
+    internal fun halt() {
+        stopEngine(clearKeepAlive = true)
         standDown()
     }
 
     override fun onDestroy() {
-        halt()
-        releaseWakeLock()
+        // OS-initiated teardown must preserve keep_alive so START_STICKY can
+        // recreate and resume the VPN without requiring user intervention.
+        stopEngine(clearKeepAlive = false)
+        releaseLocks()
         networks.unregisterNetworkCallback(physicalChanges)
         cachedUnderlying = null
         if (current === this) current = null
@@ -358,6 +403,7 @@ class FesenVpn : VpnService() {
                     ApplicationExitInfo.REASON_ANR -> "anr"
                     ApplicationExitInfo.REASON_LOW_MEMORY -> "low_memory"
                     ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "excessive_resource_usage"
+                    ApplicationExitInfo.REASON_FREEZER -> "freezer"
                     ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization_failure"
                     else -> continue
                 }
@@ -429,9 +475,14 @@ class FesenVpn : VpnService() {
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
             else -> "other"
         }
-        if (Build.VERSION.SDK_INT < 37 || applicationInfo.targetSdkVersion < 37) return "path=$path"
+        val unrestricted = power?.isIgnoringBatteryOptimizations(packageName) == true
+        val bg = if (unrestricted) "ok" else "restricted"
+        val wl = if (isWakeLockHeld()) "on" else "off"
+        if (Build.VERSION.SDK_INT < 37 || applicationInfo.targetSdkVersion < 37) {
+            return "path=$path bg=$bg wl=$wl"
+        }
         val granted = checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
-        "path=$path lan=${if (granted) "granted" else "denied"}"
+        "path=$path bg=$bg wl=$wl lan=${if (granted) "granted" else "denied"}"
     }.getOrDefault("")
 
     @Suppress("unused")
