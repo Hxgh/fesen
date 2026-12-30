@@ -297,3 +297,28 @@ body {
 .routing-note.is-action .state-dot { white-space: normal; }
 .routing-note.is-action > span:last-child { display: inline-flex; align-items: center; gap: 2px; }
 .routing-note.is-action svg { width: 14px; height: 14px; transform: rotate(-90deg); }
+.icon-btn.solid.notice-trigger,
+.icon-btn.solid.notice-trigger[aria-expanded="true"] { color: var(--warn); }
+@media (hover: hover) {
+  .icon-btn.solid.notice-trigger:hover:not(:disabled) { color: var(--warn); }
+}
+.notice-popover-list { display: grid; gap: 10px; }
+.notice-popover-item { display: grid; gap: 6px; }
+.notice-popover-item + .notice-popover-item {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.notice-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.notice-popover-head .state-dot { font-weight: 600; }
+.notice-popover-head .button { flex: none; }
+.notice-popover-desc {
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}

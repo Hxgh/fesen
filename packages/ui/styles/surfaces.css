@@ -376,23 +376,32 @@ dialog::backdrop {
   font-weight: 580;
 }
 
-/* Anchored dropdown popover menu (icon + text items) */
-.popover-menu {
+/* Anchored dropdown popover menu (icon + text items) & info panel */
+.popover-menu,
+.popover-panel {
   position: fixed;
   z-index: 40;
-  min-width: 172px;
-  max-width: min(240px, calc(100vw - 24px));
   overflow-y: auto;
-  padding: 4px;
   border: 1px solid var(--line-strong);
   border-radius: 9px;
   background: var(--surface);
-  display: grid;
-  gap: 1px;
   animation: fesen-enter 120ms var(--ease);
 }
-.popover-menu[data-origin="bottom"] { transform-origin: bottom right; }
-.popover-menu[data-origin="top"] { transform-origin: top right; }
+.popover-menu {
+  min-width: 172px;
+  max-width: min(240px, calc(100vw - 24px));
+  padding: 4px;
+  display: grid;
+  gap: 1px;
+}
+.popover-panel {
+  width: min(300px, calc(100vw - 24px));
+  padding: 12px;
+}
+.popover-menu[data-origin="bottom"],
+.popover-panel[data-origin="bottom"] { transform-origin: bottom right; }
+.popover-menu[data-origin="top"],
+.popover-panel[data-origin="top"] { transform-origin: top right; }
 .menu-item {
   display: flex;
   align-items: center;

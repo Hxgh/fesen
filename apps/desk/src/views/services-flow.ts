@@ -3,7 +3,7 @@ import { icon, osBadge } from "../../../../packages/ui/icons.js";
 import { groupByHost, resolveHostOs, singleIp } from "../../../../packages/ui/host-card.js";
 import { act, render, setViewMode, toggleCollapsed } from "../app/runtime";
 import { addShare, openAddShare } from "../dialogs/share-dialog";
-import { openSettings, syncBatteryNotice, syncLanNotice } from "../dialogs/settings-dialog";
+import { openSettings } from "../dialogs/settings-dialog";
 import { localSearchHaystack, matchesTokens, parseSearchTokens, remoteSearchHaystack, sortLocalShares, sortRemoteServices } from "../model/net";
 import { isCollapsed, mac, persistViewMode, probes, serviceKey, setCollapsedKeys, state } from "../model/state";
 import type { DeviceProfile, HostOs, IconName, Offering, Share, Status } from "../model/types";
@@ -198,10 +198,6 @@ export function updateServicesFlow(data: Status) {
   const hasLocalAll = data.shares.length > 0;
   const prompt = data.restore_prompt ?? null;
   restoreFlowHost.replaceChildren(...(prompt ? [restorePromptCard(prompt)] : []));
-  if (data.running || hasRemoteAll || hasLocalAll) {
-    syncLanNotice(restoreFlowHost);
-    syncBatteryNotice(restoreFlowHost);
-  }
   restoreFlowHost.hidden = !restoreFlowHost.childElementCount;
 
   if (!hasRemoteAll && !hasLocalAll) {

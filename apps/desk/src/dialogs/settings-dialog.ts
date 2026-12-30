@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { failure, i18n, t } from "../i18n";
-import { icon, osBadge } from "../../../../packages/ui/icons.js";
+import { createIconButton, osBadge } from "../../../../packages/ui/icons.js";
 import { groupByHost, normalizeScope, singleIp } from "../../../../packages/ui/host-card.js";
-import { closePopoverMenu } from "../../../../packages/ui/popover.js";
+import { closePopoverMenu, openPopoverPanel } from "../../../../packages/ui/popover.js";
 import {
   createGeneralSettingsItems,
   createSelectControl,
@@ -39,6 +39,87 @@ let batteryStatus: BatteryStatus | undefined;
 let checkingBattery = false;
 let recheckBattery = false;
 
+interface NoticeItem {
+  title: string;
+  desc: string;
+  action: string;
+  onAction: () => void;
+}
+
+function activeNotices(): NoticeItem[] {
+  if (desktop) return [];
+  const items: NoticeItem[] = [];
+  if (lanPermission && lanPermission !== "unneeded" && lanPermission !== "granted") {
+    items.push({
+      title: t("lan_permission"),
+      desc: lanReason(),
+      action: lanAction(),
+      onAction: () => void checkLocalNetwork(true),
+    });
+  }
+  if (batteryStatus === "restricted") {
+    items.push({
+      title: t("bg_keepalive"),
+      desc: t("bg_keepalive_reason"),
+      action: t("bg_keepalive_allow"),
+      onAction: () => void checkBatteryOptimization(true),
+    });
+  }
+  return items;
+}
+
+export const noticeTrigger = createIconButton({
+  icon: "alert",
+  title: "",
+  variant: "solid",
+  size: "lg",
+  className: "notice-trigger",
+  onClick: () => {
+    const items = activeNotices();
+    if (!items.length) {
+      closePopoverMenu();
+      return;
+    }
+    const list = el(
+      "div",
+      "notice-popover-list",
+      ...items.map((item) => el(
+        "div",
+        "notice-popover-item",
+        el(
+          "div",
+          "notice-popover-head",
+          el("span", "state-dot warn", item.title),
+          button(item.action, () => {
+            closePopoverMenu();
+            item.onAction();
+          }, "button sm"),
+        ),
+        el("p", "notice-popover-desc", item.desc),
+      )),
+    );
+    openPopoverPanel(noticeTrigger, list, noticeTrigger.title);
+  },
+});
+noticeTrigger.setAttribute("data-notice-btn", "1");
+noticeTrigger.setAttribute("aria-haspopup", "dialog");
+noticeTrigger.setAttribute("aria-expanded", "false");
+noticeTrigger.hidden = true;
+
+export function syncNoticeTrigger() {
+  const items = activeNotices();
+  noticeTrigger.hidden = items.length === 0;
+  if (!items.length) {
+    if (noticeTrigger.getAttribute("aria-expanded") === "true") closePopoverMenu();
+    noticeTrigger.title = "";
+    noticeTrigger.setAttribute("aria-label", "");
+    return;
+  }
+  const label = items.map((item) => item.title).join(" · ");
+  noticeTrigger.title = label;
+  noticeTrigger.setAttribute("aria-label", label);
+}
+
 export async function checkBatteryOptimization(request = false) {
   if (desktop) return;
   if (checkingBattery) {
@@ -60,26 +141,13 @@ export async function checkBatteryOptimization(request = false) {
   }
   if (batteryStatus !== next) {
     batteryStatus = next;
+    syncNoticeTrigger();
     refreshSettingsIfOpen();
-    if (state.status?.member) render(true);
   }
   if (recheckBattery) {
     recheckBattery = false;
     void checkBatteryOptimization();
   }
-}
-
-export function syncBatteryNotice(host: Element | null) {
-  if (desktop || !host) return;
-  host.querySelector("[data-battery-notice]")?.remove();
-  if (batteryStatus !== "restricted") return;
-  const notice = button("", () => void checkBatteryOptimization(true), "routing-note is-action");
-  notice.dataset.batteryNotice = "1";
-  notice.append(
-    el("span", "state-dot warn", t("bg_keepalive_reason")),
-    el("span", "", t("bg_keepalive_allow"), icon("chevron")),
-  );
-  host.append(notice);
 }
 
 export async function checkLocalNetwork(request = false) {
@@ -104,10 +172,9 @@ export async function checkLocalNetwork(request = false) {
   if (lanPermission !== next) {
     if (next !== "unneeded") invalidateProbes();
     lanPermission = next;
+    syncNoticeTrigger();
     refreshSettingsIfOpen();
-    // A permission check must never rebuild a sign-in form in progress.
     if (state.status?.member) render(true);
-    else syncLanNotice(document.querySelector(".signin"));
   }
   if (recheckLan) {
     recheckLan = false;
@@ -124,19 +191,6 @@ function lanReason() {
   if (lanPermission === "unknown") return t("lan_check_failed");
   if (lanPermission === "prompt-with-rationale") return t("lan_limited");
   return t(lanPermission === "denied" ? "lan_settings" : "lan_reason");
-}
-
-export function syncLanNotice(host: Element | null) {
-  if (desktop || !host) return;
-  host.querySelector("[data-lan-notice]")?.remove();
-  if (!lanPermission || lanPermission === "unneeded" || lanPermission === "granted") return;
-  const notice = button("", () => void checkLocalNetwork(true), "routing-note is-action");
-  notice.dataset.lanNotice = "1";
-  notice.append(
-    el("span", "state-dot warn", lanReason()),
-    el("span", "", lanAction(), icon("chevron")),
-  );
-  host.append(notice);
 }
 
 function openRenameDevice(currentName: string) {

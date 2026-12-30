@@ -141,6 +141,91 @@ export function closePopoverMenu() {
 }
 
 /**
+ * @param {HTMLButtonElement} anchor
+ * @param {HTMLElement} panel
+ * @param {HTMLElement[]} focusTargets
+ * @param {boolean} menuMode
+ */
+function mountPopover(anchor, panel, focusTargets, menuMode) {
+  document.body.append(panel);
+  const rect = anchor.getBoundingClientRect();
+  const margin = 12;
+  const gap = 6;
+  const mw = panel.offsetWidth;
+  const mh = panel.offsetHeight;
+  const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
+  const spaceAbove = rect.top - gap - margin;
+  const flipUp = mh > spaceBelow && spaceAbove > spaceBelow;
+  const maxHeight = Math.max(88, Math.floor(flipUp ? spaceAbove : spaceBelow));
+  const clampedH = Math.min(mh, maxHeight);
+  const left = Math.max(margin, Math.min(rect.right - mw, window.innerWidth - mw - margin));
+  const top = flipUp
+    ? Math.max(margin, rect.top - clampedH - gap)
+    : Math.min(rect.bottom + gap, Math.max(margin, window.innerHeight - clampedH - margin));
+  panel.style.left = `${Math.round(left)}px`;
+  panel.style.top = `${Math.round(top)}px`;
+  panel.style.maxHeight = `${maxHeight}px`;
+  panel.setAttribute("data-origin", flipUp ? "bottom" : "top");
+  anchor.setAttribute("aria-expanded", "true");
+  if (focusTargets.length && anchor.matches(":focus-visible")) {
+    focusTargets[0].focus({ preventScroll: true });
+  }
+
+  const onPointerDown = (event) => {
+    const target = event.target;
+    if (target && (panel.contains(target) || anchor.contains(target))) return;
+    closePopoverMenu();
+  };
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePopoverMenu();
+      anchor.focus();
+      return;
+    }
+    if (menuMode && event.key === "Tab") {
+      closePopoverMenu();
+      return;
+    }
+    if (menuMode && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault();
+      const cur = focusTargets.indexOf(document.activeElement);
+      const next = event.key === "ArrowDown"
+        ? (cur + 1) % focusTargets.length
+        : (cur - 1 + focusTargets.length) % focusTargets.length;
+      focusTargets[next]?.focus();
+    }
+  };
+  const onFocusIn = (event) => {
+    const target = event.target;
+    if (target instanceof Node && (panel.contains(target) || anchor.contains(target))) return;
+    closePopoverMenu();
+  };
+  const onDismiss = (event) => {
+    if (event.type === "scroll" && event.target && panel.contains(event.target)) return;
+    closePopoverMenu();
+  };
+
+  window.addEventListener("pointerdown", onPointerDown, true);
+  window.addEventListener("keydown", onKeyDown, true);
+  if (!menuMode) window.addEventListener("focusin", onFocusIn, true);
+  window.addEventListener("resize", onDismiss);
+  window.addEventListener("scroll", onDismiss, true);
+
+  active = {
+    el: panel,
+    anchor,
+    cleanup: () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (!menuMode) window.removeEventListener("focusin", onFocusIn, true);
+      window.removeEventListener("resize", onDismiss);
+      window.removeEventListener("scroll", onDismiss, true);
+    },
+  };
+}
+
+/**
  * Anchored dropdown popover menu (icon + label), shared across Client and Web Admin.
  * @param {HTMLButtonElement} anchor
  * @param {Array<{sep: true} | {icon: string, label: string, danger?: boolean, active?: boolean, onSelect: () => void}>} entries
@@ -189,73 +274,30 @@ export function openPopoverMenu(anchor, entries) {
     menu.append(item);
   }
 
-  document.body.append(menu);
-  const rect = anchor.getBoundingClientRect();
-  const margin = 12;
-  const gap = 6;
-  const mw = menu.offsetWidth;
-  const mh = menu.offsetHeight;
-  const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
-  const spaceAbove = rect.top - gap - margin;
-  const flipUp = mh > spaceBelow && spaceAbove > spaceBelow;
-  const maxHeight = Math.max(88, Math.floor(flipUp ? spaceAbove : spaceBelow));
-  const clampedH = Math.min(mh, maxHeight);
-  const left = Math.max(margin, Math.min(rect.right - mw, window.innerWidth - mw - margin));
-  const top = flipUp
-    ? Math.max(margin, rect.top - clampedH - gap)
-    : Math.min(rect.bottom + gap, Math.max(margin, window.innerHeight - clampedH - margin));
-  menu.style.left = `${Math.round(left)}px`;
-  menu.style.top = `${Math.round(top)}px`;
-  menu.style.maxHeight = `${maxHeight}px`;
-  menu.setAttribute("data-origin", flipUp ? "bottom" : "top");
-  anchor.setAttribute("aria-expanded", "true");
-  if (buttons.length && anchor.matches(":focus-visible")) {
-    buttons[0].focus({ preventScroll: true });
+  mountPopover(anchor, menu, buttons, true);
+}
+
+/**
+ * Anchored interactive popover panel sharing lifecycle and placement with popover menus.
+ * @param {HTMLButtonElement} anchor
+ * @param {Node} content
+ * @param {string} [label]
+ */
+export function openPopoverPanel(anchor, content, label = "") {
+  hideTooltip();
+  if (active?.anchor === anchor) {
+    closePopoverMenu();
+    return;
   }
+  closePopoverMenu();
 
-  const onPointerDown = (event) => {
-    const target = event.target;
-    if (target && (menu.contains(target) || anchor.contains(target))) return;
-    closePopoverMenu();
-  };
-  const onKeyDown = (event) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closePopoverMenu();
-      anchor.focus();
-      return;
-    }
-    if (event.key === "Tab") {
-      closePopoverMenu();
-      return;
-    }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const cur = buttons.indexOf(document.activeElement);
-      const next = event.key === "ArrowDown"
-        ? (cur + 1) % buttons.length
-        : (cur - 1 + buttons.length) % buttons.length;
-      buttons[next]?.focus();
-    }
-  };
-  const onDismiss = (event) => {
-    if (event.type === "scroll" && event.target && menu.contains(event.target)) return;
-    closePopoverMenu();
-  };
-
-  window.addEventListener("pointerdown", onPointerDown, true);
-  window.addEventListener("keydown", onKeyDown, true);
-  window.addEventListener("resize", onDismiss);
-  window.addEventListener("scroll", onDismiss, true);
-
-  active = {
-    el: menu,
-    anchor,
-    cleanup: () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("resize", onDismiss);
-      window.removeEventListener("scroll", onDismiss, true);
-    },
-  };
+  const panel = document.createElement("div");
+  panel.className = "popover-panel";
+  panel.setAttribute("role", "dialog");
+  if (label) panel.setAttribute("aria-label", label);
+  panel.append(content);
+  const focusTargets = /** @type {HTMLElement[]} */ (
+    Array.from(panel.querySelectorAll('button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
+  );
+  mountPopover(anchor, panel, focusTargets, false);
 }

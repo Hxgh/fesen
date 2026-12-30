@@ -23,7 +23,7 @@ import {
   syncSigninSubmit,
   theme,
 } from "./app/runtime";
-import { checkBatteryOptimization, checkLocalNetwork, openSettings, refreshSettingsIfOpen, syncLanNotice } from "./dialogs/settings-dialog";
+import { checkBatteryOptimization, checkLocalNetwork, noticeTrigger, openSettings, refreshSettingsIfOpen, syncNoticeTrigger } from "./dialogs/settings-dialog";
 import { openDiagnostics, refreshDiagI18n, syncDiagDialog } from "./dialogs/diag-dialog";
 import { addShare } from "./dialogs/share-dialog";
 import { checkSiteDialog, refreshSiteDialogI18n } from "./dialogs/site-dialog";
@@ -302,7 +302,8 @@ function renderApp(force = false) {
   });
   settingsBtn.setAttribute("data-settings-btn", "1");
   settingsBtn.setAttribute("aria-haspopup", "dialog");
-  actions.append(updateTrigger, settingsBtn);
+  actions.append(noticeTrigger, updateTrigger, settingsBtn);
+  syncNoticeTrigger();
   syncTopbarDialogButtons();
 
   if (!data) {
@@ -376,7 +377,6 @@ function renderApp(force = false) {
         ),
       ));
     }
-    syncLanNotice(content.querySelector(".signin"));
     showError();
     syncSigninSubmit();
     return;
