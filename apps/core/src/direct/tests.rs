@@ -87,7 +87,7 @@ async fn each_stun_path_retries_independently_and_publishes_the_first_success_ea
     let primary = Some("192.0.2.1:4096".parse().unwrap());
     let alternate = Some("192.0.2.2:4096".parse().unwrap());
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let discovery = direct.discover_servers(&servers, |partial| {
+    let discovery = direct.discover_servers(&servers, true, |partial| {
         assert!(tx.send(partial).is_ok());
     });
     let answer = async {
@@ -117,6 +117,48 @@ async fn each_stun_path_retries_independently_and_publishes_the_first_success_ea
     .await
     .unwrap();
     assert_eq!((result.primary, result.alternate), (primary, alternate));
+    assert_eq!(result.issue, None);
+    direct.close();
+}
+
+#[tokio::test]
+async fn primary_only_discovery_skips_alternate_socket_and_reports_no_issue() {
+    let direct = Direct::new(
+        Identity::new().unwrap(),
+        &DualPath,
+        CancellationToken::new(),
+        true,
+    )
+    .unwrap();
+    let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let servers = [SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        server.local_addr().unwrap().port(),
+    )];
+    let primary = Some("192.0.2.1:4096".parse().unwrap());
+    let mut partial_seen = false;
+    let discovery = direct.discover_servers(&servers, false, |_| {
+        partial_seen = true;
+    });
+    let answer = async {
+        let mut packet = [0; 32];
+        let (_, peer) = server.recv_from(&mut packet).await.unwrap();
+        assert_eq!(peer.port(), direct.local_port());
+        packet[0] = 1;
+        packet[3] = 12;
+        packet[20..].copy_from_slice(&[0, 1, 0, 8, 0, 1, 0x10, 0, 192, 0, 2, 1]);
+        server.send_to(&packet, peer).await.unwrap();
+        assert!(timeout(Duration::from_millis(120), server.recv_from(&mut packet))
+            .await
+            .is_err());
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(discovery, answer)
+    })
+    .await
+    .unwrap();
+    assert!(!partial_seen);
+    assert_eq!((result.primary, result.alternate), (primary, None));
     assert_eq!(result.issue, None);
     direct.close();
 }

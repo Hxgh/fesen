@@ -303,6 +303,7 @@ pub(crate) struct StunObservation {
 }
 
 impl StunObservation {
+    #[cfg(test)]
     fn empty(reason: impl Into<String>) -> Self {
         Self {
             primary: None,
@@ -514,14 +515,26 @@ impl Direct {
             .filter(|path| path.alive.load(Ordering::Acquire))
     }
 
+    #[cfg(test)]
     pub(crate) async fn discover(
         &self,
         platform: &dyn Platform,
         endpoint: &str,
         partial: impl FnOnce(StunObservation),
     ) -> StunObservation {
+        match self.resolve_stun(platform, endpoint).await {
+            Ok(servers) => self.discover_servers(&servers, true, partial).await,
+            Err(issue) => StunObservation::empty(issue),
+        }
+    }
+
+    pub(crate) async fn resolve_stun(
+        &self,
+        platform: &dyn Platform,
+        endpoint: &str,
+    ) -> Result<Vec<SocketAddrV4>, String> {
         let Some((host, port)) = stun_endpoint(endpoint) else {
-            return StunObservation::empty("invalid_endpoint");
+            return Err("invalid_endpoint".to_owned());
         };
         let hosts = match timeout(
             Duration::from_secs(2),
@@ -535,11 +548,11 @@ impl Direct {
                     .get_ref()
                     .and_then(|e| e.downcast_ref::<platform::DnsReason>())
                 {
-                    return StunObservation::empty(format!("dns_error({})", reason.0));
+                    return Err(format!("dns_error({})", reason.0));
                 }
-                return StunObservation::empty(format!("dns_error({:?})", err.kind()));
+                return Err(format!("dns_error({:?})", err.kind()));
             }
-            Err(_) => return StunObservation::empty("dns_timeout"),
+            Err(_) => return Err("dns_timeout".to_owned()),
         };
         let servers: Vec<SocketAddrV4> = hosts
             .into_iter()
@@ -549,17 +562,20 @@ impl Direct {
             .take(3)
             .collect();
         if servers.is_empty() {
-            return StunObservation::empty("dns_empty");
+            return Err("dns_empty".to_owned());
         }
-        self.discover_servers(&servers, partial).await
+        Ok(servers)
     }
 
-    async fn discover_servers(
+    pub(crate) async fn discover_servers(
         &self,
         servers: &[SocketAddrV4],
+        include_alternate: bool,
         partial: impl FnOnce(StunObservation),
     ) -> StunObservation {
-        let secondary = self.alternate.borrow().clone();
+        let secondary = include_alternate
+            .then(|| self.alternate.borrow().clone())
+            .flatten();
         // Publish a usable mapping without making it wait for a degraded
         // sibling. Each socket independently stops at its first valid reply.
         let primary = self.primary.observe(servers);

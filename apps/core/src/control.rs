@@ -12,7 +12,10 @@ use fesen_proto::{
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -544,6 +547,8 @@ fn candidates(
 
 const WAKE_WALL_JUMP: Duration = Duration::from_secs(15);
 const CONTROL_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const STUN_DNS_TTL: Duration = Duration::from_secs(300);
+const STUN_MAX_BACKOFF: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TickDecision {
@@ -732,40 +737,125 @@ impl Worker {
         let mut last_issue = None;
         let mut stun_misses = 0u8;
         let (observed, mut observations) = mpsc::channel(1);
-        let (refresh, mut refreshes) = mpsc::channel(1);
+        let (refresh, mut refreshes) = mpsc::channel::<()>(1);
+        let stun_demand = Arc::new(AtomicBool::new(false));
+        let stun_wake = Arc::new(AtomicBool::new(false));
+        let request_stun = |demand: bool, wake: bool| {
+            if demand {
+                stun_demand.store(true, Ordering::Release);
+            }
+            if wake {
+                stun_wake.store(true, Ordering::Release);
+            }
+            let _ = refresh.try_send(());
+        };
         if let Some(stun) = self.stun.take() {
             let direct = link.direct.clone();
             let platform = core.platform.clone();
+            let core_ref = core.clone();
+            let demand_flag = stun_demand.clone();
+            let wake_flag = stun_wake.clone();
             tokio::spawn(async move {
-                let mut next = Instant::now();
-                let mut earliest = next;
+                let mut next: Option<Instant> = Some(Instant::now());
+                let mut earliest = Instant::now();
+                let mut initial = true;
+                let mut failures: u32 = 0;
+                let mut cached_dns: Option<(Instant, SystemTime, Vec<SocketAddrV4>)> = None;
                 loop {
-                    tokio::select! {
+                    let triggered = tokio::select! {
                         _ = direct.cancel.cancelled() => break,
-                        _ = tokio::time::sleep_until(next) => {}
-                        Some(()) = refreshes.recv() => {}
-                    }
+                        _ = async {
+                            if let Some(deadline) = next {
+                                tokio::time::sleep_until(deadline).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => false,
+                        Some(()) = refreshes.recv() => true,
+                    };
                     // New punches may follow a NAT rebind. Coalesce concurrent
                     // requests and bound the extra work for a busy publisher.
                     tokio::select! {
                         _ = direct.cancel.cancelled() => break,
                         _ = tokio::time::sleep_until(earliest) => {}
                     }
+                    let demand = demand_flag.swap(false, Ordering::AcqRel);
+                    let wake = wake_flag.swap(false, Ordering::AcqRel);
+                    let sharing = core_ref.is_sharing();
+                    if !triggered && !initial && !demand && !wake && !sharing {
+                        next = None;
+                        continue;
+                    }
                     let started = Instant::now();
                     let wall = SystemTime::now();
                     earliest = started + Duration::from_secs(1);
-                    let result = tokio::select! {
-                        _ = direct.cancel.cancelled() => break,
-                        result = direct.discover(&*platform, &stun, |partial| {
-                            let _ = observed.try_send((started, wall, partial));
-                        }) => result,
+                    if wake {
+                        cached_dns = None;
+                        failures = 0;
+                    } else if demand {
+                        failures = 0;
+                    }
+                    // Keep secondary (e.g. cellular) quiet on background ticks;
+                    // probe it only on explicit demand or initial share restore.
+                    let include_alternate = demand || (initial && sharing);
+                    let cached_servers = cached_dns.as_ref().and_then(|(at, at_wall, list)| {
+                        (started.saturating_duration_since(*at) < STUN_DNS_TTL
+                            && wall.duration_since(*at_wall).unwrap_or_default() < STUN_DNS_TTL)
+                            .then(|| list.clone())
+                    });
+                    let servers = match cached_servers {
+                        Some(list) => Ok(list),
+                        None => tokio::select! {
+                            _ = direct.cancel.cancelled() => break,
+                            res = direct.resolve_stun(&*platform, &stun) => res,
+                        },
                     };
-                    next = started
-                        + if result.issue.is_some() {
-                            HEARTBEAT
-                        } else {
+                    let result = match servers {
+                        Ok(list) => {
+                            let needs_store = cached_dns.as_ref().is_none_or(|(at, at_wall, _)| {
+                                started.saturating_duration_since(*at) >= STUN_DNS_TTL
+                                    || wall.duration_since(*at_wall).unwrap_or_default()
+                                        >= STUN_DNS_TTL
+                            });
+                            if needs_store {
+                                cached_dns = Some((started, wall, list.clone()));
+                            }
+                            tokio::select! {
+                                _ = direct.cancel.cancelled() => break,
+                                result = direct.discover_servers(&list, include_alternate, |partial| {
+                                    let _ = observed.try_send((started, wall, partial));
+                                }) => result,
+                            }
+                        }
+                        Err(issue) => {
+                            cached_dns = None;
+                            direct::StunObservation {
+                                primary: None,
+                                alternate: None,
+                                issue: Some(issue),
+                            }
+                        }
+                    };
+                    initial = false;
+                    let primary_ok = result.primary.is_some();
+                    if primary_ok {
+                        failures = 0;
+                    } else {
+                        failures = failures.saturating_add(1);
+                        cached_dns = None;
+                    }
+                    // Keep STUN warm only while sharing. Clients refresh on
+                    // punch/publish demand so idle phones can sleep cleanly.
+                    next = if sharing || demand {
+                        let delay = if primary_ok {
                             HEARTBEAT * 2
+                        } else {
+                            (HEARTBEAT * 2 * (1u32 << failures.min(4))).min(STUN_MAX_BACKOFF)
                         };
+                        Some(started + delay)
+                    } else {
+                        None
+                    };
                     if observed.send((started, wall, result)).await.is_err() {
                         break;
                     }
@@ -773,6 +863,7 @@ impl Worker {
             });
         } else {
             drop(observed);
+            drop(refreshes);
         }
         if let Some((server, probe)) = &self.probe {
             link.direct.probe(probe, *server);
@@ -878,7 +969,7 @@ impl Worker {
                                             if let Some((server, probe)) = &self.probe {
                                                 link.direct.probe(probe, *server);
                                             }
-                                            let _ = refresh.try_send(());
+                                            request_stun(true, false);
                                             core.log.record_info("direct", || {
                                                 format!("punch peer={:.8} generation={generation:?} addrs={addresses:?}", peer)
                                             });
@@ -904,7 +995,10 @@ impl Worker {
                         let before = mappings.addresses();
                         // A completed lookup can be queued across sleep, ahead of the wake tick.
                         if started.elapsed() > WAKE_WALL_JUMP || wall.elapsed().unwrap_or_default() > WAKE_WALL_JUMP {
-                            let _ = refresh.try_send(());
+                            stun_wake.store(true, Ordering::Release);
+                            if core.is_sharing() {
+                                request_stun(true, true);
+                            }
                             continue;
                         }
                         if !mappings.observe(started, wall, &result) {
@@ -955,7 +1049,9 @@ impl Worker {
                             let n = send(&mut self.ws, &core.log, "ping", Some(&health), &Request { seq: 0, call: Call::Ping }).await?;
                             core.traffic.add_control_tx(n);
                         }
-                        if let Some((server, probe)) = &self.probe {
+                        if let Some((server, probe)) = &self.probe
+                            && (core.is_sharing() || refresh_candidates)
+                        {
                             link.direct.probe(probe, *server);
                         }
                         let secondary_changed = link.direct.refresh_alternate(&*core.platform);
@@ -969,8 +1065,11 @@ impl Worker {
                         if changed {
                             core.log.record_info("ctl", || format!("stun retained={mapped:?} secondary_changed={secondary_changed} wake={refresh_candidates}"));
                         }
-                        if secondary_changed || changed || refresh_candidates {
-                            let _ = refresh.try_send(());
+                        if refresh_candidates {
+                            stun_wake.store(true, Ordering::Release);
+                        }
+                        if core.is_sharing() && (secondary_changed || changed || refresh_candidates) {
+                            request_stun(secondary_changed || refresh_candidates, refresh_candidates);
                         }
                         candidate_ticks = candidate_ticks.wrapping_add(1);
                         if secondary_changed || changed || refresh_candidates || candidate_ticks >= 6 {
@@ -1004,6 +1103,12 @@ impl Worker {
                     }
                     Some((call, ret)) = self.calls.recv() => {
                         if ret.is_closed() { continue; }
+                        if matches!(&call, Call::Publish { .. } | Call::Punch { .. }) {
+                            if let Some((server, probe)) = &self.probe {
+                                link.direct.probe(probe, *server);
+                            }
+                            request_stun(true, false);
+                        }
                         let n = send(&mut self.ws, &core.log, "call", Some(&health), &Request { seq, call }).await?;
                         core.traffic.add_control_tx(n);
                         pending.insert(seq, (Instant::now(), ret));

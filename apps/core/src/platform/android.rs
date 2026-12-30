@@ -210,6 +210,9 @@ impl Platform for Phone {
                 .filter(default_route)
                 .eq(after.routes.iter().filter(default_route))
     }
+    fn network_poll_interval(&self) -> Duration {
+        Duration::from_secs(30)
+    }
     fn network_summary(&self) -> String {
         self.diagnostic("networkSummary")
     }

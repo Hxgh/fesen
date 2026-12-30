@@ -18,7 +18,6 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -48,7 +47,7 @@ class FesenVpn : VpnService() {
         private const val STOP = "io.fesen.bridge.STOP"
         private const val KEEP_ALIVE = "keep_alive"
         private const val WAKE_LOCK_TAG = "Fesen:FesenVpn"
-        private const val WIFI_LOCK_TAG = "Fesen:FesenVpnWifi"
+        private const val START_LOCK_TIMEOUT_MS = 20_000L
         internal var current: FesenVpn? = null
             private set
         init { System.loadLibrary("fesen_lib") }
@@ -63,7 +62,6 @@ class FesenVpn : VpnService() {
 
     private val display = Handler(Looper.getMainLooper())
     private val power by lazy { getSystemService(PowerManager::class.java) }
-    private val wifi by lazy { applicationContext.getSystemService(WifiManager::class.java) }
     // Network handles may be reused after a reboot, even on another LAN.
     private val bootScope by lazy {
         runCatching {
@@ -83,9 +81,9 @@ class FesenVpn : VpnService() {
     private var running = false
     @Volatile private var tunnel = false
     private val lockGuard = Any()
+    private val activeStarts = java.util.concurrent.atomic.AtomicInteger(0)
     private var foreground = false
     private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
     internal val engaged: Boolean get() = !stopping && tunnel
     internal val pending: Boolean get() = starting || running
     internal val shuttingDown: Boolean get() = stopping
@@ -152,21 +150,27 @@ class FesenVpn : VpnService() {
 
     private fun execute(body: String): String {
         val op = runCatching { JSONObject(body).optString("op") }.getOrNull()
-        if (op == "login" || op == "start") {
+        val isStart = op == "login" || op == "start"
+        if (isStart) {
+            activeStarts.incrementAndGet()
             markKeepAlive()
-            display.post { if (!stopping) acquireLocks() }
+            display.post { if (!stopping && activeStarts.get() > 0) acquireStartLock() }
         }
-        val currentEngine = synchronized(coreLifecycleLock) {
-            synchronized(engineLock) {
-                if (!stopping && engine == 0L) {
-                    engine = nativeStart(filesDir.resolve("core").absolutePath)
-                    if (stopping && engine != 0L) nativeHalt(engine)
+        val reply = try {
+            val currentEngine = synchronized(coreLifecycleLock) {
+                synchronized(engineLock) {
+                    if (!stopping && engine == 0L) {
+                        engine = nativeStart(filesDir.resolve("core").absolutePath)
+                        if (stopping && engine != 0L) nativeHalt(engine)
+                    }
+                    engine
                 }
-                engine
             }
+            if (stopping || currentEngine == 0L) """{"error":"not_connected"}""" else nativeRequest(currentEngine, body)
+        } finally {
+            if (isStart) activeStarts.decrementAndGet()
         }
-        val reply = if (stopping || currentEngine == 0L) """{"error":"not_connected"}""" else nativeRequest(currentEngine, body)
-        updateRunning(op == "login" || op == "start")
+        updateRunning(isStart)
         return reply
     }
 
@@ -175,6 +179,7 @@ class FesenVpn : VpnService() {
         val active = !stopping && currentEngine != 0L && nativeRunning(currentEngine)
         display.post {
             if (stopping) return@post
+            if (startFinished && activeStarts.get() == 0) releaseWakeLock()
             if (!startFinished && running == active && (!foreground || starting || active)) return@post
             if (startFinished) starting = false
             running = active
@@ -203,35 +208,23 @@ class FesenVpn : VpnService() {
     private fun shouldKeepAlive() = getSharedPreferences("core_diagnostics", MODE_PRIVATE)
         .getBoolean(KEEP_ALIVE, false)
 
-    private fun acquireLocks() {
+    private fun acquireStartLock() {
         synchronized(lockGuard) {
-            if (wakeLock?.isHeld != true) {
-                val lock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
-                if (lock != null) {
-                    lock.setReferenceCounted(false)
-                    runCatching { lock.acquire() }.onSuccess { wakeLock = lock }
-                }
-            }
-            if (wifiLock?.isHeld != true) {
-                val lock = runCatching {
-                    wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WIFI_LOCK_TAG)
-                }.getOrNull()
-                if (lock != null) {
-                    lock.setReferenceCounted(false)
-                    runCatching { lock.acquire() }.onSuccess { wifiLock = lock }
-                }
-            }
+            if (stopping) return
+            val lock = wakeLock ?: power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)?.apply {
+                setReferenceCounted(false)
+            } ?: return
+            runCatching { lock.acquire(START_LOCK_TIMEOUT_MS) }
+                .onSuccess { wakeLock = lock }
+                .onFailure { if (!lock.isHeld) wakeLock = null }
         }
     }
 
-    private fun releaseLocks() {
+    private fun releaseWakeLock() {
         synchronized(lockGuard) {
             val wake = wakeLock
             wakeLock = null
             if (wake != null) runCatching { if (wake.isHeld) wake.release() }
-            val wLock = wifiLock
-            wifiLock = null
-            if (wLock != null) runCatching { if (wLock.isHeld) wLock.release() }
         }
     }
 
@@ -271,7 +264,7 @@ class FesenVpn : VpnService() {
         starting = true
         if (intent?.action == START) markKeepAlive()
         enterForeground()
-        acquireLocks()
+        acquireStartLock()
         if (resume) {
             // START_STICKY restarts the service with a null Intent after an OEM
             // process kill. Recreate the native engine and resume the saved
@@ -302,14 +295,17 @@ class FesenVpn : VpnService() {
                     FesenTile.refresh()
                 }
             }
-        } else starting = false
+        } else {
+            starting = false
+            if (activeStarts.get() == 0) releaseWakeLock()
+        }
         return START_STICKY
     }
 
     private fun standDown() {
         foreground = false
         keepAlive(false)
-        releaseLocks()
+        releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -346,7 +342,7 @@ class FesenVpn : VpnService() {
         running = false
         tunnel = false
         if (clearKeepAlive) keepAlive(false)
-        releaseLocks()
+        releaseWakeLock()
         FesenTile.refresh()
         val toDrop = synchronized(engineLock) {
             val e = engine
@@ -370,7 +366,7 @@ class FesenVpn : VpnService() {
         // OS-initiated teardown must preserve keep_alive so START_STICKY can
         // recreate and resume the VPN without requiring user intervention.
         stopEngine(clearKeepAlive = false)
-        releaseLocks()
+        releaseWakeLock()
         networks.unregisterNetworkCallback(physicalChanges)
         cachedUnderlying = null
         if (current === this) current = null

@@ -144,6 +144,14 @@ impl Core {
         self.state.lock().unwrap().wanted
     }
 
+    pub(crate) fn is_sharing(&self) -> bool {
+        !self.state.lock().unwrap().sharing.is_empty()
+    }
+
+    fn network_known(&self) -> bool {
+        self.state.lock().unwrap().network.known()
+    }
+
     fn has_work(&self, state: &State) -> bool {
         !state.sharing.is_empty()
             || self.traffic.active_count() != 0
@@ -981,6 +989,8 @@ impl Core {
 
     async fn monitor(self: Arc<Self>) {
         let mut tick = interval(Duration::from_secs(2));
+        let poll_every = self.platform.network_poll_interval();
+        let mut last_network_poll = Instant::now();
         let mut cleanup = Instant::now();
         let mut dns_ready = self.platform.alias_dns_ready();
         let mut epoch = self.network_epoch.subscribe();
@@ -992,7 +1002,10 @@ impl Core {
                 // An immediate close after Welcome must not cause a tight dial loop.
                 // Only an actual network change invalidates the current retry delay.
                 _ = self.reconnect.notified() => {}
-                _ = epoch.changed() => { retry = None; }
+                _ = epoch.changed() => {
+                    retry = None;
+                    last_network_poll = Instant::now();
+                }
             }
             {
                 let state = self.state.lock().unwrap();
@@ -1007,9 +1020,15 @@ impl Core {
                 }
             }
             self.traffic.expire_if_idle();
-            if self.refresh_network().await {
-                epoch.borrow_and_update();
-                retry = None;
+            if !self.network_known()
+                || poll_every <= Duration::from_secs(2)
+                || last_network_poll.elapsed() >= poll_every
+            {
+                last_network_poll = Instant::now();
+                if self.refresh_network().await {
+                    epoch.borrow_and_update();
+                    retry = None;
+                }
             }
             self.restore_shares();
             if self.platform.system_routing() {

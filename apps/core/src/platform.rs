@@ -275,6 +275,9 @@ pub trait Platform: Send + Sync + 'static {
         None
     }
     fn network(&self) -> io::Result<Network>;
+    fn network_poll_interval(&self) -> Duration {
+        Duration::from_secs(2)
+    }
     fn network_summary(&self) -> String {
         String::new()
     }
