@@ -78,7 +78,21 @@ unsafe fn tray_icon_size(dpi_aware: bool) -> usize {
     if !dpi_aware {
         return 32;
     }
-    let raw = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    let class = wide("Shell_TrayWnd");
+    let raw = unsafe {
+        let tray = FindWindowW(class.as_ptr(), std::ptr::null());
+        let dpi = if tray.is_null() {
+            0
+        } else {
+            GetDpiForWindow(tray)
+        };
+        if dpi > 0 {
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+        } else {
+            GetSystemMetrics(SM_CXSMICON)
+        }
+    };
     if raw <= 0 {
         32
     } else {
