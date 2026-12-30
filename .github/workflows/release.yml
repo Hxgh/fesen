@@ -29,7 +29,7 @@ jobs:
     with:
       config_path: "release.config.json"
       tag: ${{ inputs.tag }}
-      publish_release: ${{ inputs.publish_release }}
+      publish_release: ${{ inputs.publish_release == true }}
 
   safety:
     runs-on: ubuntu-latest
@@ -96,7 +96,7 @@ jobs:
   desktop-macos:
     name: macOS Client (Apple Silicon)
     needs: [meta, safety]
-    runs-on: macos-13
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
