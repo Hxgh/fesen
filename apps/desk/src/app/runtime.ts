@@ -5,6 +5,7 @@ import { failure, t } from "../i18n";
 import { createTrigram } from "../../../../packages/ui/icons.js";
 import { closePopoverMenu } from "../../../../packages/ui/popover.js";
 import { createScale, createTheme } from "../../../../packages/ui/theme.js";
+import { watchSystemTheme } from "../kit/settings";
 import { desktop, mac, persistViewMode, state, toggleCollapsedKey } from "../model/state";
 import type { BrandState, Reply, Request, Status, ViewMode } from "../model/types";
 import { button, dialogHeader, el, notify } from "../ui/dom";
@@ -20,6 +21,9 @@ function syncPlatformTheme(mode: string) {
 
 const rawTheme = createTheme("fesen_theme");
 syncPlatformTheme(rawTheme.get());
+watchSystemTheme(() => {
+  if (rawTheme.get() === "system") syncPlatformTheme("system");
+});
 export const theme = {
   get: rawTheme.get,
   apply: rawTheme.apply,

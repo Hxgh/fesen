@@ -184,21 +184,21 @@ private let trigramPaths: [[UInt8]] = [
     private var publisherRunning: Bool { publisherProcess?.isRunning == true }
     private var allowTerminate = false
 
-    // Resolution-independent Bagua template (16x15pt; glyph 14x13pt = 3:2 bar:gap, equal 2pt gaps, 6+2+6 yin).
+    // Resolution-independent Bagua template (18x18pt; glyph 14x13pt = 3:2 bar:gap, equal 2pt gaps, 6+2+6 yin).
     // Whole integer point coordinates guarantee crisp edges and identical gaps on 1x, 2x and scaled displays.
     // Bit 2 = top yao, Bit 1 = mid yao, Bit 0 = bot yao.
     // hotBit highlights only the actively changing yao during connecting (0 = uniform alpha).
     private func trigramImage(_ mask: UInt8, alpha: CGFloat, hotBit: UInt8 = 0) -> NSImage {
-        let image = NSImage(size: NSSize(width: 16, height: 15), flipped: false) { _ in
-            let rows: [(bit: UInt8, y: CGFloat)] = [(1, 1), (2, 6), (4, 11)]
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            let rows: [(bit: UInt8, y: CGFloat)] = [(1, 2), (2, 7), (4, 12)]
             for row in rows {
                 let rowAlpha: CGFloat = hotBit == 0 ? alpha : ((hotBit & row.bit) != 0 ? 1.0 : 0.36)
                 NSColor.black.withAlphaComponent(rowAlpha).setFill()
                 if (mask & row.bit) != 0 {
-                    NSBezierPath.fill(NSRect(x: 1, y: row.y, width: 14, height: 3))
+                    NSBezierPath.fill(NSRect(x: 2, y: row.y, width: 14, height: 3))
                 } else {
-                    NSBezierPath.fill(NSRect(x: 1, y: row.y, width: 6, height: 3))
-                    NSBezierPath.fill(NSRect(x: 9, y: row.y, width: 6, height: 3))
+                    NSBezierPath.fill(NSRect(x: 2, y: row.y, width: 6, height: 3))
+                    NSBezierPath.fill(NSRect(x: 10, y: row.y, width: 6, height: 3))
                 }
             }
             return true

@@ -14,7 +14,7 @@
 .os-macos .topbar::before {
   content: "";
   position: absolute;
-  left: 94px;
+  left: 90px;
   top: 50%;
   transform: translateY(-50%);
   width: 1px;
@@ -26,7 +26,7 @@
   width: 100%;
   max-width: none;
   min-height: 52px;
-  padding-inline: 106px 24px;
+  padding-inline: 102px 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -50,7 +50,7 @@
 :root[data-header="compact"].os-macos { --dialog-top: 40px; }
 :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar::before { left: 82px; }
 :root[data-header="compact"].os-macos .topbar-inner { min-height: 40px; }
-:root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 94px 24px; }
+:root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 92px 24px; }
 :root[data-header="compact"].os-windows .topbar {
   --win-btn-w: 38px;
   --win-ctrl-gap: 10px;
@@ -138,8 +138,8 @@ html.os-macos.is-fullscreen .topbar-inner { padding-inline: var(--gutter); }
 .is-unfocused .win-btn.win-close:hover { color: var(--caption-close-ink); }
 @media (max-width: 640px) {
   :root { --gutter: 12px; }
-  .os-macos .topbar-inner { padding-inline: 106px 12px; }
-  :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 94px 12px; }
+  .os-macos .topbar-inner { padding-inline: 102px 12px; }
+  :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 92px 12px; }
   .os-windows .topbar-inner { padding-inline: 12px var(--win-ctrl-clear); }
 }
 @media (max-width: 480px) {
@@ -147,7 +147,7 @@ html.os-macos.is-fullscreen .topbar-inner { padding-inline: var(--gutter); }
     --win-btn-w: 38px;
     --win-ctrl-gap: 10px;
   }
-  .os-macos .topbar-inner { padding-inline: 104px 12px; }
+  .os-macos .topbar-inner { padding-inline: 102px 12px; }
   :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 92px 12px; }
   .os-desktop .topbar .toolbar { gap: 4px; }
   .os-desktop .topbar .icon-btn.lg { --btn-sz: var(--btn-md); --ico-sz: var(--ico-md); }

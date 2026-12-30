@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   meta:
-    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@9098aec9999d3d09d60320c29d162d179efb5914
+    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@ed0cc1d5120dc84f8a123c69e1486d5b749fb3b6
     with:
       config_path: "release.config.json"
       tag: ${{ inputs.tag }}
@@ -284,7 +284,7 @@ jobs:
         if: steps.apk.outputs.signed == 'true'
         with:
           repository: Hxgh/tauri-kit
-          ref: 9098aec9999d3d09d60320c29d162d179efb5914
+          ref: ed0cc1d5120dc84f8a123c69e1486d5b749fb3b6
           path: _tauri-kit
           persist-credentials: false
       - name: Verify APK identity, release manifest and 16 KB native alignment
@@ -294,49 +294,11 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           mkdir -p android-meta
-          node --input-type=module <<'NODE'
-          import { spawnSync } from "node:child_process";
-          import { writeFileSync } from "node:fs";
-          import { findAndroidTool, verifyAndroidApk } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs";
-
-          const apk = `dist-release/${process.env.REPO}_${process.env.VERSION}_android-arm64.apk`;
-          const expectedCertSha256 = "83b6e4e3807bc4a6a15a35814c1f5859123f71966f73e4e6babf1fc68160ec64";
-          const exec = (tool, args) => {
-            const result = spawnSync(findAndroidTool(tool), args, {
-              encoding: "utf8",
-              stdio: ["ignore", "pipe", "pipe"],
-            });
-            const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
-            if (result.status !== 0) throw new Error(output.trim() || `${tool} failed`);
-            if (tool === "apksigner" && args.includes("--print-certs")) {
-              const normalized = output
-                .replace(/[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, "")
-                .replace(/\r/g, "");
-              const compact = normalized.replace(/[^a-f\d]/gi, "").toLowerCase();
-              if (compact.includes(expectedCertSha256))
-                return `Signer #1 certificate SHA-256 digest: ${expectedCertSha256}`;
-              return normalized.split("\n").map((line) => {
-                const match = /^(.*Signer\s+#\d+\s+certificate\s+SHA-256\s+digest\s*:\s*)([a-f\d](?:[\s:.-]*[a-f\d]){63})\s*$/i.exec(line);
-                if (!match) return line;
-                return `${match[1]}${match[2].replace(/[^a-f\d]/gi, "").toLowerCase()}`;
-              }).join("\n");
-            }
-            return output;
-          };
-          const result = verifyAndroidApk({
-            apkPath: apk,
-            expectedPackage: "io.fesen.client",
-            expectedCertSha256,
-            requireNativeLibs: true,
-            exec,
-          });
-          writeFileSync("android-meta/android-meta.json", `${JSON.stringify({
-            package_name: result.package_name,
-            version_code: result.version_code,
-            cert_sha256: result.cert_sha256,
-          }, null, 2)}\n`);
-          console.log(JSON.stringify(result));
-          NODE
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
+            --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
+            --expected-package io.fesen.client \
+            --expected-cert-sha256 83b6e4e3807bc4a6a15a35814c1f5859123f71966f73e4e6babf1fc68160ec64 \
+            --require-native-libs --out android-meta/android-meta.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.apk.outputs.signed == 'true'
         with:
@@ -353,7 +315,7 @@ jobs:
     name: Sign, Attest & Publish
     needs: [meta, desktop-windows, desktop-macos, mobile-android]
     if: needs.meta.outputs.publish_release == 'true'
-    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@9098aec9999d3d09d60320c29d162d179efb5914
+    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@ed0cc1d5120dc84f8a123c69e1486d5b749fb3b6
     permissions:
       contents: write
       id-token: write

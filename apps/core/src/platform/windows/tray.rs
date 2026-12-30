@@ -90,9 +90,9 @@ unsafe fn tray_icon_size(dpi_aware: bool) -> usize {
 fn tray_geometry(sz: usize) -> (usize, usize, usize, [usize; 3], usize) {
     match sz {
         16 => (1, 14, 6, [1, 6, 11], 3),
-        20 => (3, 14, 6, [3, 8, 13], 3),
+        20 => (2, 16, 7, [2, 8, 14], 3),
         24 => (2, 20, 8, [3, 10, 17], 4),
-        32 => (4, 24, 10, [4, 13, 22], 5),
+        32 => (3, 26, 11, [4, 14, 24], 5),
         _ => {
             let gw = (sz * 3 / 4).max(8);
             let x0 = (sz - gw) / 2;
@@ -120,7 +120,7 @@ unsafe fn gen_tray_icon(visual: u8, light: bool, size: usize) -> (HICON, bool) {
         _ => (0b000, if light { 140 } else { 132 }),
     };
     let (r, g, b) = if light {
-        (17u8, 21u8, 19u8)
+        (17u8, 19u8, 21u8)
     } else {
         (248u8, 250u8, 252u8)
     };
