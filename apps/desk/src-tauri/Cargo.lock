@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "fesen"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "base64 0.23.1",
  "fesen-core",
@@ -1331,14 +1331,14 @@ dependencies = [
 
 [[package]]
 name = "fesen-acl"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "fesen-core"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "anyhow",
  "fesen-acl",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "fesen-proto"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "fesen-acl",
  "serde",
@@ -4895,7 +4895,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-fesen"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "serde_json",
  "tauri",
