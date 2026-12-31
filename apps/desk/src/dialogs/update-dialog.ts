@@ -14,10 +14,12 @@ import {
 import {
   UPDATE_RING_CIRCUMFERENCE,
   bindDialogBackdropClose,
+  createAutoInstallTracker,
   describeUpdateTrigger,
   formatBytes,
   formatShortDate,
   formatUpdateProgress,
+  formatUpdateTrustLine,
   formatVersionTransition,
   isActionableUpdateState,
   renderReleaseNotes,
@@ -28,6 +30,7 @@ import type { UpdateState } from "../model/types";
 import { button, el, notify } from "../ui/dom";
 
 const updateDialog = document.querySelector<HTMLDialogElement>("#update-dialog")!;
+const autoInstall = createAutoInstallTracker();
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -162,6 +165,7 @@ function renderUpdateDialog(forceRebuild = false) {
   const metaParts = [
     "pub_date" in u && u.pub_date ? formatShortDate(u.pub_date) : "",
     formatBytes(sizeBytes),
+    formatUpdateTrustLine({ license: "MIT", minisign: desktop ? "required" : "none", locale: getLocale() }),
   ].filter(Boolean);
   const metaEl = el("span", "update-meta", u.status === "available" || u.status === "ready" ? metaParts.join(" · ") : "");
   const head = el("div", "update-head", titleRow, metaEl);
@@ -255,18 +259,33 @@ function renderUpdateDialog(forceRebuild = false) {
   footer.append(button(t("about_open_github"), () => void openUpdateReleaseUrl(releaseUrl), "button leading"));
 
   if (u.status === "available") {
+    const primaryLabel = desktop
+      ? (getLocale() === "zh-CN" ? "立即更新并重启" : "Update & restart")
+      : (getLocale() === "zh-CN" ? "立即下载并安装" : "Download & install");
     footer.append(
       button(t("update_later"), () => updateDialog.close(), "button"),
-      button(t("update_download_now"), () => void startUpdateDownload(), "button primary"),
+      button(primaryLabel, () => {
+        autoInstall.arm();
+        void startUpdateDownload();
+      }, "button primary"),
     );
   } else if (u.status === "downloading") {
     footer.append(
-      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button"),
-      button(t("update_pause_download"), () => void pauseUpdateDownload(), "button"),
+      button(t("update_cancel_download"), () => {
+        autoInstall.disarm();
+        void cancelUpdateDownload();
+      }, "button"),
+      button(t("update_pause_download"), () => {
+        autoInstall.disarm();
+        void pauseUpdateDownload();
+      }, "button"),
     );
   } else if (u.status === "paused") {
     footer.append(
-      button(t("update_cancel_download"), () => void cancelUpdateDownload(), "button"),
+      button(t("update_cancel_download"), () => {
+        autoInstall.disarm();
+        void cancelUpdateDownload();
+      }, "button"),
       button(t("update_resume_download"), () => void startUpdateDownload(), "button primary"),
     );
   } else if (u.status === "ready") {
@@ -437,6 +456,9 @@ export function initUpdateUi(onSettingsRedraw: () => void) {
 
   onUpdateState((next, prev) => {
     syncUpdateUi();
+    if (autoInstall.shouldTriggerInstall(next)) {
+      void confirmInstallUpdate();
+    }
     if (
       next.status === "downloading"
       && prev.status === "downloading"

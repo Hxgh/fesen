@@ -1,6 +1,6 @@
 /* ==========================================================================
    Fesen Design System — Single Source of Truth Tokens
-   Standardized neutral monochrome palette (light #fafafa / dark #090909).
+   Standardized neutral monochrome palette (light #fcfcfc / dark #000000).
    All components across Client & Web /admin/ consume semantic tokens only.
    ========================================================================== */
 
@@ -61,19 +61,19 @@
   --dur-mid: 200ms;
 
   /* Semantic surface, text & status roles */
-  --bg: light-dark(#fafafa, #090909);
-  --subtle: light-dark(#f4f4f4, #0e0e0e);
-  --surface: light-dark(#ffffff, #121212);
-  --soft: light-dark(#ededed, #191919);
-  --track: light-dark(#f0f0f0, #0d0d0d);
-  --elevated: light-dark(#ffffff, #202020);
+  --bg: light-dark(#fcfcfc, #000000);
+  --subtle: light-dark(#f4f4f4, #0a0a0a);
+  --surface: light-dark(#ffffff, #0d0d0d);
+  --soft: light-dark(#eeeeee, #161616);
+  --track: light-dark(#f0f0f0, #080808);
+  --elevated: light-dark(#ffffff, #161616);
   --thumb-off: light-dark(#ffffff, #f5f5f5);
   --thumb-on: var(--bg);
-  --line: light-dark(#e5e5e5, #222222);
-  --line-strong: light-dark(#d4d4d4, #333333);
+  --line: light-dark(#e5e5e5, rgb(255 255 255 / 8%));
+  --line-strong: light-dark(#d4d4d4, rgb(255 255 255 / 11%));
   --ink: light-dark(#0a0a0a, #f5f5f5);
-  --muted: light-dark(#6b6b6b, #8f8f8f);
-  --faint: light-dark(#808080, #666666);
+  --muted: light-dark(#6b6b6b, #a3a3a3);
+  --faint: light-dark(#737373, #737373);
 
   --action: var(--ink);
   --action-hover: light-dark(#262626, #dcdcdc);

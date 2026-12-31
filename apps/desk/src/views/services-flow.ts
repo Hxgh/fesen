@@ -259,12 +259,9 @@ export function updateServicesFlow(data: Status) {
     }
   }
 
-  const allCollapsedActive = state.viewMode === "grouped" && !searching && itemKeys.length > 0
-    && itemKeys.every((k) => isCollapsed(k));
-  const activeDensity: "normal" | "collapsed" | "compact" =
-    state.viewMode === "flat" ? "compact" : allCollapsedActive ? "collapsed" : "normal";
+  const activeDensity: "normal" | "compact" = state.viewMode === "flat" ? "compact" : "normal";
 
-  function viewIconBtn(ico: IconName, label: string, mode: "normal" | "compact" | "collapsed", onClick: () => void) {
+  function viewIconBtn(ico: IconName, label: string, mode: "normal" | "compact", onClick: () => void) {
     const b = el("button", "", icon(ico));
     b.type = "button";
     b.title = label;
@@ -285,19 +282,8 @@ export function updateServicesFlow(data: Status) {
 
   const flatBtn = viewIconBtn("list", t("view_flat"), "compact", () => setViewMode("flat"));
 
-  const collapsedBtn = viewIconBtn("collapse", t("view_collapsed"), "collapsed", () => {
-    if (state.searchQuery) {
-      state.searchQuery = "";
-      searchInput.value = "";
-    }
-    persistViewMode("grouped");
-    setCollapsedKeys(itemKeys, true);
-    render(true);
-  });
-  collapsedBtn.disabled = itemKeys.length === 0;
-
   viewSegHost.setAttribute("aria-label", t("view_mode"));
-  viewSegHost.replaceChildren(normalBtn, flatBtn, collapsedBtn);
+  viewSegHost.replaceChildren(normalBtn, flatBtn);
 
   if (!hasRemote && !hasLocal) {
     mainFlowSection.hidden = true;

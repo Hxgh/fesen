@@ -20,7 +20,7 @@
       "binaries/Wintun-LICENSE.txt": "Wintun-LICENSE.txt"
     },
     "windows": {
-      "nsis": { "installMode": "perMachine" }
+      "nsis": { "installMode": "perMachine", "languages": ["SimpChinese", "English"], "displayLanguageSelector": false }
     }
   }
 }

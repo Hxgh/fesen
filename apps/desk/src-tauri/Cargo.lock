@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "fesen"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.23.1",
  "fesen-core",
@@ -1331,14 +1331,14 @@ dependencies = [
 
 [[package]]
 name = "fesen-acl"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "fesen-core"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "fesen-acl",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "fesen-proto"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "fesen-acl",
  "serde",

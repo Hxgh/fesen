@@ -141,7 +141,7 @@ export function createGeneralSettingsItems(opts, redraw) {
       value: langMode,
       focusKey: "language",
       options: [
-        ["auto", t("lang_auto")],
+        ["system", t("lang_auto")],
         ["zh-CN", t("lang_zh")],
         ["en", t("lang_en")],
       ],

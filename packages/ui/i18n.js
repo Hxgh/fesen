@@ -105,22 +105,23 @@ export function createI18n(storageKey = "fesen_locale", extra = {}) {
   function readMode() {
     try {
       const saved = localStorage.getItem(storageKey);
-      if (saved === "zh-CN" || saved === "en" || saved === "auto") return saved;
+      if (saved === "zh-CN" || saved === "en") return saved;
+      if (saved === "system" || saved === "auto") return "system";
     } catch {}
-    return "auto";
+    return "system";
   }
 
   let mode = readMode();
-  let locale = mode === "auto" ? detectSystem() : mode;
+  let locale = mode === "system" ? detectSystem() : mode;
   document.documentElement.lang = locale;
 
   const getMode = () => mode;
   const getLocale = () => locale;
   const isZh = () => locale === "zh-CN";
   const setLocale = (next) => {
-    mode = next === "en" || next === "zh-CN" ? next : "auto";
+    mode = next === "en" || next === "zh-CN" ? next : "system";
     try { localStorage.setItem(storageKey, mode); } catch {}
-    locale = mode === "auto" ? detectSystem() : mode;
+    locale = mode === "system" ? detectSystem() : mode;
     document.documentElement.lang = locale;
   };
   const onChange = (fn) => {
@@ -128,7 +129,7 @@ export function createI18n(storageKey = "fesen_locale", extra = {}) {
     return () => listeners.delete(fn);
   };
   window.addEventListener("languagechange", () => {
-    if (mode !== "auto") return;
+    if (mode !== "system") return;
     const next = detectSystem();
     if (next === locale) return;
     locale = next;
