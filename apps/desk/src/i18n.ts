@@ -12,6 +12,7 @@ const CLIENT_COPY = {
   publisher_target_unavailable: ["共享进程连不上目标，请检查地址与「本地网络」权限。", "Publisher cannot reach target. Check address and Local Network permission."],
   http_invalid: ["HTTP 响应无效", "Invalid HTTP"],
   protocol_mismatch: ["协议不匹配", "Protocol mismatch"],
+  scope_unsupported: ["受限共享已暂停，请将服务器升级至 0.1.31 或更高版本。", "Restricted shares are paused. Update the server to 0.1.31 or later."],
   limit: ["已达到容量上限", "Capacity reached"],
   network_changed: ["网络已变更，共享已暂停", "Network changed; sharing paused"],
   vpn_permission: ["需要允许 VPN 接入", "Allow VPN access"],

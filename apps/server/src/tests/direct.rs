@@ -195,6 +195,8 @@ async fn windows_cold_start_retries_without_restarting_the_publisher() {
 }
 
 async fn verify_client_recovery(os: DeviceOs) {
+    use fesen_proto::ShareScope;
+
     let dir = tempfile::tempdir().unwrap();
     let db = store::db(&dir.path().join("db")).unwrap();
     store::create(
@@ -286,13 +288,14 @@ async fn verify_client_recovery(os: DeviceOs) {
             .map(|d| d.session.generation)
     };
     let original_mac = generation(&mac_id).unwrap();
-    let verify = async |client: &Arc<Core>, previous: Option<u64>| {
+    let verify = async |client: &Arc<Core>, previous: Option<u64>, scope: ShareScope| {
         eventually(|| {
             let status = client.status();
             generation(&client_id).is_some_and(|n| Some(n) != previous)
                 && status.online
                 && status.services.len() == 1
                 && status.services[0].service.id == id
+                && status.services[0].service.scope == scope
                 && !client_net.tun.lock().unwrap().routes.is_empty()
         })
         .await;
@@ -334,13 +337,23 @@ async fn verify_client_recovery(os: DeviceOs) {
         *client_net.blocked_tcp_target.lock().unwrap() = None;
         eventually(|| visible() && client.status().active.contains(&shared)).await;
         assert_eq!(client.status().error, None);
-        verify(&client, Some(previous)).await;
+        verify(&client, Some(previous), ShareScope::Group).await;
     } else {
-        verify(&client, None).await;
+        verify(&client, None, ShareScope::Group).await;
+        // Narrow on the existing QUIC path, then reconnect as the same member.
+        let original_client = generation(&client_id).unwrap();
+        mac.execute(Command::SetScope {
+            ids: vec![id.clone()],
+            scope: ShareScope::SelfOnly,
+        })
+        .await
+        .unwrap();
+        verify(&client, None, ShareScope::SelfOnly).await;
+        assert_eq!(generation(&client_id), Some(original_client));
         for marker in ["cellular", "home"] {
             let previous = generation(&client_id).unwrap();
             client_net.network.lock().unwrap().marker = marker.into();
-            verify(&client, Some(previous)).await;
+            verify(&client, Some(previous), ShareScope::SelfOnly).await;
         }
     }
     for core in [client, mac] {

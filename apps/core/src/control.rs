@@ -139,6 +139,26 @@ impl Link {
     }
 
     pub async fn call(&self, call: Call) -> Result<(), Code> {
+        // Pre-0.1.31 servers also speak protocol 1, but discard scope on both
+        // publications and backups. Only scoped directories bind our own
+        // device to the account authenticated in Welcome.
+        let restricted = match &call {
+            Call::Publish { service } => !service.scope.is_group(),
+            Call::SaveProfile { profile } => profile.shares.iter().any(|s| !s.scope.is_group()),
+            _ => false,
+        };
+        if restricted {
+            let membership = &self.direct.membership;
+            if !membership.is_fresh() {
+                return Err(Code::NotConnected);
+            }
+            if !membership
+                .peer(&self.id)
+                .is_some_and(|me| !me.member.is_empty() && me.member == self.member)
+            {
+                return Err(Code::ScopeUnsupported);
+            }
+        }
         let (tx, rx) = oneshot::channel();
         self.control
             .try_send((call, tx))

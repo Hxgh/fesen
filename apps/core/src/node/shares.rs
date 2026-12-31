@@ -1,8 +1,8 @@
 use super::{
-    Core,
+    Core, State,
     types::{HostUpdate, Sharing},
 };
-use crate::{control::Link, platform::Network, probe};
+use crate::{control::Link, local::Local, platform::Network, probe};
 use fesen_acl::Rules;
 use fesen_proto::{
     Call, Code, DeviceProfile, HostOs, MemberPref, Publication, ServiceKind, ShareScope, View,
@@ -265,14 +265,10 @@ impl Core {
         if unique.is_empty() || unique.len() > 32 {
             return Err(Code::Invalid);
         }
-        let (member, scope, link, active_to_drop, to_publish) = {
+        let (link, updates) = {
             let mut state = self.state.lock().unwrap();
-            let member = state
-                .local
-                .active_member()
-                .ok_or(Code::Unauthorized)?
-                .to_owned();
-            let scope = scope.checked_for_owner(&member)?;
+            let member = state.local.active_member().ok_or(Code::Unauthorized)?;
+            let scope = scope.checked_for_owner(member)?;
             let mut next = state.local.clone();
             let shares = next.shares_mut()?;
             if unique.iter().any(|id| !shares.iter().any(|s| &s.id == id)) {
@@ -283,31 +279,48 @@ impl Core {
                     share.scope = scope.clone();
                 }
             }
-            next.save(&self.dir)?;
-            state.local = next;
-
-            let mut active_to_drop = Vec::new();
-            let mut to_publish = Vec::new();
-            for id in &unique {
-                if let Some(sharing) = state.sharing.get_mut(id) {
-                    sharing.publication.scope = scope.clone();
-                    active_to_drop.push(id.clone());
-                    to_publish.push((id.clone(), sharing.publication.clone()));
-                }
-            }
-            (member, scope, state.link.clone(), active_to_drop, to_publish)
+            (state.link.clone(), self.save_share_changes(&mut state, next)?)
         };
-        for id in &active_to_drop {
-            self.traffic.drop_unauthorized_flows(id, &member, &scope);
+        let result = self.republish_scopes(link, updates).await;
+        self.push_profile_bg();
+        self.changed();
+        result
+    }
+
+    // Target changes have already been unpublished. For scope-only edits,
+    // keep the share token and revoke only flows that lost access.
+    fn save_share_changes(&self, state: &mut State, next: Local) -> Result<Vec<Publication>, Code> {
+        let member = next.active_member().ok_or(Code::Unauthorized)?;
+        next.save(&self.dir)?;
+        let mut updates = Vec::new();
+        for saved in next.shares() {
+            if let Some(active) = state.sharing.get_mut(&saved.id)
+                && active.publication.scope != saved.scope
+            {
+                active.publication.scope.clone_from(&saved.scope);
+                self.traffic
+                    .drop_unauthorized_flows(&saved.id, member, &saved.scope);
+                updates.push(active.publication.clone());
+            }
         }
+        state.local = next;
+        Ok(updates)
+    }
+
+    async fn republish_scopes(
+        &self,
+        link: Option<Arc<Link>>,
+        to_publish: Vec<Publication>,
+    ) -> Result<(), Code> {
         let mut first_error = None;
         if let Some(link) = link
             && !to_publish.is_empty()
         {
             let results = futures_util::future::join_all(to_publish.into_iter().map(
-                |(id, service)| {
+                |service| {
                     let link = link.clone();
                     async move {
+                        let id = service.id.clone();
                         let res = link.call(Call::Publish { service }).await;
                         (id, res)
                     }
@@ -347,8 +360,6 @@ impl Core {
                 .await;
             }
         }
-        self.push_profile_bg();
-        self.changed();
         first_error.map_or(Ok(()), Err)
     }
 
@@ -439,7 +450,11 @@ impl Core {
                             || share.name == ip_text
                             || old_name_cmp.as_ref().is_some_and(|old| &share.name == old);
                         let next_name = if rename { &label } else { &share.name };
-                        let next_os = if matches!(svc.kind, ServiceKind::Ssh | ServiceKind::Rdp) {
+                        // Saving a complete host propagates its OS to every port,
+                        // including HTTP/TCP siblings of the SSH or RDP service.
+                        let next_os = if replace
+                            || matches!(svc.kind, ServiceKind::Ssh | ServiceKind::Rdp)
+                        {
                             host_os
                         } else {
                             None
@@ -449,7 +464,6 @@ impl Core {
                             || next_name != &share.name
                             || share.effective_kind() != svc.kind
                             || share.host_os != next_os
-                            || share.scope != svc.scope
                         {
                             stop_ids.push(share.id.clone());
                         }
@@ -465,7 +479,7 @@ impl Core {
         stop_all.extend(stop_before_update_ids.iter().cloned());
         self.unpublish_many(&stop_all).await?;
 
-        let (publish_ids, republish_ids) = {
+        let (publish_ids, republish_ids, link, updates) = {
             let mut state = self.state.lock().unwrap();
             if migrating_ip
                 && state
@@ -563,12 +577,11 @@ impl Core {
             for id in changed_targets {
                 next.record_share_active(&id, None);
             }
-            next.save(&self.dir)?;
-            state.local = next;
-            drop(state);
-            self.bump_status();
-            (publish_ids, republish_ids)
+            let updates = self.save_share_changes(&mut state, next)?;
+            (publish_ids, republish_ids, state.link.clone(), updates)
         };
+        self.bump_status();
+        self.republish_scopes(link, updates).await?;
 
         let mut to_share = republish_ids;
         if publish {
@@ -626,7 +639,7 @@ impl Core {
         prefs: Vec<MemberPref>,
         mut profiles: Vec<DeviceProfile>,
     ) {
-        let (labels_changed, to_push, initial_profile) = {
+        let (labels_changed, to_push) = {
             let mut state = self.state.lock().unwrap();
             if !Self::is_link(&state, link) {
                 return;
@@ -637,25 +650,6 @@ impl Core {
                 }
             }
             state.cloud_profiles = profiles;
-            let initial_profile = if !state.profile_synced {
-                state.profile_synced = true;
-                if state.local.cloud_backup()
-                    && (!state.local.shares().is_empty() || !state.local.forwards().is_empty())
-                {
-                    Some(DeviceProfile {
-                        machine_id: self.device_info.machine_id.clone(),
-                        name: self.device_name(&state.local),
-                        os: self.device_info.os,
-                        shares: state.local.shares().to_vec(),
-                        forwards: state.local.forwards().to_vec(),
-                        updated_at: 0,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
             let dirty: HashSet<String> = state.local.dirty_prefs().iter().cloned().collect();
             let before = state.local.labels().to_vec();
             let mut merged: Vec<_> = prefs.into_iter().filter(|p| !dirty.contains(&p.service)).collect();
@@ -698,14 +692,14 @@ impl Core {
                     }
                 }
             }
-            (!same, to_push, initial_profile)
+            (!same, to_push)
         };
         if labels_changed {
             self.changed();
         } else {
             self.bump_status();
         }
-        if !to_push.is_empty() || initial_profile.is_some() {
+        if !to_push.is_empty() {
             let core = self.clone();
             let link = link.clone();
             tokio::spawn(async move {
@@ -721,21 +715,23 @@ impl Core {
                         Ok(())
                     });
                 }
-                if let Some(profile) = initial_profile {
-                    let _ = link.call(Call::SaveProfile { profile }).await;
-                }
             });
         }
     }
 
     pub(crate) fn update_view(self: &Arc<Self>, link: &Arc<Link>, view: View) {
-        let changed = {
+        let (changed, initial_profile) = {
             let mut state = self.state.lock().unwrap();
             if !Self::is_link(&state, link) {
                 return;
             }
             let first_view = !link.direct.membership.is_fresh();
             let replaced = link.direct.renew(view.peers);
+            // Sync precedes the first View. Wait for the directory before
+            // deciding whether the server can preserve restricted scopes.
+            let initial_profile = !state.profile_synced
+                && (!state.local.shares().is_empty() || !state.local.forwards().is_empty());
+            state.profile_synced = true;
             // A peer may replace its socket without ever leaving the service
             // directory. Results from the old session no longer describe it.
             if !replaced.is_empty() && state.view.iter().any(|s| replaced.contains(&s.owner)) {
@@ -770,10 +766,13 @@ impl Core {
             if members_changed {
                 state.members = view.members;
             }
-            changed
+            (changed, initial_profile)
         };
         if changed {
             self.changed();
+        }
+        if initial_profile {
+            self.push_profile_bg();
         }
         self.restore_shares();
     }
@@ -802,7 +801,9 @@ impl Core {
             tokio::spawn(async move {
                 let _lock = core.operations.lock().await;
                 if !core.quit.is_cancelled() {
-                    let _ = core.publish_shares(ids, Some(&link)).await;
+                    if let Err(Code::ScopeUnsupported) = core.publish_shares(ids, Some(&link)).await {
+                        core.report(Code::ScopeUnsupported);
+                    }
                     core.changed();
                 }
             });

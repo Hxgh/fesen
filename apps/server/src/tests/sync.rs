@@ -1040,6 +1040,7 @@ async fn share_scope_isolates_devices_and_updates_live() {
     let server = http.local_addr().unwrap();
     let base = origin(&format!("http://{server}")).unwrap();
     let app = App::new(db, base.clone(), 0, None).unwrap();
+    let revisions = app.subscribe_views();
     let web = tokio::spawn(axum::serve(http, router(app)).into_future());
 
     let alice_mac = Core::new(
@@ -1102,21 +1103,29 @@ async fn share_scope_isolates_devices_and_updates_live() {
     .await;
 
     // Publish a SelfOnly service from AliceMac: AlicePhone sees it, BobPC does not.
-    let saved = alice_mac
-        .execute(Command::Save {
-            follow_local: false,
-            id: None,
-            name: "PrivateAdmin".into(),
-            ips: "192.0.2.50".into(),
-            ports: "8080".into(),
-            http: true,
-            kind: Some(fesen_proto::ServiceKind::Http),
-            host_os: None,
-            scope: fesen_proto::ShareScope::SelfOnly,
-            republish: false,
-        })
-        .await
-        .unwrap();
+    let private_host = || Command::SaveHost {
+        ip: Ipv4Addr::new(192, 0, 2, 50),
+        follow_local: false,
+        old_ip: None,
+        name: "PrivateAdmin".into(),
+        host_os: Some(fesen_proto::HostOs::Linux),
+        services: vec![
+            fesen_core::HostServiceInput {
+                port: 8080,
+                kind: fesen_proto::ServiceKind::Http,
+                scope: fesen_proto::ShareScope::SelfOnly,
+            },
+            fesen_core::HostServiceInput {
+                port: 22,
+                kind: fesen_proto::ServiceKind::Ssh,
+                scope: fesen_proto::ShareScope::SelfOnly,
+            },
+        ],
+        publish: false,
+        replace: true,
+        old_host_name: None,
+    };
+    let saved = alice_mac.execute(private_host()).await.unwrap();
     let share_id = saved.shares[0].id.clone();
     alice_mac
         .execute(Command::Share {
@@ -1167,15 +1176,13 @@ async fn share_scope_isolates_devices_and_updates_live() {
     })
     .await;
 
-    // Live-narrow back to SelfOnly: BobPC loses visibility immediately while AlicePhone keeps it.
-    alice_mac
-        .execute(Command::SetScope {
-            ids: vec![share_id.clone()],
-            scope: fesen_proto::ShareScope::SelfOnly,
-        })
-        .await
-        .unwrap();
+    // Editing only the host's scope must update in place, without an intermediate
+    // unpublish that tears down the owner's streams as well as Bob's.
+    let before = *revisions.borrow();
+    let updated = alice_mac.execute(private_host()).await.unwrap();
+    assert_eq!(updated.active, std::slice::from_ref(&share_id));
     eventually(|| bob_pc.status().services.is_empty()).await;
+    assert_eq!(*revisions.borrow(), before + 1);
     eventually(|| {
         alice_phone
             .status()

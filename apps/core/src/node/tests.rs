@@ -1383,6 +1383,92 @@ async fn grant_enforces_share_scope_and_fails_closed_for_empty_peer_member() {
 }
 
 #[tokio::test]
+async fn legacy_directory_cannot_publish_or_back_up_restricted_shares() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(LocalPlatform);
+    let core = Core::new(dir.path().to_path_buf(), platform.clone(), false).unwrap();
+    let identity = Identity::new().unwrap();
+    let direct =
+        direct::Direct::new(identity.clone(), &*platform, core.quit.child_token(), false).unwrap();
+    let link = Link::isolated(direct);
+    let mut me = Peer {
+        id: link.id.clone(),
+        certificate: identity.cert,
+        generation: 1,
+        member: String::new(),
+    };
+    link.direct.renew(vec![me.clone()]);
+    let id = "0123456789abcdef0123456789abcdef".to_owned();
+    let service = Publication {
+        id: id.clone(),
+        name: "Site".into(),
+        rules: Rules::parse("192.0.2.10", "80").unwrap(),
+        follow_local: false,
+        http: true,
+        kind: None,
+        host_os: None,
+        scope: ShareScope::Group,
+    };
+    let cancel = link.direct.cancel.child_token();
+    {
+        let mut state = core.state.lock().unwrap();
+        state.link = Some(link.clone());
+        state.local.session = Some(Login {
+            member: link.member.clone(),
+            token: "t".repeat(64),
+        });
+        state.local.shares_mut().unwrap().push(service.clone());
+        state.sharing.insert(
+            id.clone(),
+            Sharing {
+                publication: service,
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    assert_eq!(
+        core.execute(Command::SetScope {
+            ids: vec![id.clone()],
+            scope: ShareScope::SelfOnly,
+        })
+        .await
+        .err(),
+        Some(Code::ScopeUnsupported)
+    );
+    assert!(cancel.is_cancelled());
+    assert!(core.status().active.is_empty());
+    let shares = Local::load(dir.path()).unwrap().shares().to_vec();
+    assert_eq!(shares[0].scope, ShareScope::SelfOnly);
+    let enable = || Command::Share {
+        id: id.clone(),
+        enabled: true,
+    };
+    assert_eq!(
+        core.execute(enable()).await.err(),
+        Some(Code::ScopeUnsupported)
+    );
+    let profile = fesen_proto::DeviceProfile {
+        machine_id: "mac".into(),
+        name: "Mac".into(),
+        os: fesen_proto::DeviceOs::Macos,
+        shares,
+        forwards: vec![],
+        updated_at: 0,
+    };
+    assert_eq!(
+        link.call(fesen_proto::Call::SaveProfile { profile }).await,
+        Err(Code::ScopeUnsupported)
+    );
+    // With an authenticated account in the directory, publishing reaches the
+    // transport (the isolated link has no control worker).
+    me.member.clone_from(&link.member);
+    link.direct.renew(vec![me]);
+    assert_eq!(core.execute(enable()).await.err(), Some(Code::NotConnected));
+    core.stop();
+    core.wait_stopped().await;
+}
+
+#[tokio::test]
 async fn preferences_save_set_scope_and_view_members_behave_consistently() {
     use crate::traffic::{FlowKind, FlowSpec};
     use tokio_util::sync::CancellationToken;
