@@ -56,20 +56,34 @@
   --win-ctrl-gap: 10px;
 }
 :root[data-header="compact"].os-windows .topbar-inner { min-height: 40px; }
+:root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar::before { height: 14px; }
+:root[data-header="compact"].os-desktop .topbar .toolbar-sep { height: 14px; }
+:root[data-header="compact"].os-desktop .win-controls::before { height: 14px; }
+:root[data-header="compact"].os-desktop .identity { gap: 6px; }
 :root[data-header="compact"].os-desktop .topbar .brand-badge { width: 20px; height: 20px; }
 :root[data-header="compact"].os-desktop .topbar .brand-mark { width: 18px; height: 18px; }
-:root[data-header="compact"].os-desktop .topbar .brand-word { font-size: var(--fs-md); }
-:root[data-header="compact"].os-desktop .topbar .toolbar { gap: 4px; }
-:root[data-header="compact"].os-desktop .topbar .icon-btn.lg { --btn-sz: 28px; --ico-sz: 15px; --btn-r: 6px; }
-:root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):not(.is-active):not([aria-expanded="true"]) {
+:root[data-header="compact"].os-desktop .topbar .brand-word { font-size: 13px; font-weight: 600; }
+:root[data-header="compact"].os-desktop .topbar .toolbar { gap: 3px; }
+:root[data-header="compact"].os-desktop .topbar .icon-btn.lg {
+  --btn-sz: 28px;
+  --ico-sz: 14px;
+  --btn-r: 6px;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform 100ms var(--ease);
+}
+:root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):not(.is-active):not([aria-expanded="true"]):not([aria-pressed="true"]) {
   border-color: transparent;
   background: transparent;
   color: var(--muted);
 }
-:root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):not(.is-active):not([aria-expanded="true"]):hover:not(:disabled) {
+:root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):is(:hover:not(:disabled), [aria-expanded="true"], [aria-pressed="true"], .is-active) {
   background: var(--soft);
   border-color: transparent;
   color: var(--ink);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-header="compact"].os-desktop .topbar .icon-btn.lg:active:not(:disabled):not([aria-haspopup]) {
+    transform: scale(0.97);
+  }
 }
 :root[data-header="compact"].os-desktop .update-trigger .upd-dot { top: 3px; right: 3px; width: 5.5px; height: 5.5px; }
 html.os-macos.is-fullscreen .topbar::before { display: none; }
