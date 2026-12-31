@@ -928,6 +928,23 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
     let after = core.poll_status(true, version).unwrap().unwrap();
     assert_ne!(after.network_generation, initial_generation);
 
+    // Unrelated virtual tunnel routes and DNS updates refresh the snapshot without
+    // pausing active shares or tearing down the direct link.
+    {
+        let mut net = platform.0.lock().unwrap();
+        net.protected_routes = vec!["198.51.100.2/32".parse().unwrap()];
+        net.dns = vec![Ipv4Addr::new(203, 0, 113, 53)];
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!core.refresh_network().await);
+    assert_eq!(core.network().protected_routes.len(), 1);
+    assert_eq!(core.network().dns, vec![Ipv4Addr::new(203, 0, 113, 53)]);
+    assert_eq!(core.status().active.len(), 1);
+    let after_soft = core.status().network_generation;
+    assert_ne!(after_soft, after.network_generation);
+    assert_eq!(core.status().error, None);
+    assert!(!link.direct.cancel.is_cancelled());
+
     // A genuine gateway marker change still clears active shares and reports NetworkChanged.
     {
         let mut net = platform.0.lock().unwrap();
@@ -937,7 +954,7 @@ async fn metric_jitter_preserves_sharing_while_topology_change_triggers_network_
     assert!(core.refresh_network().await);
     assert!(core.status().active.is_empty());
     let current_generation = core.status().network_generation;
-    assert_ne!(current_generation, after.network_generation);
+    assert_ne!(current_generation, after_soft);
     core.paths_changed(&link);
     assert_eq!(core.status().network_generation, current_generation);
     assert_eq!(core.status().error, Some(Code::NetworkChanged));

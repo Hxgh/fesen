@@ -66,39 +66,55 @@ impl Core {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn grant(
         &self,
         link: &Arc<Link>,
         peer: &Allowed,
         request: &Open,
     ) -> Result<CancellationToken, Code> {
+        self.grant_reason(link, peer, request).map_err(|(_, e)| e)
+    }
+
+    fn grant_reason(
+        &self,
+        link: &Arc<Link>,
+        peer: &Allowed,
+        request: &Open,
+    ) -> Result<CancellationToken, (&'static str, Code)> {
         let state = self.state.lock().unwrap();
-        if !Self::is_link(&state, link)
-            || !state.network.known()
-            || !link.direct.membership.is_fresh()
-        {
-            return Err(Code::Unauthorized);
+        if !Self::is_link(&state, link) {
+            return Err(("link", Code::Unauthorized));
+        }
+        if !state.network.known() {
+            return Err(("network", Code::Unauthorized));
+        }
+        if !link.direct.membership.is_fresh() {
+            return Err(("directory", Code::Unauthorized));
         }
         let share = state
             .sharing
             .get(&request.service)
-            .ok_or(Code::Unauthorized)?;
+            .ok_or(("missing", Code::Unauthorized))?;
         let scope_ok = if share.publication.scope.is_group() {
             true
         } else {
             !peer.member.is_empty() && share.publication.scope.allows(&link.member, &peer.member)
         };
         if !scope_ok {
-            return Err(Code::Unauthorized);
+            return Err(("scope", Code::Unauthorized));
         }
-        if (share.publication.follow_local
-            && state.network.unique_local_ipv4() != Some(*request.target.ip()))
-            || !share
+        if share.publication.follow_local
+            && state.network.unique_local_ipv4() != Some(*request.target.ip())
+        {
+            return Err(("local_ip", Code::Unauthorized));
+        }
+        if !share
             .publication
             .rules
             .allows(*request.target.ip(), request.target.port())
         {
-            return Err(Code::Unauthorized);
+            return Err(("rules", Code::Unauthorized));
         }
         Ok(share.cancel.clone())
     }
@@ -122,10 +138,10 @@ impl Core {
                 let request = timeout(Duration::from_secs(4), direct::frame_in::<Open>(&mut rx)).await.ok()?.ok()?;
                 // Validate local ownership against the current underlay, not a stale lease.
                 if self.refresh_network().await { return None; }
-                let share = match self.grant(link, peer, &request) {
+                let share = match self.grant_reason(link, peer, &request) {
                     Ok(v) => v,
-                    Err(e) => {
-                        self.log.record("WARN", "share", &format!("denied target={} err={e:?}", request.target));
+                    Err((reason, e)) => {
+                        self.log.record("WARN", "share", &format!("denied target={} reason={reason} err={e:?}", request.target));
                         direct::frame_out(&mut tx, &Some(e)).await.ok()?;
                         return Some(());
                     }
@@ -154,8 +170,8 @@ impl Core {
                 });
                 // Re-check after registering so a concurrent SetScope either sees this flow
                 // in drop_unauthorized_flows() or rejects it here before dialing target.
-                if let Err(e) = self.grant(link, peer, &request) {
-                    self.log.record("WARN", "share", &format!("denied target={} err={e:?}", request.target));
+                if let Err((reason, e)) = self.grant_reason(link, peer, &request) {
+                    self.log.record("WARN", "share", &format!("denied target={} reason={reason} err={e:?}", request.target));
                     direct::frame_out(&mut tx, &Some(e)).await.ok()?;
                     return Some(());
                 }
@@ -201,7 +217,11 @@ impl Core {
     ) -> Result<(), Code> {
         let dest = self.routes.read().unwrap().destination(address);
         match dest {
-            Destination::Reject => Err(Code::Unauthorized),
+            Destination::Reject => {
+                self.log
+                    .record_info("tun", || format!("rejected target={address}"));
+                Err(Code::Unauthorized)
+            }
             Destination::Local => {
                 let Some(link) = self.state.lock().unwrap().link.clone() else {
                     return Ok(());

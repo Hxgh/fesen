@@ -675,14 +675,15 @@ impl Core {
             return false;
         };
         *sampled = Instant::now();
-        let (link, wanted, was_sharing, previous, known) = {
+        let (link, wanted, was_sharing, previous, known, reasons) = {
             let mut state = self.state.lock().unwrap();
             if state.network == network {
                 return false;
             }
-            // DNS and secondary path updates can require new split routes without
-            // invalidating a healthy primary socket. Publishers stay conservative.
+            // DNS and unrelated virtual tunnel updates can require new split routes
+            // without invalidating a healthy socket or physical-interface shares.
             let topology_changed = !state.network.same_underlay(&network);
+            let physical_changed = !state.network.same_physical_underlay(&network);
             // A metric change can move one target to a different interface
             // without changing the default route or the set of route prefixes.
             let moved = state.sharing.values().any(|s| {
@@ -692,20 +693,50 @@ impl Core {
                     || state.local.share_moved(&s.publication, &state.network, &network)
             });
             if self.platform.same_transport(&state.network, &network)
-                && (!topology_changed || state.sharing.is_empty())
+                && (!physical_changed || state.sharing.is_empty())
                 && !moved
             {
                 if state.local.auto_share && state.local.active_share_count() > state.sharing.len() {
                     state.restore_pending = true;
                     self.reconnect.notify_one();
                 }
-                state.network = network;
                 if topology_changed {
+                    let prev_protected = state.network.protected_routes.len();
+                    let next_protected = network.protected_routes.len();
+                    let prev_dns = state.network.dns.len();
+                    let next_dns = network.dns.len();
+                    state.network = network;
                     state.network_generation += 1;
                     drop(state);
+                    self.log.record_info("net", || {
+                        format!(
+                            "soft update protected={prev_protected}->{next_protected} dns={prev_dns}->{next_dns}"
+                        )
+                    });
                     self.changed();
+                } else {
+                    state.network = network;
                 }
                 return false;
+            }
+            let mut reasons = Vec::new();
+            if !state.network.same_gateways(&network) {
+                reasons.push("gw");
+            }
+            if state.network.addresses != network.addresses {
+                reasons.push("addrs");
+            }
+            if !state.network.same_routes(&network) {
+                reasons.push("routes");
+            }
+            if state.network.bind_index(None) != network.bind_index(None) {
+                reasons.push("bind");
+            }
+            if moved {
+                reasons.push("moved");
+            }
+            if reasons.is_empty() {
+                reasons.push("transport");
             }
             state.network_generation += 1;
             self.network_epoch.send_replace(());
@@ -721,22 +752,45 @@ impl Core {
             state.profile_synced = false;
             state.admin_token = None;
             state.forward_states.clear();
-            (state.link.take(), state.wanted, was_sharing, previous, state.network.known())
+            (
+                state.link.take(),
+                state.wanted,
+                was_sharing,
+                previous,
+                state.network.known(),
+                reasons,
+            )
         };
         if let Some(link) = link {
             link.direct.close();
         }
         crate::admin_client::clear_pool();
         if wanted || was_sharing {
+            let reason = reasons.join(",");
+            let summary = self.platform.network_summary();
+            let detail = if summary.is_empty() {
+                format!("reason={reason}")
+            } else {
+                format!("reason={reason} {summary}")
+            };
             self.log.transition("net", format!(
-                "changed available={}->{} sharing={was_sharing} {}",
-                previous.known(), known, self.platform.network_summary()
+                "changed available={}->{} sharing={was_sharing} {detail}",
+                previous.known(), known
             ));
         }
         self.log.record_info("net", || {
             let current = self.network();
-            format!("addrs={:?}->{:?} gw={}->{}", previous.addresses, current.addresses,
-                previous.marker, current.marker)
+            format!(
+                "addrs={:?}->{:?} gw={}->{} protected={}->{} dns={}->{}",
+                previous.addresses,
+                current.addresses,
+                previous.marker,
+                current.marker,
+                previous.protected_routes.len(),
+                current.protected_routes.len(),
+                previous.dns.len(),
+                current.dns.len(),
+            )
         });
         if was_sharing {
             self.report(Code::NetworkChanged);

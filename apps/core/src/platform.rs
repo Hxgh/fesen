@@ -90,14 +90,7 @@ impl Network {
         false
     }
 
-    pub fn same_underlay(&self, other: &Self) -> bool {
-        if !self.same_gateways(other)
-            || self.addresses != other.addresses
-            || self.dns != other.dns
-            || self.protected_routes != other.protected_routes
-        {
-            return false;
-        }
+    pub(crate) fn same_routes(&self, other: &Self) -> bool {
         let mut a: Vec<_> = self
             .routes
             .iter()
@@ -113,6 +106,18 @@ impl Network {
         b.sort_unstable();
         b.dedup();
         a == b
+    }
+
+    pub(crate) fn same_physical_underlay(&self, other: &Self) -> bool {
+        self.same_gateways(other)
+            && self.addresses == other.addresses
+            && self.same_routes(other)
+    }
+
+    pub fn same_underlay(&self, other: &Self) -> bool {
+        self.same_physical_underlay(other)
+            && self.dns == other.dns
+            && self.protected_routes == other.protected_routes
     }
 }
 
@@ -167,6 +172,43 @@ mod tests {
             "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000002\"]"
         ));
     }
+
+    #[test]
+    fn same_physical_underlay_ignores_protected_routes_and_dns_only() {
+        let base = Network {
+            marker: "[\"en0:192.0.2.1\"]/[\"en0:192.0.2.1:020000000001\"]".into(),
+            addresses: vec![Ipv4Addr::new(192, 0, 2, 6)],
+            routes: vec![Underlay {
+                cidr: "0.0.0.0/0".parse().unwrap(),
+                index: 6,
+                metric: 0,
+            }],
+            protected_routes: vec![],
+            dns: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            ..Network::default()
+        };
+        let other_utun = Network {
+            protected_routes: vec!["198.51.100.2/32".parse().unwrap()],
+            dns: vec![Ipv4Addr::new(203, 0, 113, 53)],
+            ..base.clone()
+        };
+        let moved_ip = Network {
+            addresses: vec![Ipv4Addr::new(192, 0, 2, 7)],
+            ..base.clone()
+        };
+        let changed_route = Network {
+            routes: vec![Underlay {
+                cidr: "0.0.0.0/0".parse().unwrap(),
+                index: 7,
+                metric: 0,
+            }],
+            ..base.clone()
+        };
+        assert!(base.same_physical_underlay(&other_utun));
+        assert!(!base.same_underlay(&other_utun));
+        assert!(!base.same_physical_underlay(&moved_ip));
+        assert!(!base.same_physical_underlay(&changed_route));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +262,7 @@ pub(crate) fn unix_hostname() -> String {
 
 pub trait Platform: Send + Sync + 'static {
     fn same_transport(&self, before: &Network, after: &Network) -> bool {
-        before.same_underlay(after) && before.bind_index(None) == after.bind_index(None)
+        before.same_physical_underlay(after) && before.bind_index(None) == after.bind_index(None)
     }
     fn keep_empty_tun(&self) -> bool {
         false

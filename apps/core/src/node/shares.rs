@@ -133,7 +133,7 @@ impl Core {
                 let allowed = state.local.restorable_share_ids(&state.network);
                 published.iter().all(|s| allowed.contains(&s.id))
             });
-            if !permitted || !state.network.same_underlay(&net)
+            if !permitted || !state.network.same_physical_underlay(&net)
                 || (state.network != net && published.iter().any(|s| {
                     net.share_lan(&s.rules.ips) != state.network.share_lan(&s.rules.ips)
                 }))

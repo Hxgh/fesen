@@ -37,7 +37,7 @@ impl Lan {
 }
 
 impl Network {
-    pub(super) fn same_gateways(&self, other: &Self) -> bool {
+    pub(crate) fn same_gateways(&self, other: &Self) -> bool {
         if self.lans.is_empty() && other.lans.is_empty() {
             return Self::same_marker(&self.marker, &other.marker);
         }

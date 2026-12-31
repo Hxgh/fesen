@@ -112,7 +112,9 @@ pub fn spawn(core: Arc<Core>) -> io::Result<()> {
                     let _slot = slot;
                     if is_dns {
                         let _ = timeout(Duration::from_secs(8), dns_tcp(&core, stream)).await;
-                    } else if let Err(e) = core.forward_from(stream, remote, src_port).await {
+                    } else if let Err(e) = core.forward_from(stream, remote, src_port).await
+                        && e != Code::Unauthorized
+                    {
                         core.report(e);
                     }
                 });
