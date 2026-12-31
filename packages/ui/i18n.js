@@ -22,7 +22,7 @@ export const SHARED_COPY = {
   new_password: ["新密码", "New password"],
   server: ["服务器", "Server"],
   settings: ["设置", "Settings"],
-  settings_tab_general: ["通用", "General"],
+  settings_tab_general: ["常规", "General"],
   settings_tab_connection: ["连接", "Connection"],
   settings_tab_account: ["账号", "Account"],
   settings_tab_about: ["关于与更新", "About & Updates"],
