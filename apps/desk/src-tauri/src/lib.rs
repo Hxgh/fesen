@@ -575,7 +575,7 @@ pub fn run() {
                     if !signed_in || !auto_connect {
                         let _ = attached.send(reply);
                         #[cfg(target_os = "macos")]
-                        if !auto_connect && macos::menu_bar_setting(None).unwrap_or(true) {
+                        if macos::menu_bar_setting(None).unwrap_or(true) {
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(1),
                                 call(&handle, json!({"op": "detach"}), false),
@@ -621,6 +621,11 @@ pub fn run() {
                         .get_webview_window("main")
                         .is_some_and(|w| w.is_visible().unwrap_or(false))
                     {
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !macos::menu_bar_setting(None).unwrap_or(true) {
+                        show_window();
                         return;
                     }
                     let _ = tokio::time::timeout(

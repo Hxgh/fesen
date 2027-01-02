@@ -651,7 +651,9 @@ export function openSettings(initialSection?: string) {
             ? t("auto_start_save_failed")
             : autostartSupported === false
               ? t("autostart_uninstalled")
-              : t("auto_start_sub"),
+              : mac && currentBehavior === "quit"
+                ? t("auto_start_sub_window")
+                : t(mac ? "auto_start_sub_mac" : "auto_start_sub"),
           badSub: autoStartError,
           control: createSwitchControl({
             checked: prefAutoStart === true,
