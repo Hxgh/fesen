@@ -1,6 +1,8 @@
 mod admin_client;
 mod control;
 mod direct;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) mod eco_bridge;
 pub mod ipc;
 mod local;
 mod node;

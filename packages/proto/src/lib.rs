@@ -11,6 +11,8 @@ pub const PROTOCOL: u8 = 1;
 pub const LEASE: Duration = Duration::from_secs(60);
 pub const HEARTBEAT: Duration = Duration::from_secs(8);
 pub const PRESENCE_TIMEOUT: Duration = Duration::from_secs(48);
+pub const MOBILE_HEARTBEAT_SECS: u16 = 45;
+pub const MAX_HEARTBEAT_SECS: u16 = 60;
 pub const ALPN: &[u8] = b"fesen/1";
 pub const CERT_NAME: &str = "peer.fesen";
 pub const PROBE_PREFIX: &[u8] = b"fesen-probe/1:";
@@ -393,6 +395,8 @@ pub struct Hello {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<DeviceOs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_secs: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -452,6 +456,10 @@ pub enum Event {
         is_admin: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admin_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heartbeat_secs: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_secs: Option<u16>,
     },
     Result {
         seq: u64,

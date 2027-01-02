@@ -30,7 +30,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, watch},
-    time::{Instant, interval},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use types::{ForwardHandle, ForwardKey, State};
@@ -50,6 +50,7 @@ pub struct Core {
     network_probe: tokio::sync::Mutex<Instant>,
     network_epoch: watch::Sender<()>,
     reconnect: Notify,
+    pub(super) monitor_wake: Notify,
     pub(crate) routes: RwLock<Routes>,
     changes: watch::Sender<u64>,
     status_seq: AtomicU64,
@@ -111,6 +112,7 @@ impl Core {
             network_probe: tokio::sync::Mutex::new(Instant::now() - Duration::from_secs(1)),
             network_epoch: watch::channel(()).0,
             reconnect: Notify::new(),
+            monitor_wake: Notify::new(),
             routes: RwLock::new(Routes::default()),
             changes: watch::channel(0).0,
             status_seq: AtomicU64::new(generation),
@@ -386,6 +388,11 @@ impl Core {
     fn changed(&self) {
         self.bump_status();
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn notify_access_changed(&self) {
+        self.changed();
     }
 
     fn edit(&self, change: impl FnOnce(&mut Local) -> Result<(), Code>) -> Result<(), Code> {
@@ -1042,42 +1049,50 @@ impl Core {
     }
 
     async fn monitor(self: Arc<Self>) {
-        let mut tick = interval(Duration::from_secs(2));
+        #[cfg(target_os = "android")]
+        const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+        #[cfg(not(target_os = "android"))]
+        const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+        const LOG_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
+
         let poll_every = self.platform.network_poll_interval();
         let mut last_network_poll = Instant::now();
         let mut cleanup = Instant::now();
         let mut dns_ready = self.platform.alias_dns_ready();
         let mut epoch = self.network_epoch.subscribe();
-        let mut retry = None;
+        let mut changes = self.changes.subscribe();
+        let mut retry: Option<Instant> = None;
         loop {
-            tokio::select! {
-                _ = self.quit.cancelled() => return,
-                _ = tick.tick() => {}
-                // An immediate close after Welcome must not cause a tight dial loop.
-                // Only an actual network change invalidates the current retry delay.
-                _ = self.reconnect.notified() => {}
-                _ = epoch.changed() => {
-                    retry = None;
-                    last_network_poll = Instant::now();
-                }
-            }
-            {
+            let now = Instant::now();
+            let (should_stop, ui_deadline, wants, restore_pending, active_link, network_known) = {
                 let state = self.state.lock().unwrap();
-                if state
-                    .ui_until
-                    .is_none_or(|deadline| Instant::now() >= deadline)
-                    && !self.has_work(&state)
-                {
-                    drop(state);
-                    self.stop();
-                    return;
-                }
+                let has_work = self.has_work(&state);
+                let stop = state.ui_until.is_none_or(|deadline| now >= deadline) && !has_work;
+                let ui_dl = if has_work { None } else { state.ui_until };
+                let wants = state.wanted
+                    && state.link.is_none()
+                    && state.local.session.is_some()
+                    && (!self.platform.keep_empty_tun() || state.network.known());
+                (
+                    stop,
+                    ui_dl,
+                    wants,
+                    state.restore_pending,
+                    state.link.clone(),
+                    state.network.known(),
+                )
+            };
+            if should_stop {
+                self.stop();
+                return;
             }
             self.traffic.expire_if_idle();
-            if !self.network_known()
-                || poll_every <= Duration::from_secs(2)
-                || last_network_poll.elapsed() >= poll_every
-            {
+            let poll_delay = if network_known {
+                poll_every
+            } else {
+                Duration::from_secs(2)
+            };
+            if !network_known || last_network_poll.elapsed() >= poll_delay {
                 last_network_poll = Instant::now();
                 if self.refresh_network().await {
                     epoch.borrow_and_update();
@@ -1095,7 +1110,8 @@ impl Core {
                     if ready {
                         self.log.record_info("dns", || "retrying alias DNS".into());
                     } else {
-                        self.log.record("WARN", "dns", "resolver unavailable; suspending alias DNS");
+                        self.log
+                            .record("WARN", "dns", "resolver unavailable; suspending alias DNS");
                     }
                     dns_ready = ready;
                     self.changed();
@@ -1103,17 +1119,16 @@ impl Core {
                     self.changed();
                 }
             }
-            if cleanup.elapsed() >= Duration::from_secs(30) {
+            if cleanup.elapsed() >= LOG_PRUNE_INTERVAL {
                 let log = self.log.clone();
                 let _ = tokio::task::spawn_blocking(move || log.prune()).await;
                 cleanup = Instant::now();
             }
-            let wants = {
-                let s = self.state.lock().unwrap();
-                s.wanted && s.link.is_none() && s.local.session.is_some()
-                    && (!self.platform.keep_empty_tun() || s.network.known())
-            };
-            if wants && retry.is_none_or(|i: Instant| i <= Instant::now())
+            let quic_wake = active_link
+                .as_ref()
+                .and_then(|link| link.direct.prune_idle(QUIC_IDLE_TIMEOUT));
+            if wants
+                && retry.is_none_or(|i: Instant| i <= Instant::now())
                 && let Ok(op) = self.operations.clone().try_lock_owned()
             {
                 retry = Some(Instant::now() + Duration::from_secs(5));
@@ -1130,7 +1145,47 @@ impl Core {
                     if let Err(e) = this.resume().await {
                         this.report(e);
                     }
+                    this.monitor_wake.notify_one();
                 });
+            }
+
+            let now = Instant::now();
+            let mut next_wake = cleanup + LOG_PRUNE_INTERVAL;
+            let next_net = last_network_poll
+                + if self.network_known() {
+                    poll_every
+                } else {
+                    Duration::from_secs(2)
+                };
+            next_wake = next_wake.min(next_net);
+            if let Some(dl) = ui_deadline {
+                next_wake = next_wake.min(dl);
+            }
+            if wants {
+                next_wake = next_wake.min(retry.unwrap_or(now + Duration::from_secs(5)));
+            }
+            if restore_pending || self.traffic.is_enabled() {
+                next_wake = next_wake.min(now + Duration::from_secs(2));
+            }
+            if self.platform.system_routing() && !dns_ready {
+                next_wake = next_wake.min(now + Duration::from_secs(5));
+            }
+            if let Some(dl) = quic_wake {
+                next_wake = next_wake.min(dl.into());
+            }
+
+            tokio::select! {
+                _ = self.quit.cancelled() => return,
+                _ = tokio::time::sleep_until(next_wake) => {}
+                // An immediate close after Welcome must not cause a tight dial loop.
+                // Only an actual network change invalidates the current retry delay.
+                _ = self.reconnect.notified() => {}
+                _ = self.monitor_wake.notified() => {}
+                _ = changes.changed() => {}
+                _ = epoch.changed() => {
+                    retry = None;
+                    last_network_poll = Instant::now();
+                }
             }
         }
     }

@@ -276,6 +276,23 @@ fn upstream_answer(query: &[u8], q: &Question, tcp: bool, answer: Vec<u8>) -> Op
     Some(answer)
 }
 
+/// Answers `.fesen` queries directly from `core.routes.aliases` and refuses any
+/// non-`.fesen` name. Used by the Eco-VPN delegated local DNS responder.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn answer_fesen_dns(core: &Core, query: &[u8]) -> Option<Vec<u8>> {
+    let q = question(query)?;
+    if q.name == "fesen" || q.name.ends_with(".fesen") {
+        let ip = core.routes.read().unwrap().aliases.get(&q.name).copied();
+        return Some(response(
+            query,
+            &q,
+            if ip.is_some() { 0 } else { 3 },
+            ip.filter(|_| matches!(q.kind, 1 | 255)),
+        ));
+    }
+    Some(response(query, &q, 5, None))
+}
+
 async fn dns(core: &Core, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
     let q = question(query)?;
     if q.name == "fesen" || q.name.ends_with(".fesen") {

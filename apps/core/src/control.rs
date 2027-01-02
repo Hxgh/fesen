@@ -7,7 +7,8 @@ use crate::{
 use futures_util::{SinkExt, StreamExt};
 use fesen_proto::{
     Call, Code, Credential, Event, HEARTBEAT, Hello, LEASE, MAX_CANDIDATES, MAX_DEVICES, MAX_FRAME,
-    MAX_IPV6_CANDIDATES, PROBE_PREFIX, PROTOCOL, Request, candidate, candidate6, stun_endpoint,
+    MAX_HEARTBEAT_SECS, MAX_IPV6_CANDIDATES, PROBE_PREFIX, PROTOCOL, Request, candidate,
+    candidate6, stun_endpoint,
 };
 use std::{
     collections::HashMap,
@@ -82,6 +83,8 @@ struct Worker {
     probe: Option<(SocketAddrV4, Vec<u8>)>,
     stun: Option<String>,
     calls: mpsc::Receiver<(Call, Reply)>,
+    heartbeat: Duration,
+    lease: Duration,
 }
 
 struct PunchBurst {
@@ -261,9 +264,14 @@ impl Session {
                 log.connect_failed(&format!("tcp count={count} err={last_tcp:?}"));
                 return Err(Code::NotConnected);
             };
+            #[cfg(target_os = "android")]
             let keepalive = socket2::TcpKeepalive::new()
-                .with_time(Duration::from_secs(15))
-                .with_interval(Duration::from_secs(5));
+                .with_time(Duration::from_secs(60))
+                .with_interval(Duration::from_secs(15));
+            #[cfg(not(target_os = "android"))]
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(30))
+                .with_interval(Duration::from_secs(10));
             let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
             let tls = if url.scheme() == "wss" {
                 Some(Connector::Rustls(tls_client_config().await?))
@@ -287,6 +295,10 @@ impl Session {
             Code::NotConnected
         })??;
         let info = platform.device_info();
+        #[cfg(target_os = "android")]
+        let requested_heartbeat = Some(fesen_proto::MOBILE_HEARTBEAT_SECS);
+        #[cfg(not(target_os = "android"))]
+        let requested_heartbeat = None;
         send(
             &mut ws,
             log,
@@ -299,6 +311,7 @@ impl Session {
                 machine_id: fesen_proto::valid_machine_id(&info.machine_id)
                     .then_some(info.machine_id),
                 os: Some(info.os),
+                heartbeat_secs: requested_heartbeat,
             },
         )
         .await?;
@@ -317,33 +330,61 @@ impl Session {
                 return Err(Code::NotConnected);
             }
         };
-        let (id, member, token, probe, udp_port, stun, is_admin, admin_token) =
-            match serde_json::from_str(&text).map_err(|_| Code::Invalid)? {
-                Event::Welcome {
-                    device,
-                    member,
-                    token,
-                    probe,
-                    udp_port,
-                    stun,
-                    is_admin,
-                    admin_token,
-                } => (
-                    device,
-                    member,
-                    token,
-                    probe,
-                    udp_port,
-                    stun,
-                    is_admin,
-                    admin_token,
-                ),
-                Event::Rejected { error } => return Err(error),
-                _ => {
-                    log.connect_failed("welcome_unexpected");
-                    return Err(Code::NotConnected);
+        let (
+            id,
+            member,
+            token,
+            probe,
+            udp_port,
+            stun,
+            is_admin,
+            admin_token,
+            heartbeat_secs,
+            lease_secs,
+        ) = match serde_json::from_str(&text).map_err(|_| Code::Invalid)? {
+            Event::Welcome {
+                device,
+                member,
+                token,
+                probe,
+                udp_port,
+                stun,
+                is_admin,
+                admin_token,
+                heartbeat_secs,
+                lease_secs,
+            } => (
+                device,
+                member,
+                token,
+                probe,
+                udp_port,
+                stun,
+                is_admin,
+                admin_token,
+                heartbeat_secs,
+                lease_secs,
+            ),
+            Event::Rejected { error } => return Err(error),
+            _ => {
+                log.connect_failed("welcome_unexpected");
+                return Err(Code::NotConnected);
+            }
+        };
+        let heartbeat = heartbeat_secs
+            .map(|s| Duration::from_secs(u64::from(s.clamp(HEARTBEAT.as_secs() as u16, MAX_HEARTBEAT_SECS))))
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "android") {
+                    // Older servers drop silent clients at PRESENCE_TIMEOUT (48s);
+                    // 24s stays safely inside 48s while cutting cellular wakes 3x.
+                    HEARTBEAT * 3
+                } else {
+                    HEARTBEAT
                 }
-            };
+            });
+        let lease = lease_secs
+            .map(|s| Duration::from_secs(u64::from(s)).max(LEASE))
+            .unwrap_or(LEASE);
         let probe = match (udp_port, probe.len()) {
             (0, _) => None,
             (_, 64) => Some((
@@ -367,6 +408,7 @@ impl Session {
                     Code::Internal
                 }
             })?;
+        direct.membership.set_lease_duration(lease);
         let (control, calls) = mpsc::channel(64);
         let (signals, _) = broadcast::channel(64);
         let link = Arc::new(Link {
@@ -388,6 +430,8 @@ impl Session {
                 probe,
                 stun,
                 calls,
+                heartbeat,
+                lease,
             },
         })
     }
@@ -595,6 +639,8 @@ impl Probe {
 }
 
 struct ControlHealth {
+    heartbeat: Duration,
+    lease: Duration,
     last_ping: Instant,
     last_ping_wall: SystemTime,
     last_wall: SystemTime,
@@ -607,10 +653,22 @@ struct ControlHealth {
 }
 
 impl ControlHealth {
+    #[cfg(test)]
     fn new(now_mono: Instant, now_wall: SystemTime) -> Self {
+        Self::with_cadence(now_mono, now_wall, HEARTBEAT, LEASE)
+    }
+
+    fn with_cadence(
+        now_mono: Instant,
+        now_wall: SystemTime,
+        heartbeat: Duration,
+        lease: Duration,
+    ) -> Self {
         Self {
-            last_ping: now_mono - HEARTBEAT,
-            last_ping_wall: now_wall.checked_sub(HEARTBEAT).unwrap_or(now_wall),
+            heartbeat,
+            lease,
+            last_ping: now_mono - heartbeat,
+            last_ping_wall: now_wall.checked_sub(heartbeat).unwrap_or(now_wall),
             last_wall: now_wall,
             last_view_mono: now_mono,
             last_view_wall: now_wall,
@@ -683,23 +741,34 @@ impl ControlHealth {
             .duration_since(self.last_view_wall)
             .unwrap_or_default();
         self.last_wall = now_wall;
-        if view_stale >= LEASE {
+        if view_stale >= self.lease {
             self.last_wall_jump = wall_jump;
             return TickDecision::Reconnect;
         }
-        let woke = wall_jump > WAKE_WALL_JUMP;
+        let wake_jump = if self.heartbeat > HEARTBEAT {
+            WAKE_WALL_JUMP.max(self.heartbeat + Duration::from_secs(12))
+        } else {
+            WAKE_WALL_JUMP
+        };
+        let idle_after = (self.heartbeat * 3)
+            .min(
+                self.lease
+                    .saturating_sub(CONTROL_PROBE_TIMEOUT + Duration::from_secs(2)),
+            )
+            .max(HEARTBEAT * 3);
+        let woke = wall_jump > wake_jump;
         // The server sends a View every heartbeat and replies to Ping. Probe
         // a silent link early; a live reply still cannot renew the View lease.
         self.defer_idle_probe(busy || woke);
         let idle = !busy
-            && (now_mono.saturating_duration_since(self.last_rx_mono) >= HEARTBEAT * 3
+            && (now_mono.saturating_duration_since(self.last_rx_mono) >= idle_after
                 || now_wall
                     .duration_since(self.last_rx_wall)
                     .unwrap_or_default()
-                    >= HEARTBEAT * 3);
+                    >= idle_after);
         // A View can arrive before the first tick after wake. It confirms
         // liveness, but the old NAT bindings must still be invalidated.
-        let probe_due = self.probe.is_none() && (woke && view_stale > WAKE_WALL_JUMP || idle);
+        let probe_due = self.probe.is_none() && (woke && view_stale > wake_jump || idle);
         if probe_due {
             self.last_wall_jump = wall_jump;
             self.probe = Some((
@@ -708,11 +777,11 @@ impl ControlHealth {
             ));
         }
         let ping_due = probe_due
-            || now_mono.saturating_duration_since(self.last_ping) >= HEARTBEAT
+            || now_mono.saturating_duration_since(self.last_ping) >= self.heartbeat
             || now_wall
                 .duration_since(self.last_ping_wall)
                 .unwrap_or_default()
-                >= HEARTBEAT;
+                >= self.heartbeat;
         if ping_due {
             self.last_ping = now_mono;
             self.last_ping_wall = now_wall;
@@ -730,9 +799,15 @@ impl Worker {
         let mut pending: HashMap<u64, (Instant, Reply)> = HashMap::new();
         let mut punches = HashMap::new();
         let mut seq = 1u64;
-        let mut registered = interval(HEARTBEAT / 2);
+        let tick_every = if self.heartbeat > HEARTBEAT {
+            self.heartbeat
+        } else {
+            HEARTBEAT / 2
+        };
+        let mut registered = interval(tick_every);
         registered.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut health = ControlHealth::new(Instant::now(), SystemTime::now());
+        let mut health =
+            ControlHealth::with_cadence(Instant::now(), SystemTime::now(), self.heartbeat, self.lease);
         let mut host = link.direct.candidates(core.network().addresses);
         let mut local_ipv6 = link.direct.candidates6();
         let initial_platform_v6: Vec<_> = core
@@ -899,7 +974,7 @@ impl Worker {
                 tokio::select! {
                     biased;
                     _ = link.direct.cancel.cancelled() => return Ok(()),
-                    _ = tokio::time::sleep_until(health.last_view_mono + LEASE) => {
+                    _ = tokio::time::sleep_until(health.last_view_mono + self.lease) => {
                         core.log.record(
                             "WARN",
                             "ctl",
@@ -1509,5 +1584,51 @@ mod tests {
 
     fn os_err_kind(code: i32) -> std::io::ErrorKind {
         std::io::Error::from_raw_os_error(code).kind()
+    }
+
+    #[test]
+    fn mobile_cadence_avoids_false_wake_and_honors_negotiated_lease() {
+        let t0 = Instant::now();
+        let w0 = SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000);
+        let hb = Duration::from_secs(45);
+        let lease = Duration::from_secs(150);
+        let mut health = ControlHealth::with_cadence(t0, w0, hb, lease);
+
+        // Normal 45s tick must ping without triggering a Wake probe.
+        let t1 = t0 + hb;
+        let w1 = w0 + hb;
+        assert_eq!(
+            health.on_tick(t1, w1, false),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true,
+            }
+        );
+        assert_eq!(health.probe, None);
+
+        // Renew via View at 90s (well beyond desktop 60s LEASE, within 150s mobile lease).
+        let t2 = t1 + hb;
+        let w2 = w1 + hb;
+        health.on_rx(
+            &Event::View {
+                view: Default::default(),
+            },
+            t2,
+            w2,
+        );
+        assert_eq!(
+            health.on_tick(t2, w2, false),
+            TickDecision::Active {
+                refresh_candidates: false,
+                send_ping: true,
+            }
+        );
+        assert_eq!(health.probe, None);
+
+        // Expiring past negotiated 150s lease forces reconnect.
+        assert_eq!(
+            health.on_tick(t2 + lease, w2 + lease, false),
+            TickDecision::Reconnect
+        );
     }
 }

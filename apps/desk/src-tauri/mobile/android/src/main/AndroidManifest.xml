@@ -5,17 +5,30 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <queries>
+        <package android:name="io.vobo.client" />
+    </queries>
     <application android:networkSecurityConfig="@xml/fesen_network">
         <service
             android:name="io.fesen.bridge.FesenVpn"
             android:exported="false"
-            android:foregroundServiceType="systemExempted"
+            android:foregroundServiceType="systemExempted|specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:process=":core">
             <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Delegated mesh bridge coordinated with ecosystem VPN host" />
+        </service>
+        <service
+            android:name="io.fesen.bridge.EcoVpnParticipantService"
+            android:exported="true"
+            android:process=":core">
+            <intent-filter>
+                <action android:name="io.hxgh.eco.vpn.v1.PARTICIPANT" />
+            </intent-filter>
         </service>
         <service
             android:name="io.fesen.bridge.FesenTile"

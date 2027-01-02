@@ -306,7 +306,7 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
         main.postDelayed({ awaiting.remove(id)?.reject("not_connected") }, 28_000)
     }
 
-    private fun arm(invoke: Invoke) {
+    private fun arm(invoke: Invoke, delegated: Boolean = false) {
         // Dispatch login/start only once the explicitly requested foreground service is ready.
         val ready = object : ResultReceiver(main) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
@@ -315,7 +315,9 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val started = runCatching {
             activity.startForegroundService(Intent(activity, FesenVpn::class.java)
-                .setAction(FesenVpn.ARM).putExtra("ready", ready))
+                .setAction(FesenVpn.ARM)
+                .putExtra(FesenVpn.EXTRA_DELEGATED, delegated)
+                .putExtra("ready", ready))
         }
         if (started.isFailure) {
             invoke.reject("vpn_permission")
@@ -372,15 +374,26 @@ class FesenPlugin(private val activity: Activity) : Plugin(activity) {
                 connect(invoke, args.optBoolean("launch"))
                 return@post
             }
-            val permission = VpnService.prepare(activity)
-            if (permission == null) arm(invoke)
-            else startActivityForResult(invoke, permission, "vpnResult")
+            // Probe sibling Eco-VPN host off the main thread; if active, delegate
+            // directly without invoking VpnService.prepare() or revoking the host VPN.
+            Thread {
+                val hostActive = EcoVpnHostClient.queryHostStatus(activity) != EcoVpnProtocol.STATUS_INACTIVE
+                main.post {
+                    if (hostActive) {
+                        arm(invoke, delegated = true)
+                    } else {
+                        val permission = VpnService.prepare(activity)
+                        if (permission == null) arm(invoke, delegated = false)
+                        else startActivityForResult(invoke, permission, "vpnResult")
+                    }
+                }
+            }.start()
         }
     }
 
     @ActivityCallback
     private fun vpnResult(invoke: Invoke, result: ActivityResult) {
-        if (result.resultCode == Activity.RESULT_OK) arm(invoke) else invoke.reject("vpn_permission")
+        if (result.resultCode == Activity.RESULT_OK) arm(invoke, delegated = false) else invoke.reject("vpn_permission")
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")

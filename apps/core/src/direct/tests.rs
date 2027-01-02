@@ -585,3 +585,56 @@ async fn auxiliary_path_close_and_drop_connection_keep_primary_alive() {
     sender.close();
     receiver.close();
 }
+
+#[tokio::test]
+async fn idle_quic_connections_are_reaped_only_when_no_active_streams() {
+    let origin = Identity::new().unwrap();
+    let target = Identity::new().unwrap();
+    let sender = Direct::new(origin.clone(), &DualPath, CancellationToken::new(), false).unwrap();
+    let receiver = Direct::new(target.clone(), &DualPath, CancellationToken::new(), false).unwrap();
+    receiver.renew(vec![Peer {
+        id: "sender".into(),
+        certificate: origin.cert,
+        generation: 0,
+        member: String::new(),
+    }]);
+    sender.renew(vec![Peer {
+        id: "receiver".into(),
+        certificate: target.cert,
+        generation: 0,
+        member: String::new(),
+    }]);
+
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, receiver.local_port());
+    let ((conn, _), _inc) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async {
+                sender
+                    .connect("receiver", || async { Ok(vec![address.into()]) })
+                    .await
+                    .unwrap()
+            },
+            async { receiver.accept().await.unwrap().await.unwrap() }
+        )
+    })
+    .await
+    .unwrap();
+
+    // While a stream guard is held, even a zero idle timeout must not close the connection.
+    let guard = sender.track_stream("receiver", &conn);
+    assert!(guard.is_some());
+    assert!(sender.prune_idle(Duration::ZERO).is_none());
+    assert!(conn.close_reason().is_none());
+
+    // After the stream finishes, a future timeout schedules a wake without closing early.
+    drop(guard);
+    assert!(sender.prune_idle(Duration::from_secs(60)).is_some());
+    assert!(conn.close_reason().is_none());
+
+    // Once the idle duration elapses, the cached connection is closed and evicted.
+    assert!(sender.prune_idle(Duration::ZERO).is_none());
+    assert!(conn.close_reason().is_some());
+
+    sender.close();
+    receiver.close();
+}

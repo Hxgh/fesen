@@ -9,6 +9,7 @@ use rustls::{
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock, RwLock},
+    time::Duration,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -28,17 +29,33 @@ pub struct Allowed {
     pub member: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Lease {
     peers: HashMap<String, Allowed>,
     by_cert: HashMap<Arc<[u8]>, String>,
     expires: Option<Instant>,
+    duration: Duration,
+}
+
+impl Default for Lease {
+    fn default() -> Self {
+        Self {
+            peers: HashMap::new(),
+            by_cert: HashMap::new(),
+            expires: None,
+            duration: fesen_proto::LEASE,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Membership(RwLock<Lease>);
 
 impl Membership {
+    pub fn set_lease_duration(&self, duration: Duration) {
+        self.0.write().unwrap().duration = duration.max(fesen_proto::LEASE);
+    }
+
     pub fn renew(&self, peers: Vec<Peer>) -> Vec<String> {
         let mut lease = self.0.write().unwrap();
         let mut old = std::mem::take(&mut lease.peers);
@@ -77,7 +94,8 @@ impl Membership {
             lease.by_cert.insert(valid.certificate.clone(), p.id.clone());
             lease.peers.insert(p.id, valid);
         }
-        lease.expires = Some(Instant::now() + fesen_proto::LEASE);
+        let duration = lease.duration;
+        lease.expires = Some(Instant::now() + duration);
         drop(lease);
         for p in old.into_values() {
             p.cancel.cancel();

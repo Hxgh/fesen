@@ -64,12 +64,23 @@ class FesenTile : TileService() {
             service.halt()
             return
         }
-        if (VpnService.prepare(this) != null || !nativeCanResume(filesDir.resolve("core").absolutePath)) {
+        if (!nativeCanResume(filesDir.resolve("core").absolutePath)) {
             openApp()
             return
         }
-        val intent = Intent(this, FesenVpn::class.java).setAction(FesenVpn.START)
-        if (runCatching { startForegroundService(intent) }.isFailure) openApp()
+        Thread {
+            val hostActive = EcoVpnHostClient.queryHostStatus(this) != EcoVpnProtocol.STATUS_INACTIVE
+            if (!hostActive && VpnService.prepare(this) != null) {
+                mainExecutor.execute { openApp() }
+                return@Thread
+            }
+            val intent = Intent(this, FesenVpn::class.java)
+                .setAction(FesenVpn.START)
+                .putExtra(FesenVpn.EXTRA_DELEGATED, hostActive)
+            if (runCatching { startForegroundService(intent) }.isFailure) {
+                mainExecutor.execute { openApp() }
+            }
+        }.start()
     }
 
     @Suppress("DEPRECATION")

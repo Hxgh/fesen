@@ -11,8 +11,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use fesen_proto::{
-    Code, Credential, Event, HEARTBEAT, Hello, MAX_REQUEST, PRESENCE_TIMEOUT, PROBE_PREFIX,
-    PROTOCOL, Request, valid_label, valid_username,
+    Code, Credential, DeviceOs, Event, HEARTBEAT, Hello, MAX_HEARTBEAT_SECS, MAX_REQUEST,
+    PRESENCE_TIMEOUT, PROBE_PREFIX, PROTOCOL, Request, valid_label, valid_username,
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -227,6 +227,22 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
         }
     };
     app.changed();
+    let requested_hb = hello
+        .heartbeat_secs
+        .map(|s| s.clamp(HEARTBEAT.as_secs() as u16, MAX_HEARTBEAT_SECS));
+    let negotiated_hb = requested_hb.filter(|&s| s > HEARTBEAT.as_secs() as u16);
+    let negotiated_lease = negotiated_hb.map(|s| s.saturating_mul(3).saturating_add(15));
+    // Mobile clients do not need 8s redundant View pushes; real changes still push immediately via `changed`.
+    let view_interval = if let Some(hb) = negotiated_hb {
+        Duration::from_secs(u64::from(hb))
+    } else if hello.os == Some(DeviceOs::Android) {
+        HEARTBEAT * 3
+    } else {
+        HEARTBEAT
+    };
+    let presence_timeout = negotiated_hb.map_or(PRESENCE_TIMEOUT, |hb| {
+        Duration::from_secs(u64::from(hb).saturating_mul(3)).max(PRESENCE_TIMEOUT)
+    });
     let _ = async {
         send(
             &mut socket,
@@ -239,12 +255,14 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
                 stun: app.stun.clone(),
                 is_admin,
                 admin_token,
+                heartbeat_secs: negotiated_hb,
+                lease_secs: negotiated_lease,
             },
         )
         .await?;
         send(&mut socket, Event::Sync { prefs, profiles }).await?;
         let mut cached_view: Option<(u64, Utf8Bytes)> = None;
-        let mut tick = interval(HEARTBEAT);
+        let mut tick = interval(view_interval);
         let mut last = Instant::now();
         let mut allowance = 128u16;
         loop {
@@ -269,7 +287,7 @@ async fn session_loop(mut socket: WebSocket, app: App, ip: Option<IpAddr>) {
                     break;
                 }
                 _ = tick.tick() => {
-                    if last.elapsed() >= PRESENCE_TIMEOUT { break; }
+                    if last.elapsed() >= presence_timeout { break; }
                     allowance = 128;
                     let rev = *changed.borrow_and_update();
                     if let Some(frame) = view_frame_for(&app, &id, &member, rev, &mut cached_view) {

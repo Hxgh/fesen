@@ -193,6 +193,8 @@ async fn publisher_reconnects_leave_independent_sockets_open_and_limit_redials()
                     stun: None,
                     is_admin: false,
                     admin_token: None,
+                    heartbeat_secs: None,
+                    lease_secs: None,
                 },
                 Event::View {
                     view: View::default(),

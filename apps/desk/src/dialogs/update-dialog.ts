@@ -13,9 +13,9 @@ import {
 } from "../app/updater";
 import {
   UPDATE_RING_CIRCUMFERENCE,
+  applyUpdateTrigger,
   bindDialogBackdropClose,
   createAutoInstallTracker,
-  describeUpdateTrigger,
   formatBytes,
   formatShortDate,
   formatUpdateProgress,
@@ -44,7 +44,9 @@ function buildUpdateTriggerNodes() {
   const glyph = svgEl("svg", {
     viewBox: "0 0 24 24",
     fill: "none",
-    class: "icon",
+    stroke: "currentColor",
+    "stroke-width": "1.6",
+    class: "icon kit-update-glyph",
     "stroke-linecap": "round",
     "stroke-linejoin": "round",
     "aria-hidden": "true",
@@ -54,6 +56,18 @@ function buildUpdateTriggerNodes() {
     svgEl("path", { d: "m6 11 6 6 6-6" }),
     svgEl("path", { d: "M19 21H5" }),
   );
+
+  const readyGlyph = svgEl("svg", {
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "1.6",
+    class: "icon kit-update-glyph-ready",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  });
+  readyGlyph.append(svgEl("path", { d: "M20 6 9 17l-5-5" }));
 
   const ring = svgEl("svg", {
     viewBox: "0 0 24 24",
@@ -82,17 +96,17 @@ function buildUpdateTriggerNodes() {
   dot.setAttribute("aria-hidden", "true");
   dot.hidden = true;
 
-  return { glyph, ring, ringProg, dot };
+  return { glyph, readyGlyph, ring, ringProg, dot };
 }
 
 const triggerNodes = buildUpdateTriggerNodes();
 export const updateTrigger = document.createElement("button");
 updateTrigger.type = "button";
 updateTrigger.id = "update-btn";
-updateTrigger.className = "icon-btn ghost lg update-trigger";
+updateTrigger.className = "icon-btn solid lg update-trigger";
 updateTrigger.setAttribute("aria-haspopup", "dialog");
 updateTrigger.hidden = true;
-updateTrigger.append(triggerNodes.glyph, triggerNodes.ring, triggerNodes.dot);
+updateTrigger.append(triggerNodes.glyph, triggerNodes.readyGlyph, triggerNodes.ring, triggerNodes.dot);
 
 let renderedDialogKey = "";
 
@@ -333,28 +347,18 @@ export function openUpdateDialog() {
 
 export function syncUpdateUi() {
   const u = state.update;
-  const trig = describeUpdateTrigger(u);
-  updateTrigger.hidden = !trig.visible;
+  const trig = applyUpdateTrigger({
+    button: updateTrigger,
+    ring: triggerNodes.ring,
+    ringFill: triggerNodes.ringProg,
+    dot: triggerNodes.dot,
+  }, u);
   if (!trig.visible) {
     if (updateDialog.open && shouldAutoCloseUpdateModal(u)) updateDialog.close();
     return;
   }
 
   const ver = "version" in u && u.version ? u.version : "";
-  triggerNodes.ring.toggleAttribute("hidden", !trig.showRing);
-  if (trig.showRing) {
-    triggerNodes.ringProg.setAttribute("stroke-dasharray", trig.ringDasharray);
-    triggerNodes.ringProg.setAttribute("stroke-dashoffset", String(trig.ringOffset));
-  }
-  triggerNodes.dot.hidden = !trig.showDot;
-
-  updateTrigger.classList.toggle("is-available", trig.tone === "available");
-  updateTrigger.classList.toggle("is-downloading", trig.tone === "downloading");
-  updateTrigger.classList.toggle("is-indeterminate", trig.tone === "downloading" && trig.spinning);
-  updateTrigger.classList.toggle("is-paused", trig.tone === "paused");
-  updateTrigger.classList.toggle("is-ready", trig.tone === "ready" || trig.tone === "restart_required");
-  updateTrigger.classList.toggle("is-installing", trig.tone === "installing");
-  updateTrigger.classList.toggle("is-error", trig.tone === "error");
 
   let ariaLabel = "";
   if (u.status === "available") {

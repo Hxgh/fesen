@@ -71,20 +71,23 @@
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform 100ms var(--ease);
 }
 :root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):not(.is-active):not([aria-expanded="true"]):not([aria-pressed="true"]) {
+  --dot-ring: var(--bg);
   border-color: transparent;
   background: transparent;
-  color: var(--muted);
+  color: var(--btn-color, var(--muted));
 }
 :root[data-header="compact"].os-desktop .topbar .icon-btn.lg:not(.accent):is(:hover:not(:disabled), [aria-expanded="true"], [aria-pressed="true"], .is-active) {
+  --dot-ring: var(--soft);
   background: var(--soft);
   border-color: transparent;
-  color: var(--ink);
+  color: var(--btn-color, var(--ink));
 }
 @media (prefers-reduced-motion: no-preference) {
   :root[data-header="compact"].os-desktop .topbar .icon-btn.lg:active:not(:disabled):not([aria-haspopup]) {
     transform: scale(0.97);
   }
 }
+:root[data-header="compact"].os-desktop .topbar .update-trigger.has-ring .icon { width: 11.5px; height: 11.5px; }
 :root[data-header="compact"].os-desktop .update-trigger .upd-dot { top: 3px; right: 3px; width: 5.5px; height: 5.5px; }
 html.os-macos.is-fullscreen .topbar::before { display: none; }
 html.os-macos.is-fullscreen .topbar-inner { padding-inline: var(--gutter); }
@@ -165,6 +168,8 @@ html.os-macos.is-fullscreen .topbar-inner { padding-inline: var(--gutter); }
   :root[data-header="compact"].os-macos:not(.is-fullscreen) .topbar-inner { padding-inline: 92px 12px; }
   .os-desktop .topbar .toolbar { gap: 4px; }
   .os-desktop .topbar .icon-btn.lg { --btn-sz: var(--btn-md); --ico-sz: var(--ico-md); }
+  .os-desktop .topbar .update-trigger.has-ring .icon { width: 11.5px; height: 11.5px; }
+  .os-desktop .topbar .update-trigger .upd-dot { top: 3px; right: 3px; width: 5.5px; height: 5.5px; }
 }
 @media (max-width: 390px) {
   .os-windows .topbar,
@@ -204,13 +209,30 @@ body {
 }
 
 .update-trigger {
-  --text: var(--ink);
+  --dot-ring: var(--soft);
   position: relative;
   overflow: visible;
+  color: var(--btn-color, var(--ink));
 }
-.update-trigger.is-paused { color: var(--muted); }
-.update-trigger.is-ready { color: var(--text); }
-.update-trigger.is-error { color: var(--bad); }
+@media (hover: hover) {
+  .icon-btn.solid.update-trigger:hover:not(:disabled) {
+    --dot-ring: var(--elevated);
+    color: var(--btn-color, var(--ink));
+  }
+}
+.update-trigger.is-available,
+.update-trigger.is-downloading,
+.update-trigger.is-installing,
+.update-trigger.is-ready { --btn-color: var(--ink); color: var(--ink); }
+.update-trigger.is-paused { --btn-color: var(--muted); color: var(--muted); }
+.update-trigger.is-error { --btn-color: var(--bad); color: var(--bad); }
+.update-trigger .kit-update-glyph-ready { display: none; }
+.update-trigger.is-ready .kit-update-glyph { display: none; }
+.update-trigger.is-ready .kit-update-glyph-ready { display: block; }
+.update-trigger.has-ring .icon { width: 13px; height: 13px; }
+@media (pointer: coarse) {
+  .update-trigger.has-ring .icon { width: 14px; height: 14px; }
+}
 .update-trigger .upd-dot {
   position: absolute;
   top: 4px;
@@ -218,8 +240,8 @@ body {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  border: 1.5px solid var(--bg);
-  background: var(--text);
+  border: 1.5px solid var(--dot-ring, var(--soft));
+  background: var(--ink);
   pointer-events: none;
 }
 .update-trigger.is-paused .upd-dot { background: var(--muted); }
@@ -238,10 +260,10 @@ body {
   stroke-width: 1.75;
 }
 .upd-ring-track {
-  stroke: var(--line);
+  stroke: var(--line-strong);
 }
 .upd-ring-prog {
-  stroke: var(--text);
+  stroke: var(--ink);
   stroke-linecap: round;
   transition: stroke-dashoffset 140ms linear;
 }
@@ -312,7 +334,7 @@ body {
 .routing-note.is-action > span:last-child { display: inline-flex; align-items: center; gap: 2px; }
 .routing-note.is-action svg { width: 14px; height: 14px; transform: rotate(-90deg); }
 .icon-btn.solid.notice-trigger,
-.icon-btn.solid.notice-trigger[aria-expanded="true"] { color: var(--warn); }
+.icon-btn.solid.notice-trigger[aria-expanded="true"] { --btn-color: var(--warn); color: var(--warn); }
 @media (hover: hover) {
   .icon-btn.solid.notice-trigger:hover:not(:disabled) { color: var(--warn); }
 }

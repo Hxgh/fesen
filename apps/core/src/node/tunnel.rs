@@ -474,7 +474,7 @@ impl Core {
         let link = link.ok_or_else(|| failed(("directory", Code::Offline)))?;
         let _slot = link.direct.slots.try_acquire().map_err(|_| failed(("slot", Code::Busy)))?;
         let mut retried = false;
-        let (peer, tx, rx, open_rtt_ms) = loop {
+        let (conn, peer, tx, rx, open_rtt_ms) = loop {
             let (conn, peer) = link
                 .direct
                 .connect(owner, || link.candidates(owner))
@@ -490,7 +490,7 @@ impl Core {
             match opened {
                 Ok((tx, rx)) => {
                     let rtt = started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
-                    break (peer, tx, rx, rtt);
+                    break (conn, peer, tx, rx, rtt);
                 }
                 Err(error) => {
                     let stage = match error {
@@ -512,13 +512,17 @@ impl Core {
                 }
             }
         };
+        let _stream_guard = link.direct.track_stream(owner, &conn);
         result(None);
         self.clear_flow_error();
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = peer.cancel.cancelled() => Err(Code::Offline),
             _ = link.direct.cancel.cancelled() => Err(Code::NotConnected),
             result = on_open(tx, rx, open_rtt_ms) => result,
-        }
+        };
+        drop(_stream_guard);
+        self.monitor_wake.notify_one();
+        outcome
     }
 }

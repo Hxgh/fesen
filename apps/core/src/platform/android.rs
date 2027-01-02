@@ -1,5 +1,5 @@
 use super::{DeviceInfo, Network, Platform, Tun, datagram, datagram6, hash_machine_id};
-use crate::{Core, ipc, local::Local, packets::ResolverHealth};
+use crate::{Core, eco_bridge::EcoBridge, ipc, local::Local, packets::ResolverHealth};
 use fesen_proto::DeviceOs;
 use jni::{
     JNIEnv, JavaVM,
@@ -14,7 +14,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -71,6 +71,11 @@ struct Phone {
     device: RwLock<Option<Device>>,
     underlay: RwLock<Underlay>,
     info: OnceLock<DeviceInfo>,
+    core: OnceLock<Weak<Core>>,
+    runtime: OnceLock<tokio::runtime::Handle>,
+    delegated: AtomicBool,
+    eco_ready: AtomicBool,
+    eco_bridge: Mutex<Option<Arc<EcoBridge>>>,
 }
 
 // Owned JNI handles let blocking system resolver calls run off the core's workers.
@@ -186,6 +191,82 @@ impl Phone {
             Err(io::Error::other("cannot protect socket"))
         }
     }
+
+    fn clear_eco_lease(&self) {
+        self.eco_ready.store(false, Ordering::Release);
+        if let Some(bridge) = self.eco_bridge.lock().unwrap().take() {
+            bridge.stop();
+        }
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let _ = env.call_method(self.service.as_obj(), "clearEcoLease", "()V", &[]);
+            let _ = env.exception_clear();
+        }
+    }
+
+    fn apply_delegated(&self, tun: &Tun) -> io::Result<()> {
+        // Drop any standalone TUN before exposing the Eco-VPN bridge.
+        self.device.write().unwrap().take();
+        if tun.address.is_none() {
+            self.clear_eco_lease();
+            return Ok(());
+        }
+        let bridge = {
+            let mut slot = self.eco_bridge.lock().unwrap();
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                let core = self
+                    .core
+                    .get()
+                    .and_then(|w| w.upgrade())
+                    .ok_or_else(|| io::Error::other("core unavailable"))?;
+                let handle = self
+                    .runtime
+                    .get()
+                    .ok_or_else(|| io::Error::other("runtime unavailable"))?;
+                let started = handle.block_on(EcoBridge::start(core))?;
+                let arc = Arc::new(started);
+                *slot = Some(arc.clone());
+                arc
+            }
+        };
+        let mut cidrs: Vec<String> = Vec::with_capacity(tun.routes.len() + 1);
+        cidrs.push("198.18.0.0/16".to_owned());
+        for route in &tun.routes {
+            let s = route.to_string();
+            if !cidrs.contains(&s) {
+                cidrs.push(s);
+            }
+        }
+        let lease = serde_json::json!({
+            "id": "fesen",
+            "socks5_port": bridge.socks5_port,
+            "username": bridge.username,
+            "password": bridge.password,
+            "dns_port": bridge.dns_port,
+            "domains": ["fesen"],
+            "cidrs": cidrs,
+            "allow_in_residential": false,
+        });
+        let mut env = self.vm.attach_current_thread().map_err(Self::error)?;
+        let payload = env.new_string(lease.to_string()).map_err(Self::error)?;
+        let ok = env
+            .call_method(
+                self.service.as_obj(),
+                "syncEcoLease",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&payload)],
+            )
+            .and_then(|r| r.z())
+            .map_err(Self::error)?;
+        if ok {
+            self.eco_ready.store(true, Ordering::Release);
+            Ok(())
+        } else {
+            self.eco_ready.store(false, Ordering::Release);
+            Err(io::Error::other("Eco-VPN lease sync failed"))
+        }
+    }
 }
 
 impl Platform for Phone {
@@ -193,12 +274,16 @@ impl Platform for Phone {
         true
     }
     fn access_ready(&self) -> bool {
-        self.device
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|device| device.reader.as_ref())
-            .is_some_and(|reader| !reader.is_finished())
+        if self.delegated.load(Ordering::Acquire) {
+            self.eco_bridge.lock().unwrap().is_some() && self.eco_ready.load(Ordering::Acquire)
+        } else {
+            self.device
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|device| device.reader.as_ref())
+                .is_some_and(|reader| !reader.is_finished())
+        }
     }
     fn same_transport(&self, before: &Network, after: &Network) -> bool {
         let default_route = |r: &&super::Underlay| r.cidr.prefix == 0;
@@ -211,7 +296,9 @@ impl Platform for Phone {
                 .eq(after.routes.iter().filter(default_route))
     }
     fn network_poll_interval(&self) -> Duration {
-        Duration::from_secs(30)
+        // Android pushes physical network changes via ConnectivityManager.NetworkCallback;
+        // keep only a low-frequency safety net so the phone CPU and radio can sleep cleanly.
+        Duration::from_secs(300)
     }
     fn network_summary(&self) -> String {
         self.diagnostic("networkSummary")
@@ -358,6 +445,12 @@ impl Platform for Phone {
     }
 
     fn apply(&self, tun: &Tun) -> io::Result<()> {
+        if self.delegated.load(Ordering::Acquire) {
+            return self.apply_delegated(tun);
+        }
+        if self.eco_bridge.lock().unwrap().is_some() || self.eco_ready.load(Ordering::Acquire) {
+            self.clear_eco_lease();
+        }
         let mut env = self.vm.attach_current_thread().map_err(Self::error)?;
         let setup = env
             .new_string(serde_json::to_string(tun).map_err(Self::error)?)
@@ -465,6 +558,7 @@ impl Platform for Phone {
 
 pub struct Engine {
     core: Arc<Core>,
+    phone: Arc<Phone>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -475,6 +569,25 @@ impl Engine {
 
     pub fn running(&self) -> bool {
         self.core.running()
+    }
+
+    pub fn set_delegated(&self, delegated: bool) {
+        let prev = self.phone.delegated.swap(delegated, Ordering::AcqRel);
+        self.phone.eco_ready.store(false, Ordering::Release);
+        if delegated {
+            // Immediately release the standalone TUN fd so Android sees it closed cleanly.
+            self.phone.device.write().unwrap().take();
+        } else if prev {
+            self.phone.clear_eco_lease();
+        }
+        self.core.notify_access_changed();
+    }
+
+    pub fn refresh_eco_lease(&self) {
+        if self.phone.delegated.load(Ordering::Acquire) {
+            self.phone.eco_ready.store(false, Ordering::Release);
+            self.core.notify_access_changed();
+        }
     }
 
     pub fn start(
@@ -492,16 +605,23 @@ impl Engine {
             device: RwLock::new(None),
             underlay: RwLock::new(Underlay::default()),
             info: OnceLock::new(),
+            core: OnceLock::new(),
+            runtime: OnceLock::new(),
+            delegated: AtomicBool::new(false),
+            eco_ready: AtomicBool::new(false),
+            eco_bridge: Mutex::new(None),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .ok()?;
+        let _ = host.runtime.set(runtime.handle().clone());
         let core = {
             let _enter = runtime.enter();
             Core::new(PathBuf::from(path), host.clone(), true).ok()?
         };
+        let _ = host.core.set(Arc::downgrade(&core));
         let phone = host.clone();
         let log = core.log.clone();
         runtime.spawn_blocking(move || {
@@ -511,14 +631,16 @@ impl Engine {
             }
         });
         let watched = core.clone();
+        let watched_host = host.clone();
         runtime.spawn(async move {
             watched.wait_stopped().await;
-            if let Ok(mut env) = host.vm.attach_current_thread() {
-                let _ = env.call_method(host.service.as_obj(), "coreExpired", "()V", &[]);
+            if let Ok(mut env) = watched_host.vm.attach_current_thread() {
+                let _ = env.call_method(watched_host.service.as_obj(), "coreExpired", "()V", &[]);
             }
         });
         Some(Arc::new(Self {
             core,
+            phone: host,
             runtime: Some(runtime),
         }))
     }

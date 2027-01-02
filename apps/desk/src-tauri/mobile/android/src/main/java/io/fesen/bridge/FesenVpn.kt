@@ -44,6 +44,7 @@ class FesenVpn : VpnService() {
         const val IPC = "io.fesen.bridge.IPC"
         internal const val START = "io.fesen.bridge.START"
         internal const val ARM = "io.fesen.bridge.ARM"
+        internal const val EXTRA_DELEGATED = "delegated"
         private const val STOP = "io.fesen.bridge.STOP"
         private const val KEEP_ALIVE = "keep_alive"
         private const val WAKE_LOCK_TAG = "Fesen:FesenVpn"
@@ -57,6 +58,8 @@ class FesenVpn : VpnService() {
     private external fun nativeRequest(engine: Long, request: String): String
     private external fun nativeRunning(engine: Long): Boolean
     private external fun nativeNetworkChanged(engine: Long)
+    private external fun nativeSetDelegated(engine: Long, delegated: Boolean)
+    private external fun nativeRefreshEcoLease(engine: Long)
     private external fun nativeHalt(engine: Long)
     private external fun nativeDrop(engine: Long)
 
@@ -73,43 +76,115 @@ class FesenVpn : VpnService() {
     private lateinit var background: Handler
     private val engineLock = Any()
     private val coreLifecycleLock = Any()
-    private val ipcPool = java.util.concurrent.Executors.newFixedThreadPool(4)
+    private val ipcPool = java.util.concurrent.ThreadPoolExecutor(
+        1, 4, 30L, TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue()
+    ).apply { allowCoreThreadTimeOut(true) }
     @Volatile private var engine = 0L
     @Volatile private var stopping = false
     @Volatile private var revoked = false
+    @Volatile private var delegated = false
+    @Volatile private var handoverPending = false
+    @Volatile private var ecoLeaseActive = false
     private var starting = false
     private var running = false
     @Volatile private var tunnel = false
     private val lockGuard = Any()
     private val activeStarts = java.util.concurrent.atomic.AtomicInteger(0)
     private var foreground = false
+    private var foregroundDelegated: Boolean? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    internal val engaged: Boolean get() = !stopping && tunnel
+    internal val engaged: Boolean get() = !stopping && (tunnel || (delegated && ecoLeaseActive))
     internal val pending: Boolean get() = starting || running
     internal val shuttingDown: Boolean get() = stopping
     private val callbacks = java.util.concurrent.ConcurrentHashMap<IBinder, Messenger>()
     private val networks by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val ecoClient by lazy {
+        EcoVpnHostClient(
+            context = this,
+            onStopping = { onHostStopping() },
+            onRevoked = { onHostRevoked() },
+            onActive = { onHostActive() },
+        )
+    }
     @Volatile private var physical: Network? = null
     @Volatile private var cachedUnderlying: List<Pair<Network, LinkProperties>>? = null
     private var declaredUnderlying: Network? = null
+    private var lastPhysicalHandle: Long? = null
+    private var lastLinkFingerprint: String? = null
+    private var lastCapsFingerprint: String? = null
+
+    private val networkChangedTask = Runnable {
+        background.post { notifyNetworkChanged() }
+    }
+
+    private val handoverWatchdog = Runnable {
+        if (handoverPending) onHandoverAbort()
+    }
+
+    private fun linkFingerprint(lp: LinkProperties): String {
+        val addrs = lp.linkAddresses.map { it.toString() }.sorted().joinToString(",")
+        val routes = lp.routes.map { "${it.destination}->${it.gateway?.hostAddress}" }.sorted().joinToString(",")
+        val dns = lp.dnsServers.mapNotNull { it.hostAddress }.sorted().joinToString(",")
+        return "${lp.interfaceName}|$addrs|$routes|$dns|${lp.isPrivateDnsActive}|${lp.privateDnsServerName}"
+    }
+
+    private fun capsFingerprint(caps: NetworkCapabilities): String {
+        val transports = intArrayOf(
+            NetworkCapabilities.TRANSPORT_WIFI,
+            NetworkCapabilities.TRANSPORT_CELLULAR,
+            NetworkCapabilities.TRANSPORT_ETHERNET,
+            NetworkCapabilities.TRANSPORT_BLUETOOTH,
+        ).filter { caps.hasTransport(it) }.joinToString(",")
+        val inet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val valid = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return "$transports|$inet|$valid"
+    }
+
+    private fun scheduleNetworkChanged() {
+        display.removeCallbacks(networkChangedTask)
+        display.postDelayed(networkChangedTask, 300L)
+    }
+
     private val physicalChanges = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(net: Network) {
             physical = net
-            cachedUnderlying = null
-            notifyNetworkChanged()
+            if (lastPhysicalHandle != net.networkHandle) {
+                lastPhysicalHandle = net.networkHandle
+                lastLinkFingerprint = null
+                lastCapsFingerprint = null
+                cachedUnderlying = null
+                scheduleNetworkChanged()
+            }
         }
         override fun onLost(net: Network) {
-            if (physical == net) physical = null
-            cachedUnderlying = null
-            notifyNetworkChanged()
+            if (physical == net) {
+                physical = null
+                lastPhysicalHandle = null
+                lastLinkFingerprint = null
+                lastCapsFingerprint = null
+                cachedUnderlying = null
+                scheduleNetworkChanged()
+            }
         }
         override fun onLinkPropertiesChanged(net: Network, linkProperties: LinkProperties) {
-            cachedUnderlying = null
-            notifyNetworkChanged()
+            if (physical != null && physical != net) return
+            val fp = linkFingerprint(linkProperties)
+            if (fp != lastLinkFingerprint) {
+                lastLinkFingerprint = fp
+                cachedUnderlying = null
+                scheduleNetworkChanged()
+            }
         }
         override fun onCapabilitiesChanged(net: Network, capabilities: NetworkCapabilities) {
-            cachedUnderlying = null
-            notifyNetworkChanged()
+            if (physical != null && physical != net) return
+            // Ignore RSSI / link-speed / meter jitter that otherwise wakes the CPU on 5G.
+            val fp = capsFingerprint(capabilities)
+            if (fp != lastCapsFingerprint) {
+                lastCapsFingerprint = fp
+                cachedUnderlying = null
+                scheduleNetworkChanged()
+            }
         }
     }
 
@@ -123,6 +198,7 @@ class FesenVpn : VpnService() {
     override fun onCreate() {
         super.onCreate()
         current = this
+        EcoVpnParticipantBridge.activeVpn = this
         worker = HandlerThread("fesen-ipc").also { it.start() }
         background = Handler(worker.looper)
         networks.registerBestMatchingNetworkCallback(
@@ -161,6 +237,7 @@ class FesenVpn : VpnService() {
                 synchronized(engineLock) {
                     if (!stopping && engine == 0L) {
                         engine = nativeStart(filesDir.resolve("core").absolutePath)
+                        if (engine != 0L && delegated) nativeSetDelegated(engine, true)
                         if (stopping && engine != 0L) nativeHalt(engine)
                     }
                     engine
@@ -231,14 +308,21 @@ class FesenVpn : VpnService() {
     private fun isWakeLockHeld(): Boolean = synchronized(lockGuard) { wakeLock?.isHeld == true }
 
     private fun enterForeground() {
-        if (foreground) return
+        val isDelegated = delegated
+        if (foreground && foregroundDelegated == isDelegated) return
         val note = notification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(27, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+            val type = if (isDelegated) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
+            }
+            startForeground(27, note, type)
         } else {
             startForeground(27, note)
         }
         foreground = true
+        foregroundDelegated = isDelegated
     }
 
     internal fun refreshAccess() { background.post { updateRunning() } }
@@ -250,7 +334,13 @@ class FesenVpn : VpnService() {
         if (intent?.action == STOP) { halt(); return START_NOT_STICKY }
         val ready = intent?.getParcelableExtra<ResultReceiver>("ready")
         val resume = intent == null && shouldKeepAlive()
-        if ((!resume && intent?.action !in listOf(ARM, START)) || prepare(this) != null) {
+        val wantDelegated = intent?.getBooleanExtra(EXTRA_DELEGATED, false) == true
+        val hasVpnPermission = prepare(this) == null
+        if (!resume && intent?.action !in listOf(ARM, START)) {
+            keepAlive(false)
+            ready?.send(Activity.RESULT_CANCELED, null); stopSelf(startId); return START_NOT_STICKY
+        }
+        if (!wantDelegated && !hasVpnPermission && !resume) {
             keepAlive(false)
             ready?.send(Activity.RESULT_CANCELED, null); stopSelf(startId); return START_NOT_STICKY
         }
@@ -258,10 +348,18 @@ class FesenVpn : VpnService() {
         if (stopping) {
             stopping = false
             tunnel = false
+            ecoLeaseActive = false
             running = false
         }
         val wasBusy = starting || running
         starting = true
+        if (wantDelegated) {
+            delegated = true
+        } else if (resume && !hasVpnPermission) {
+            delegated = true
+        } else if (!wasBusy) {
+            delegated = false
+        }
         if (intent?.action == START) markKeepAlive()
         enterForeground()
         acquireStartLock()
@@ -271,6 +369,17 @@ class FesenVpn : VpnService() {
             // session without requiring the Activity or Quick Settings tile.
             FesenTile.refresh()
             background.post {
+                val hostActive = EcoVpnHostClient.queryHostStatus(this) != EcoVpnProtocol.STATUS_INACTIVE
+                if (hostActive) {
+                    delegated = true
+                    display.post { if (!stopping) enterForeground() }
+                } else if (!hasVpnPermission) {
+                    display.post { starting = false; halt() }
+                    return@post
+                } else if (delegated) {
+                    delegated = false
+                    display.post { if (!stopping) enterForeground() }
+                }
                 execute("""{"op":"start"}""")
                 display.post {
                     starting = false
@@ -279,12 +388,25 @@ class FesenVpn : VpnService() {
                 }
             }
         } else if (intent?.action == ARM) {
+            if (delegated) {
+                val e = engine
+                if (e != 0L) nativeSetDelegated(e, true)
+            }
             ready?.send(Activity.RESULT_OK, null)
             // If the requesting Activity disappears before sending its IPC, don't strand a notification.
             display.postDelayed({ if (starting && !running && !stopping) { starting = false; standDown() } }, 30_000)
         } else if (!wasBusy) {
             FesenTile.refresh()
             background.post {
+                if (delegated && EcoVpnHostClient.queryHostStatus(this) == EcoVpnProtocol.STATUS_INACTIVE) {
+                    if (prepare(this) == null) {
+                        delegated = false
+                        display.post { if (!stopping) enterForeground() }
+                    } else {
+                        display.post { starting = false; halt() }
+                        return@post
+                    }
+                }
                 execute("""{"op":"start"}""")
                 display.post {
                     starting = false
@@ -304,6 +426,7 @@ class FesenVpn : VpnService() {
 
     private fun standDown() {
         foreground = false
+        foregroundDelegated = null
         keepAlive(false)
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -328,8 +451,111 @@ class FesenVpn : VpnService() {
     }
 
     override fun onRevoke() {
+        if (handoverPending || delegated) return
+        tunnel = false
         revoked = true
-        display.post { if (revoked) halt() }
+        background.postDelayed({
+            if (stopping || delegated || !revoked) return@postDelayed
+            if (EcoVpnHostClient.queryHostStatus(this) != EcoVpnProtocol.STATUS_INACTIVE) {
+                // Trusted sibling VPN host took the slot (e.g. first-time consent dialog);
+                // seamlessly transition into delegated mode without dropping the session.
+                revoked = false
+                delegated = true
+                handoverPending = false
+                display.post { if (!stopping) enterForeground() }
+                val e = engine
+                if (e != 0L) {
+                    nativeSetDelegated(e, true)
+                    ecoClient.ensureConnected()
+                    nativeRefreshEcoLease(e)
+                }
+                display.post { FesenTile.refresh() }
+            } else {
+                display.post { if (revoked) halt() }
+            }
+        }, 400L)
+    }
+
+    internal fun prepareHandover(): Boolean {
+        if (stopping || (!engaged && !pending)) return false
+        handoverPending = true
+        delegated = true
+        tunnel = false
+        ecoLeaseActive = false
+        display.removeCallbacks(handoverWatchdog)
+        display.postDelayed(handoverWatchdog, 15_000L)
+        display.post { if (!stopping) enterForeground() }
+        val e = engine
+        if (e != 0L) nativeSetDelegated(e, true)
+        return true
+    }
+
+    internal fun onHandoverReady() {
+        display.removeCallbacks(handoverWatchdog)
+        handoverPending = false
+        if (stopping || !delegated) return
+        background.post {
+            if (stopping || !delegated) return@post
+            ecoClient.ensureConnected()
+            val e = engine
+            if (e != 0L) nativeRefreshEcoLease(e)
+        }
+    }
+
+    internal fun onHandoverAbort() {
+        display.removeCallbacks(handoverWatchdog)
+        if (!handoverPending) return
+        handoverPending = false
+        background.post { promoteToStandalone() }
+    }
+
+    private fun onHostStopping() {
+        if (stopping || !delegated) return
+        ecoLeaseActive = false
+        ecoClient.disconnect()
+        display.post { FesenTile.refresh() }
+        background.postDelayed({
+            if (stopping || !delegated) return@postDelayed
+            if (EcoVpnHostClient.queryHostStatus(this) != EcoVpnProtocol.STATUS_INACTIVE) {
+                ecoClient.ensureConnected()
+                val e = engine
+                if (e != 0L) nativeRefreshEcoLease(e)
+            } else {
+                promoteToStandalone()
+            }
+        }, 300L)
+    }
+
+    private fun onHostRevoked() {
+        if (stopping || !delegated) return
+        ecoLeaseActive = false
+        ecoClient.disconnect()
+        display.post { halt() }
+    }
+
+    private fun onHostActive() {
+        if (stopping || !delegated || handoverPending) return
+        background.post {
+            if (stopping || !delegated || handoverPending) return@post
+            val e = engine
+            if (e != 0L) nativeRefreshEcoLease(e)
+        }
+    }
+
+    private fun promoteToStandalone() {
+        if (stopping) return
+        if (prepare(this) == null) {
+            delegated = false
+            handoverPending = false
+            ecoLeaseActive = false
+            ecoClient.disconnect()
+            display.post { if (!stopping) enterForeground() }
+            val e = engine
+            if (e != 0L) nativeSetDelegated(e, false)
+            display.post { FesenTile.refresh() }
+        } else {
+            display.post { halt() }
+        }
     }
 
     private fun stopEngine(clearKeepAlive: Boolean) {
@@ -341,9 +567,20 @@ class FesenVpn : VpnService() {
         starting = false
         running = false
         tunnel = false
+        ecoLeaseActive = false
+        handoverPending = false
+        display.removeCallbacks(handoverWatchdog)
+        display.removeCallbacks(networkChangedTask)
         if (clearKeepAlive) keepAlive(false)
         releaseWakeLock()
         FesenTile.refresh()
+        if (delegated) {
+            delegated = false
+            background.post {
+                ecoClient.unregisterLease()
+                ecoClient.disconnect()
+            }
+        }
         val toDrop = synchronized(engineLock) {
             val e = engine
             engine = 0L
@@ -369,6 +606,7 @@ class FesenVpn : VpnService() {
         releaseWakeLock()
         networks.unregisterNetworkCallback(physicalChanges)
         cachedUnderlying = null
+        if (EcoVpnParticipantBridge.activeVpn === this) EcoVpnParticipantBridge.activeVpn = null
         if (current === this) current = null
         FesenTile.refresh(this)
         ipcPool.shutdown()
@@ -616,10 +854,31 @@ class FesenVpn : VpnService() {
             }
             else -> primary
         }
-        if (!protect(fd)) return false
+        val isProtected = if (delegated) {
+            ecoClient.protectSocket(fd) || (handoverPending && protect(fd))
+        } else {
+            protect(fd)
+        }
+        if (!isProtected) return false
         ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
         true
     }.getOrDefault(false)
+
+    @Suppress("unused")
+    fun syncEcoLease(json: String): Boolean {
+        if (stopping || !delegated || handoverPending) return false
+        val ok = ecoClient.registerLease(json)
+        ecoLeaseActive = ok
+        display.post { FesenTile.refresh() }
+        return ok
+    }
+
+    @Suppress("unused")
+    fun clearEcoLease() {
+        ecoLeaseActive = false
+        ecoClient.unregisterLease()
+        display.post { FesenTile.refresh() }
+    }
 
     @Suppress("unused")
     @Synchronized

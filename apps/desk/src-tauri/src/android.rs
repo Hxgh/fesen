@@ -116,6 +116,29 @@ extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeNetworkChanged(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeSetDelegated(
+    _env: JNIEnv<'_>,
+    _object: JObject<'_>,
+    engine: jlong,
+    delegated: jboolean,
+) {
+    if let Some(engine) = get_engine(engine) {
+        engine.set_delegated(delegated != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeRefreshEcoLease(
+    _env: JNIEnv<'_>,
+    _object: JObject<'_>,
+    engine: jlong,
+) {
+    if let Some(engine) = get_engine(engine) {
+        engine.refresh_eco_lease();
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_io_fesen_bridge_FesenVpn_nativeDrop(
     _env: JNIEnv<'_>,
     _object: JObject<'_>,

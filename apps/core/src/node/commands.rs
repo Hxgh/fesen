@@ -39,6 +39,7 @@ impl Core {
             }
             Command::Detach => {
                 self.state.lock().unwrap().ui_until = None;
+                self.monitor_wake.notify_one();
                 return Ok(self.status());
             }
             Command::Quit => {

@@ -29,7 +29,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -41,7 +41,27 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-type ConnectionSlot = Arc<tokio::sync::Mutex<Option<(Connection, u64)>>>;
+struct PeerConnection {
+    conn: Connection,
+    generation: u64,
+    active_streams: Arc<AtomicUsize>,
+    idle_since: Arc<Mutex<Instant>>,
+}
+
+pub(crate) struct StreamActivityGuard {
+    active_streams: Arc<AtomicUsize>,
+    idle_since: Arc<Mutex<Instant>>,
+}
+
+impl Drop for StreamActivityGuard {
+    fn drop(&mut self) {
+        if self.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self.idle_since.lock().unwrap() = Instant::now();
+        }
+    }
+}
+
+type ConnectionSlot = Arc<tokio::sync::Mutex<Option<PeerConnection>>>;
 
 fn tune_quic_udp(raw: &UdpSocket) {
     let sock = socket2::SockRef::from(raw);
@@ -349,9 +369,9 @@ fn transport() -> Arc<quinn::TransportConfig> {
             config.initial_rtt(Duration::from_millis(100));
             config.datagram_receive_buffer_size(None);
             config.max_idle_timeout(Some(
-                quinn::IdleTimeout::try_from(Duration::from_secs(35)).unwrap(),
+                quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
             ));
-            config.keep_alive_interval(Some(Duration::from_secs(12)));
+            config.keep_alive_interval(Some(Duration::from_secs(25)));
             Arc::new(config)
         })
         .clone()
@@ -656,9 +676,9 @@ impl Direct {
         for id in &changed {
             if let Some(slot) = connections.remove(id)
                 && let Ok(mut guard) = slot.try_lock()
-                && let Some((conn, _)) = guard.take()
+                && let Some(peer) = guard.take()
             {
-                conn.close(0u32.into(), b"session changed");
+                peer.conn.close(0u32.into(), b"session changed");
             }
         }
         connections.retain(|id, slot| {
@@ -666,9 +686,9 @@ impl Direct {
                 return true;
             }
             if let Ok(mut slot) = slot.try_lock()
-                && let Some((conn, _)) = slot.take()
+                && let Some(peer) = slot.take()
             {
-                conn.close(0u32.into(), b"revoked");
+                peer.conn.close(0u32.into(), b"revoked");
             }
             false
         });
@@ -715,7 +735,7 @@ impl Direct {
             && let Ok(mut guard) = slot.try_lock()
             && guard
                 .as_ref()
-                .is_some_and(|(c, _)| c.stable_id() == dead.stable_id())
+                .is_some_and(|p| p.conn.stable_id() == dead.stable_id())
         {
             guard.take();
         }
@@ -727,10 +747,61 @@ impl Direct {
             && let Ok(mut guard) = slot.try_lock()
             && guard
                 .as_ref()
-                .is_some_and(|(c, _)| c.remote_address() != active_remote)
+                .is_some_and(|p| p.conn.remote_address() != active_remote)
         {
             guard.take();
         }
+    }
+
+    pub(crate) fn track_stream(&self, peer: &str, conn: &Connection) -> Option<StreamActivityGuard> {
+        let slot = self.connections.lock().unwrap().get(peer).cloned()?;
+        let guard = slot.try_lock().ok()?;
+        let entry = guard.as_ref()?;
+        if entry.conn.stable_id() != conn.stable_id() {
+            return None;
+        }
+        entry.active_streams.fetch_add(1, Ordering::AcqRel);
+        Some(StreamActivityGuard {
+            active_streams: entry.active_streams.clone(),
+            idle_since: entry.idle_since.clone(),
+        })
+    }
+
+    /// Close cached QUIC connections that have zero active streams for `idle_for`,
+    /// preventing idle keepalive UDP traffic from waking mobile cellular radios.
+    pub fn prune_idle(&self, idle_for: Duration) -> Option<Instant> {
+        let now = Instant::now();
+        let mut next_wake: Option<Instant> = None;
+        let mut connections = self.connections.lock().unwrap();
+        connections.retain(|_, slot| {
+            let Ok(mut guard) = slot.try_lock() else {
+                // Handshake in flight: recheck once idle_for elapses.
+                let soon = now + idle_for;
+                next_wake = Some(next_wake.map_or(soon, |prev| prev.min(soon)));
+                return true;
+            };
+            let Some(entry) = guard.as_ref() else {
+                return false;
+            };
+            if entry.conn.close_reason().is_some() {
+                guard.take();
+                return false;
+            }
+            if entry.active_streams.load(Ordering::Acquire) > 0 {
+                return true;
+            }
+            let idle_since = *entry.idle_since.lock().unwrap();
+            let expire_at = idle_since + idle_for;
+            if now >= expire_at {
+                if let Some(stale) = guard.take() {
+                    stale.conn.close(0u32.into(), b"idle");
+                }
+                return false;
+            }
+            next_wake = Some(next_wake.map_or(expire_at, |prev| prev.min(expire_at)));
+            true
+        });
+        next_wake
     }
 
     pub fn identify(&self, conn: &Connection) -> Option<Allowed> {
@@ -762,12 +833,13 @@ impl Direct {
         };
         let mut slot = slot.lock().await;
         let allowed = self.membership.peer(peer).ok_or(("directory", Code::Offline))?;
-        if let Some((existing, generation)) = slot.as_ref()
-            && *generation == allowed.generation
-            && existing.close_reason().is_none()
-            && self.identify(existing).is_some()
+        if let Some(existing) = slot.as_ref()
+            && existing.generation == allowed.generation
+            && existing.conn.close_reason().is_none()
+            && self.identify(&existing.conn).is_some()
         {
-            return Ok((existing.clone(), allowed));
+            *existing.idle_since.lock().unwrap() = Instant::now();
+            return Ok((existing.conn.clone(), allowed));
         }
         slot.take();
         let conn = tokio::select! {
@@ -796,7 +868,12 @@ impl Direct {
                 Err(("handshake", Code::DirectFailed))
             } => result?,
         };
-        *slot = Some((conn.clone(), allowed.generation));
+        *slot = Some(PeerConnection {
+            conn: conn.clone(),
+            generation: allowed.generation,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+            idle_since: Arc::new(Mutex::new(Instant::now())),
+        });
         Ok((conn, allowed))
     }
 
